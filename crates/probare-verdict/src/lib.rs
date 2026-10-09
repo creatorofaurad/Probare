@@ -272,6 +272,9 @@ mod tests {
     #[test]
     fn codes_are_stable() {
         assert_eq!(Outcome::Refuted.code(), "refuted");
-        assert_eq!(Outcome::Unknown(UnknownReason::SolverTimeout).code(), "unknown");
+        assert_eq!(
+            Outcome::Unknown(UnknownReason::SolverTimeout).code(),
+            "unknown"
+        );
     }
 }

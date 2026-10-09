@@ -30,8 +30,16 @@ impl Span {
 
     /// Smallest span covering both `self` and `other`.
     pub const fn merge(self, other: Span) -> Span {
-        let start = if self.start < other.start { self.start } else { other.start };
-        let end = if self.end > other.end { self.end } else { other.end };
+        let start = if self.start < other.start {
+            self.start
+        } else {
+            other.start
+        };
+        let end = if self.end > other.end {
+            self.end
+        } else {
+            other.end
+        };
         Span { start, end }
     }
 }

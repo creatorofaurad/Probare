@@ -9,21 +9,45 @@ pub struct IntTy {
 
 impl IntTy {
     /// `u8`
-    pub const U8: IntTy = IntTy { bits: 8, signed: false };
+    pub const U8: IntTy = IntTy {
+        bits: 8,
+        signed: false,
+    };
     /// `u16`
-    pub const U16: IntTy = IntTy { bits: 16, signed: false };
+    pub const U16: IntTy = IntTy {
+        bits: 16,
+        signed: false,
+    };
     /// `u32`
-    pub const U32: IntTy = IntTy { bits: 32, signed: false };
+    pub const U32: IntTy = IntTy {
+        bits: 32,
+        signed: false,
+    };
     /// `u64`
-    pub const U64: IntTy = IntTy { bits: 64, signed: false };
+    pub const U64: IntTy = IntTy {
+        bits: 64,
+        signed: false,
+    };
     /// `i8`
-    pub const I8: IntTy = IntTy { bits: 8, signed: true };
+    pub const I8: IntTy = IntTy {
+        bits: 8,
+        signed: true,
+    };
     /// `i16`
-    pub const I16: IntTy = IntTy { bits: 16, signed: true };
+    pub const I16: IntTy = IntTy {
+        bits: 16,
+        signed: true,
+    };
     /// `i32`
-    pub const I32: IntTy = IntTy { bits: 32, signed: true };
+    pub const I32: IntTy = IntTy {
+        bits: 32,
+        signed: true,
+    };
     /// `i64`
-    pub const I64: IntTy = IntTy { bits: 64, signed: true };
+    pub const I64: IntTy = IntTy {
+        bits: 64,
+        signed: true,
+    };
 
     /// Builds an integer type; returns `None` for unsupported widths.
     pub const fn new(bits: u8, signed: bool) -> Option<IntTy> {
