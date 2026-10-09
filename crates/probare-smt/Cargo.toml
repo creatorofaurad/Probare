@@ -1,0 +1,17 @@
+[package]
+name = "probare-smt"
+description = "SMT-LIB 2 QF_ABV emitter; shipped for tests, cross-check path (spec section 5, 7)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }

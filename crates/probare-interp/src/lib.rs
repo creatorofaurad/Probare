@@ -1,0 +1,6 @@
+//! Reference interpreter: the executable form of the semantics in spec
+//! section 3, and the oracle that every other component is tested against.
+//!
+//! Gate 2 / module M3 (build this FIRST). It must be small, readable, and a
+//! direct transcription of the spec. It is also used to replay solver models:
+//! a `Refuted` outcome requires a replay from the function entry state.

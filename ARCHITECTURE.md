@@ -1,98 +1,51 @@
-# Probare System Architecture & Technology Stack
+# Architecture
 
-**Probare** is a verification-aware compiler and formal methods framework designed to translate software specifications into machine-checkable correctness guarantees.
-
----
-
-## 1. Programming Languages & Tier Allocation
-
-| Language | Role in Probare | Tier / Priority |
-| :--- | :--- | :--- |
-| **Rust** | Compiler frontend, typed intermediate representations (IR), safe AST transformations, and verification-engine orchestration. | **Core Frontend / Verification Engine** |
-| **Zig** | High-performance CLI, zero-heap memory arenas, SIMD-accelerated execution kernels, and native build integration. | **Core Runtime & Systems Engine** |
-| **Lean 4** | Machine-checked mathematical proofs, inductive invariant certificates, and formalization of Probare's metatheory. | **Core Formal Proof Kernel** |
-| **SMT-LIB 2** | Standard interchange format for communicating constraints to automated theorem provers. | **Core Solver Interface** |
-| **Python (`uv`)** | Automated experiment harness, benchmark differential testing, and regression analysis. | **Core Research & Test Automation** |
-| **C / C++** | LLVM C/C++ API bindings and direct foreign-function interfaces (FFI). | **As Needed (Interop)** |
-| **OCaml** | Native Why3 programmatic API bindings. | **Conditional** |
-| **WebAssembly** | Sandboxed execution and portable proof inspection target. | **Phase II Target** |
-| **JS / TS** | Language Server Protocol (LSP) client extensions, web diagnostics, and SARIF visualization. | **Phase II Tooling** |
-
----
-
-## 2. Parsing & Compiler Infrastructure
-
-- **`chumsky`:** Expressive, type-safe parser combinator framework in Rust with zero-cost error recovery.
-- **`Tree-sitter`:** Concrete syntax tree (CST) generator for real-time IDE diagnostics, incremental re-parsing, and LSP tooling.
-- **`Inkwell` / `LLVM`:** Industrial-grade SSA intermediate representation, target-specific optimization passes, and native machine code generation.
-- **`Cranelift`:** Ultra-fast debug-mode and JIT code generation backend.
-- **`Salsa`:** Demand-driven incremental computation engine for sub-millisecond IDE query response times.
-- **`Zig Standard Library`:** Cache-aligned arena allocators, direct OS syscall wrappers, and zero-overhead memory streaming.
-
----
-
-## 3. Formal Verification & Automated Reasoning
-
+## Pipeline
 ```
-                            ┌────────────────────────────────────────┐
-                            │      Probare Typed Specification IR     │
-                            └───────────────────┬────────────────────┘
-                                                │
-                                                ▼
-                            ┌────────────────────────────────────────┐
-                            │        Why3 Verification Task          │
-                            │             Orchestrator               │
-                            └───────┬────────────────────────┬───────┘
-                                    │                        │
-                 ┌──────────────────┴────────┐      ┌────────┴──────────────────┐
-                 ▼                           ▼      ▼                           ▼
-        ┌─────────────────┐        ┌──────────────────┐               ┌──────────────────┐
-        │  Z3 SMT Solver  │        │  cvc5 SMT Solver │               │  Lean 4 Kernel   │
-        │ (DPLL(T) Logic) │        │ (Theories & QF)  │               │ (Proof Checking) │
-        └─────────────────┘        └──────────────────┘               └──────────────────┘
-                 │                           │                                  │
-                 └──────────────────┬────────┘                                  │
-                                    ▼                                           ▼
-                            ┌────────────────┐                        ┌──────────────────┐
-                            │ Counterexample │                        │ Machine-Checked  │
-                            │   Extraction   │                        │ Proof Cert (.lean│
-                            └────────────────┘                        └──────────────────┘
+source -> syntax -> sema -> vcgen -> ir -> why3 -> (z3, cvc5)
+                      \                \-> smt (test-only cross-check)
+                       \-> interp (reference semantics, replays models)
+solver answers + replay -> verdict -> report -> cli
 ```
 
-- **`Z3` & `cvc5`:** Automated First-Order Logic (FOL) decision procedures for bit-vectors, linear integer arithmetic (LIA), arrays, and uninterpreted functions.
-- **`Why3`:** Intermediate verification condition generator (VCG) and multi-prover task dispatcher.
-- **`Lean 4`:** Inductive theorem prover generating independent, machine-checkable proof certificates.
+## Crates and trust tiers
+| Crate | Role | Trust |
+|---|---|---|
+| probare-core | spans, int types, error kinds, spec version | trusted |
+| probare-syntax | parser, AST | trusted |
+| probare-sema | type checker, typed IR | trusted |
+| probare-interp | reference interpreter and test oracle | trusted |
+| probare-vcgen | wp VC generator | trusted |
+| probare-verdict | result combiner; only creator of `Proved` | trusted |
+| probare-ir | logic IR | untrusted |
+| probare-smt | SMT-LIB emitter (cross-check) | untrusted |
+| probare-why3 | WhyML emitter, Why3 driver | untrusted |
+| probare-driver | subprocess runner | untrusted |
+| probare-report | JSON / SARIF | untrusted |
+| probare-cli | command line | untrusted |
 
----
+"Untrusted" means a bug there can cause a wrong `Unknown`/`Error` or be caught
+by the cross-checks, but cannot by itself produce `Proved` (the token in
+`probare-verdict` cannot be forged).
 
-## 4. Verification Baselines & Differential Oracles
+## Dependency rule
+Dependencies point down the pipeline only. `core` depends on nothing. A
+trusted crate never depends on an untrusted one. Enforced in review and CI.
 
-To validate correctness and avoid reinventing established techniques, Probare benchmarks against:
-- **`Verus`:** Automated deductive verification baseline for Rust contracts.
-- **`Kani`:** Bounded model checker for Rust panics and safety invariants.
-- **`Frama-C / WP`:** ACSL deductive verification baseline for C codebases.
-- **`CBMC`:** Bounded model checking for C/C++ memory invariants.
-- **`Alive2`:** Formal validation of LLVM IR optimization soundness.
-- **`SeaHorn`:** Horn-clause-based verification platform for LLVM.
+## Durability rules (so this still makes sense in ten years)
+1. **Spec and conformance suite outlive the code.** Spec versions are immutable;
+   conformance cases are append-only.
+2. **Every external format is versioned from day one:** spec, JSON report,
+   certificate format. Never change meaning in place.
+3. **Public enums are `#[non_exhaustive]`;** stable string codes for errors and
+   outcomes are never renamed.
+4. **Tiny trusted core, no `unsafe`** (`unsafe_code = "forbid"` workspace-wide).
+5. **Zero dependencies until a gate needs one;** each is pinned exactly and
+   justified in an ADR.
+6. **Pin everything:** Rust toolchain, Lean toolchain, solver versions
+   (recorded in every report). Bump in its own commit.
+7. **Decisions are recorded** in `docs/adr/`, so a future maintainer can tell
+   what was deliberate.
 
----
-
-## 5. Testing, Fuzzing & Quality Invariants
-
-- **Differential & Metamorphic Fuzzing:** Continuous comparison against Z3 and cvc5 across mutated ASTs.
-- **Property-Based Testing:** `proptest` (Rust) and `Hypothesis` (Python).
-- **Sanitizers & Dynamic Analysis:** `Miri` (Rust UB detection), `ASan`, `UBSan`, and `Valgrind`.
-- **Coverage-Guided Fuzzing:** `libFuzzer` and `AFL++` for parser and solver deserialization endpoints.
-- **Test Runner:** `cargo-nextest` and `zig test`.
-
----
-
-## 6. Build Systems, Data Formats & Reproducibility
-
-- **Build Orchestration:** `Cargo` (Rust workspace) + `Zig Build System` (C/C++ toolchain and native runtime).
-- **Python Management:** `uv` for deterministic, sub-second virtual environments.
-- **Diagnostics & Data Formats:**
-  - `SMT-LIB 2` for standardized solver query logs.
-  - `SARIF` (Static Analysis Results Interchange Format) for CI/CD diagnostics.
-  - `JSON Lines` for streaming verification batch workloads.
-- **Reproducibility Invariant:** Pinned compiler versions (`rust-toolchain.toml`, `zig` version locks), hermetic build metadata, and cryptographic proof artifact retention.
+## CLI exit codes (stable)
+`0` all proved, `10` refuted, `11` unknown, `20` error, `64` usage.

@@ -1,0 +1,8 @@
+fn abs(x: i8) -> i8
+ensures result >= 0;
+{
+    if x < 0 {
+        return -x;
+    }
+    return x;
+}

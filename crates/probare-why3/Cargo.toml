@@ -1,0 +1,17 @@
+[package]
+name = "probare-why3"
+description = "WhyML emitter and Why3 task driver (spec section 5, 7)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }

@@ -1,38 +1,31 @@
 # Probare
 
-**A compiler that turns software specifications into machine-checkable correctness guarantees.**
+A verification-aware toolchain: it takes a program and a specification and
+returns **Proved**, **Refuted** (with a concrete failing input), or **Unknown**.
+It must never say Proved when the property can fail.
 
----
+Status: scaffold. Nothing verifies yet; see `ARCHITECTURE.md` for the plan and
+`spec/v0/SPEC.md` for the contract.
 
-## The Lazy Engineer's Architectural Stack
+## What Probare does not guarantee
+- Anything about machine code (v0 generates none), hardware, or code it does
+  not read.
+- That your specification says what you meant.
+- Proofs of the solvers themselves: Z3, cvc5 and Why3 are trusted (see `TRUST.md`).
 
+## Layout
+| Path | Purpose |
+|---|---|
+| `spec/` | Versioned, immutable language and format specifications |
+| `conformance/` | Language-independent test cases any implementation can run |
+| `crates/` | Rust implementation, one crate per stage |
+| `lean/` | Lean 4 formalization (soundness of the VC rules) |
+| `docs/adr/` | Architecture decision records |
+| `tools/` | Scripts used by CI |
+
+## Quick start
 ```
-Specification Source (Syntax)
-       │
-       ▼ [1. Rust + chumsky] ── Parser Combinator AST
-       │
-       ▼ [3. Why3 Intermediate Framework] ── Proof Obligation Dispatch
-       │
-   ┌───┴───────────────────────────────┐
-   ▼                                   ▼
-[2. Z3 SMT Solver]             [4. Lean 4 Kernel]
-(Automated Constraint Prover)   (Machine-Checked Proof Certificates)
-   │                                   │
-   └───┬───────────────────────────────┘
-       ▼
-[5. LLVM Backend] ── Verified, Provably Correct Machine Code Emission
-       │
-       ▼
-[6. Cargo Pipeline] ── Deterministic Workspace & Dependency Integrity
+cargo generate-lockfile   # first time only, then commit Cargo.lock
+cargo test --workspace --locked
+cargo run -p probare-cli -- version
 ```
-
----
-
-### Core Pipeline Layers
-
-1. **Rust + chumsky:** Clean, expressive parser combinator grammar without hand-rolled lexer bloat.
-2. **Z3:** Automated SMT constraint solving for arithmetic, bit-vectors, and array bounds.
-3. **Why3:** Verification plumbing and task orchestration.
-4. **Lean 4:** Interactive machine-checked proof certificates for inductive invariants.
-5. **LLVM:** Industrial instruction selection, optimization passes, and native machine-code emission.
-6. **Cargo:** Mature dependency and workspace orchestration.

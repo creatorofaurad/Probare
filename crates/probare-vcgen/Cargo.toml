@@ -1,0 +1,18 @@
+[package]
+name = "probare-vcgen"
+description = "Weakest-precondition VC generator (spec section 4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "trusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-sema = { path = "../probare-sema" }
+probare-ir = { path = "../probare-ir" }

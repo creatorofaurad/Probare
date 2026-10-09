@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+# Dependencies are added ONLY when a gate needs them, each pinned to an exact
+# version and recorded in docs/adr. Planned (not yet added):
+#   chumsky  (parser, Gate 2 / M1)
+#   serde, serde_json  (reports, Gate 2 / M8)
+# Until then every crate builds with the standard library alone.
