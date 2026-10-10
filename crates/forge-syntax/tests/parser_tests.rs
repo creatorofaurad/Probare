@@ -191,20 +191,8 @@ fn test_deterministic_pseudo_random_fuzz_never_panics() {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
 #[test]
-fn test_nesting_depth_limit_returns_too_deep() {
+fn test_nesting_depth_limit_returns_too_deep() -> Result<(), String> {
     let handle1 = std::thread::Builder::new()
         .stack_size(1024 * 1024)
         .spawn(move || {
@@ -212,36 +200,51 @@ fn test_nesting_depth_limit_returns_too_deep() {
             let mut limit = 128;
             while limit > 0 {
                 let mut s = String::from("fn f() { let x: u8 = ");
-                for _ in 0..limit { s.push('('); }
+                for _ in 0..limit {
+                    s.push('(');
+                }
                 s.push('1');
-                for _ in 0..limit { s.push(')'); }
+                for _ in 0..limit {
+                    s.push(')');
+                }
                 s.push_str("; }\n");
                 let res = parse(&s);
-                if res.is_ok() { break; }
+                if res.is_ok() {
+                    break;
+                }
                 limit -= 1;
             }
             assert!(limit > 0);
-            
+
             // Now test limit+1 which should fail
             let mut s2 = String::from("fn f() { let x: u8 = ");
-            for _ in 0..limit+1 { s2.push('('); }
+            for _ in 0..limit + 1 {
+                s2.push('(');
+            }
             s2.push('1');
-            for _ in 0..limit+1 { s2.push(')'); }
+            for _ in 0..limit + 1 {
+                s2.push(')');
+            }
             s2.push_str("; }\n");
             let res2 = parse(&s2);
             assert!(matches!(res2, Err(SyntaxError::TooDeep(_))));
-            
+
             // Block depth test
             let mut s_block = String::from("fn f() {\n");
-            for _ in 0..200 { s_block.push_str("if true {\n"); }
+            for _ in 0..200 {
+                s_block.push_str("if true {\n");
+            }
             s_block.push_str("return;\n");
-            for _ in 0..200 { s_block.push_str("}\n"); }
+            for _ in 0..200 {
+                s_block.push_str("}\n");
+            }
             s_block.push_str("}\n");
             let res_block = parse(&s_block);
             assert!(matches!(res_block, Err(SyntaxError::TooDeep(_))));
-            
-        }).unwrap();
-    handle1.join().unwrap();
+        })
+        .map_err(|e| e.to_string())?;
+    handle1.join().map_err(|_| "Thread panicked".to_string())?;
+    Ok(())
 }
 #[test]
 fn test_hand_picked_errors_span_exactness() {
