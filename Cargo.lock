@@ -58,6 +58,7 @@ name = "probare-sema"
 version = "0.0.0"
 dependencies = [
  "probare-core",
+ "probare-interp",
  "probare-syntax",
 ]
 

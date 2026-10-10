@@ -73,6 +73,16 @@ pub enum Type {
     Array(Box<Type>, usize),
 }
 
+impl std::fmt::Display for Type {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Type::Bool => write!(f, "bool"),
+            Type::Int(ity) => write!(f, "{}", ity.name()),
+            Type::Array(elem, len) => write!(f, "[{}; {}]", elem, len),
+        }
+    }
+}
+
 /// Unary operators (spec section 2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnOp {
@@ -262,6 +272,15 @@ pub enum Stmt {
     Return {
         /// Optional returned value.
         val: Option<Expr>,
+        /// Span.
+        span: Span,
+    },
+    /// Call statement `f(args);`.
+    Call {
+        /// Function identifier.
+        name: String,
+        /// Evaluated arguments.
+        args: Vec<Expr>,
         /// Span.
         span: Span,
     },
