@@ -20,7 +20,7 @@ None.
 - **S5**: DONE (implemented, tests pass, unreviewed) - Why3 bit-vector mapping spike and ADR 0006; direct SMT-LIB 2 chosen for Gate 3.
 - **S6**: DONE (implemented, tests pass, unreviewed) - Solver subprocess runner, process group timeout handler, and SMT-LIB 2 answer/model parser. Tagged checkpoint/m6.
 - **S7**: DONE (implemented, tests pass, unreviewed) - End-to-end integration pipeline with fuel-bounded model replay and verdict combiner. Tagged checkpoint/m7.
-- **S8**: Pending
+- **S8**: DONE (implemented, tests pass, unreviewed) - JSON report (schema v1) and SARIF 2.1.0 emitters in probare-report; CLI `forge check` with exit codes 0/10/11/20/64 in probare-cli; tools/run-conformance.sh passing 100% green. Tagged checkpoint/m8.
 - **S9**: Pending
 
 ## Solvers Installed on System

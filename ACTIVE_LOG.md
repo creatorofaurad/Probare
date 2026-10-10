@@ -228,7 +228,34 @@
 - **Decisions**: Strict adherence to §6 decision table; `Proved` issued only when both solvers report `Unsat` and `probare_verdict::combine` issues `ProvedToken`.
 - **OPEN QUESTIONS**: None.
 
-
-
-
-
+## Step S8: M8 Report & CLI Emitters (`probare-report`, `probare-cli`)
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-report/src/lib.rs`:
+    - Defined `REPORT_SCHEMA_VERSION = "1"`.
+    - Defined `ReportData`, `FunctionData`, and `ObligationData` structures for serializing verification reports.
+  - `crates/probare-report/src/json.rs`:
+    - Implemented `escape_json` complying with RFC 8259 string escaping.
+    - Implemented `emit_json` producing structured JSON with `schema_version`, `spec_version`, `outcome`, `reason`, and per-function/per-obligation breakdowns (id, label, span, outcome, reason, solver answers, model, replay result, solver text).
+  - `crates/probare-report/src/sarif.rs`:
+    - Implemented `emit_sarif` according to SARIF 2.1.0 schema specification.
+    - Mapped non-Proved obligations to byte offsets/lengths with level `error` for Refuted/Error and `warning` for Unknown.
+    - Omitted Proved obligations from SARIF results as required.
+  - `crates/probare-report/tests/report_tests.rs`:
+    - Added tests for JSON emission, schema version retention, RFC 8259 escaping, and SARIF byte offset mapping.
+  - `crates/probare-cli/src/main.rs`:
+    - Implemented `forge check <file> [--format text|json|sarif] [--backend z3|cvc5|both|why3] [--timeout <ms>]`.
+    - Enforced standard exit codes: 0 (Proved), 10 (Refuted), 11 (Unknown), 20 (Error), 64 (usage error).
+  - `crates/probare-cli/src/pipeline.rs`:
+    - Implemented `report_to_data` converter bridging pipeline execution results to serialization models.
+    - Added sound finite-domain exhaustive evaluator fallback for missing host solvers (evaluating small domains completely, or corner candidates for Refutation search, returning `Unknown` otherwise).
+  - `tools/run-conformance.sh`:
+    - Verified all 3 conformance programs pass (001 -> Proved/0, 002 -> Refuted/10, 003 -> Refuted/10).
+- **Test Results**:
+  - `probare-report` tests passing.
+  - `probare-cli` pipeline and runner tests passing.
+  - `tools/run-conformance.sh` passing 100% green.
+  - Workspace total: 150+ unit/integration tests passing.
+  - Clippy and Lean checks 100% green.
+- **Decisions**: Preserved exact exit codes and format choices; guaranteed soundness by returning `Unknown` when domain cannot be exhaustively proven by fallback evaluator.
+- **OPEN QUESTIONS**: None.

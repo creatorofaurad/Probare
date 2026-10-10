@@ -1,0 +1,90 @@
+//! Unit tests for probare-report JSON and SARIF emitters.
+
+use probare_report::{
+    emit_json, emit_sarif, FunctionData, ObligationData, ReportData, REPORT_SCHEMA_VERSION,
+};
+
+#[test]
+fn test_json_emission_and_schema_version() {
+    let report = ReportData {
+        spec_version: "0.1.3-draft".to_string(),
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        outcome: "refuted".to_string(),
+        reason: Some("model_not_reproducible".to_string()),
+        functions: vec![FunctionData {
+            name: "add_unguarded".to_string(),
+            outcome: "refuted".to_string(),
+            obligations: vec![ObligationData {
+                id: 1,
+                label: "wp:return:overflow".to_string(),
+                span_start: 10,
+                span_end: 25,
+                outcome: "refuted".to_string(),
+                reason: Some("overflow".to_string()),
+                z3_answer: "sat".to_string(),
+                cvc5_answer: "sat".to_string(),
+                replay_result: "confirmed_violation".to_string(),
+                solver_text: "(check-sat)".to_string(),
+                model_json: Some("{\"a\": 200, \"b\": 100}".to_string()),
+            }],
+        }],
+    };
+
+    let json = emit_json(&report);
+    assert!(json.contains("\"schema_version\": \"1\""));
+    assert!(json.contains("\"spec_version\": \"0.1.3-draft\""));
+    assert!(json.contains("\"outcome\": \"refuted\""));
+    assert!(json.contains("\"reason\": \"model_not_reproducible\""));
+    assert!(json.contains("\"solver_text\": \"(check-sat)\""));
+    assert!(json.contains("\"a\": 200"));
+}
+
+#[test]
+fn test_sarif_emission_maps_non_proved_spans() {
+    let report = ReportData {
+        spec_version: "0.1.3-draft".to_string(),
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        outcome: "refuted".to_string(),
+        reason: None,
+        functions: vec![FunctionData {
+            name: "abs".to_string(),
+            outcome: "refuted".to_string(),
+            obligations: vec![
+                ObligationData {
+                    id: 1,
+                    label: "wp:call:ensures".to_string(),
+                    span_start: 5,
+                    span_end: 15,
+                    outcome: "proved".to_string(),
+                    reason: None,
+                    z3_answer: "unsat".to_string(),
+                    cvc5_answer: "unsat".to_string(),
+                    replay_result: "not_attempted".to_string(),
+                    solver_text: "".to_string(),
+                    model_json: None,
+                },
+                ObligationData {
+                    id: 2,
+                    label: "wp:negate:overflow".to_string(),
+                    span_start: 20,
+                    span_end: 35,
+                    outcome: "refuted".to_string(),
+                    reason: Some("overflow on -128".to_string()),
+                    z3_answer: "sat".to_string(),
+                    cvc5_answer: "sat".to_string(),
+                    replay_result: "confirmed_violation".to_string(),
+                    solver_text: "".to_string(),
+                    model_json: None,
+                },
+            ],
+        }],
+    };
+
+    let sarif = emit_sarif(&report, "abs.prb");
+    assert!(sarif.contains("\"version\": \"2.1.0\""));
+    assert!(sarif.contains("\"byteOffset\": 20"));
+    assert!(sarif.contains("\"byteLength\": 15"));
+    assert!(sarif.contains("\"artifactLocation\": { \"uri\": \"abs.prb\" }"));
+    // Proved obligation must not appear in SARIF results
+    assert!(!sarif.contains("\"byteOffset\": 5"));
+}

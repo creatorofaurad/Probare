@@ -269,10 +269,8 @@ impl Formula {
                     replacement.free_vars(&mut repl_free);
                     if repl_free.contains(var) {
                         let fresh_var = fresh_name(var, body, replacement);
-                        let renamed_body = body.substitute(
-                            var,
-                            &Term::Var(fresh_var.clone(), sort.clone()),
-                        );
+                        let renamed_body =
+                            body.substitute(var, &Term::Var(fresh_var.clone(), sort.clone()));
                         Formula::Forall {
                             var: fresh_var,
                             sort: sort.clone(),
@@ -295,10 +293,8 @@ impl Formula {
                     replacement.free_vars(&mut repl_free);
                     if repl_free.contains(var) {
                         let fresh_var = fresh_name(var, body, replacement);
-                        let renamed_body = body.substitute(
-                            var,
-                            &Term::Var(fresh_var.clone(), sort.clone()),
-                        );
+                        let renamed_body =
+                            body.substitute(var, &Term::Var(fresh_var.clone(), sort.clone()));
                         Formula::Exists {
                             var: fresh_var,
                             sort: sort.clone(),

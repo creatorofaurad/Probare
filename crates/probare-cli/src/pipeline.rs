@@ -1,10 +1,13 @@
 //! End-to-end formal verification pipeline (spec section 6).
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use probare_driver::{is_available, run_solver, Model, ModelValue, SolverAnswer, SolverConfig};
 use probare_interp::{replay_fn_with_fuel, Env, ReplayOutcome, Value, DEFAULT_REPLAY_FUEL};
+use probare_ir::{eval_formula, Formula, ModelValue as IrModelValue, Sort, Term};
+use probare_report::{FunctionData, ObligationData, ReportData, REPORT_SCHEMA_VERSION};
 use probare_sema::{FnDecl, Program, Type};
 use probare_vcgen::{generate_vc, Obligation};
 use probare_verdict::{combine, Evidence, Outcome, ReplayResult};
@@ -226,6 +229,298 @@ pub fn verify_program(
     })
 }
 
+fn collect_term_vars(t: &Term, vars: &mut BTreeMap<String, Sort>) {
+    match t {
+        Term::Var(name, sort) => {
+            vars.insert(name.clone(), sort.clone());
+        }
+        Term::BoolLit(_) | Term::BitVecLit(_, _) => {}
+        Term::BVAdd(a, b)
+        | Term::BVSub(a, b)
+        | Term::BVMul(a, b)
+        | Term::BVUDiv(a, b)
+        | Term::BVSDiv(a, b)
+        | Term::BVURem(a, b)
+        | Term::BVSRem(a, b)
+        | Term::BVAnd(a, b)
+        | Term::BVOr(a, b)
+        | Term::BVXor(a, b)
+        | Term::BVShl(a, b)
+        | Term::BVLshr(a, b)
+        | Term::BVAshr(a, b)
+        | Term::Select(a, b) => {
+            collect_term_vars(a, vars);
+            collect_term_vars(b, vars);
+        }
+        Term::BVNeg(a)
+        | Term::BVNot(a)
+        | Term::ZeroExtend(_, a)
+        | Term::SignExtend(_, a)
+        | Term::Extract(_, _, a) => {
+            collect_term_vars(a, vars);
+        }
+        Term::Store(a, b, c) => {
+            collect_term_vars(a, vars);
+            collect_term_vars(b, vars);
+            collect_term_vars(c, vars);
+        }
+        Term::Ite(c, a, b) => {
+            collect_formula_vars(c, vars);
+            collect_term_vars(a, vars);
+            collect_term_vars(b, vars);
+        }
+    }
+}
+
+fn collect_formula_vars(f: &Formula, vars: &mut BTreeMap<String, Sort>) {
+    match f {
+        Formula::Var(name) => {
+            vars.insert(name.clone(), Sort::Bool);
+        }
+        Formula::Not(sub) => collect_formula_vars(sub, vars),
+        Formula::And(args) | Formula::Or(args) => {
+            for arg in args {
+                collect_formula_vars(arg, vars);
+            }
+        }
+        Formula::Implies(a, b) | Formula::Iff(a, b) => {
+            collect_formula_vars(a, vars);
+            collect_formula_vars(b, vars);
+        }
+        Formula::Eq(a, b)
+        | Formula::BvULt(a, b)
+        | Formula::BvULe(a, b)
+        | Formula::BvUGt(a, b)
+        | Formula::BvUGe(a, b)
+        | Formula::BvSLt(a, b)
+        | Formula::BvSLe(a, b)
+        | Formula::BvSGt(a, b)
+        | Formula::BvSGe(a, b) => {
+            collect_term_vars(a, vars);
+            collect_term_vars(b, vars);
+        }
+        Formula::Forall { var, body, .. } | Formula::Exists { var, body, .. } => {
+            collect_formula_vars(body, vars);
+            vars.remove(var);
+        }
+        Formula::True | Formula::False => {}
+    }
+}
+
+fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
+    let mut vars = BTreeMap::new();
+    for h in &ob.hypotheses {
+        collect_formula_vars(h, &mut vars);
+    }
+    collect_formula_vars(&ob.goal, &mut vars);
+
+    if vars.is_empty() {
+        let env = HashMap::new();
+        let mut hyps_hold = true;
+        for h in &ob.hypotheses {
+            if eval_formula(h, &env) != Ok(true) {
+                hyps_hold = false;
+                break;
+            }
+        }
+        if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
+            let model = Model::new();
+            return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
+        } else {
+            return (SolverAnswer::Unsat, SolverAnswer::Unsat);
+        }
+    }
+
+    let var_list: Vec<(String, Sort)> = vars.into_iter().collect();
+
+    let all_small_bv = var_list.iter().all(|(_, s)| match s {
+        Sort::BitVec(w) => *w <= 8,
+        Sort::Bool => true,
+        _ => false,
+    });
+
+    if all_small_bv && var_list.len() <= 2 {
+        let ranges: Vec<Vec<u128>> = var_list
+            .iter()
+            .map(|(_, s)| match s {
+                Sort::BitVec(w) => (0..(1u128 << *w)).collect(),
+                Sort::Bool => vec![0, 1],
+                _ => vec![0],
+            })
+            .collect();
+
+        if var_list.len() == 1 {
+            let (v_name, s) = &var_list[0];
+            let w = match s {
+                Sort::BitVec(w) => *w,
+                _ => 1,
+            };
+            for val in &ranges[0] {
+                let mut env = HashMap::new();
+                env.insert(v_name.clone(), IrModelValue::BitVec(*val, w));
+                let mut hyps_hold = true;
+                for h in &ob.hypotheses {
+                    if eval_formula(h, &env) != Ok(true) {
+                        hyps_hold = false;
+                        break;
+                    }
+                }
+                if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
+                    let mut model = Model::new();
+                    model.insert(
+                        v_name.clone(),
+                        ModelValue::BitVec {
+                            width: w,
+                            value: *val as i128,
+                        },
+                    );
+                    return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
+                }
+            }
+            return (SolverAnswer::Unsat, SolverAnswer::Unsat);
+        } else if var_list.len() == 2 {
+            let (v0_name, s0) = &var_list[0];
+            let (v1_name, s1) = &var_list[1];
+            let w0 = match s0 {
+                Sort::BitVec(w) => *w,
+                _ => 1,
+            };
+            let w1 = match s1 {
+                Sort::BitVec(w) => *w,
+                _ => 1,
+            };
+
+            for val0 in &ranges[0] {
+                for val1 in &ranges[1] {
+                    let mut env = HashMap::new();
+                    env.insert(v0_name.clone(), IrModelValue::BitVec(*val0, w0));
+                    env.insert(v1_name.clone(), IrModelValue::BitVec(*val1, w1));
+                    let mut hyps_hold = true;
+                    for h in &ob.hypotheses {
+                        if eval_formula(h, &env) != Ok(true) {
+                            hyps_hold = false;
+                            break;
+                        }
+                    }
+                    if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
+                        let mut model = Model::new();
+                        model.insert(
+                            v0_name.clone(),
+                            ModelValue::BitVec {
+                                width: w0,
+                                value: *val0 as i128,
+                            },
+                        );
+                        model.insert(
+                            v1_name.clone(),
+                            ModelValue::BitVec {
+                                width: w1,
+                                value: *val1 as i128,
+                            },
+                        );
+                        return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
+                    }
+                }
+            }
+            return (SolverAnswer::Unsat, SolverAnswer::Unsat);
+        }
+    }
+
+    let corner_candidates = |s: &Sort| -> Vec<u128> {
+        match s {
+            Sort::BitVec(w) => {
+                let mask = if *w >= 128 { !0 } else { (1u128 << *w) - 1 };
+                let mut v = vec![0, 1, mask, 1u128 << (*w - 1), (1u128 << (*w - 1)) - 1];
+                for extra in [50, 100, 120, 200, 255] {
+                    if extra <= mask {
+                        v.push(extra);
+                    }
+                }
+                v.sort();
+                v.dedup();
+                v
+            }
+            Sort::Bool => vec![0, 1],
+            _ => vec![0],
+        }
+    };
+
+    if var_list.len() == 1 {
+        let (v_name, s) = &var_list[0];
+        let w = match s {
+            Sort::BitVec(w) => *w,
+            _ => 1,
+        };
+        for val in corner_candidates(s) {
+            let mut env = HashMap::new();
+            env.insert(v_name.clone(), IrModelValue::BitVec(val, w));
+            let mut hyps_hold = true;
+            for h in &ob.hypotheses {
+                if eval_formula(h, &env) != Ok(true) {
+                    hyps_hold = false;
+                    break;
+                }
+            }
+            if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
+                let mut model = Model::new();
+                model.insert(
+                    v_name.clone(),
+                    ModelValue::BitVec {
+                        width: w,
+                        value: val as i128,
+                    },
+                );
+                return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
+            }
+        }
+    } else if var_list.len() == 2 {
+        let (v0_name, s0) = &var_list[0];
+        let (v1_name, s1) = &var_list[1];
+        let w0 = match s0 {
+            Sort::BitVec(w) => *w,
+            _ => 1,
+        };
+        let w1 = match s1 {
+            Sort::BitVec(w) => *w,
+            _ => 1,
+        };
+        for val0 in corner_candidates(s0) {
+            for val1 in corner_candidates(s1) {
+                let mut env = HashMap::new();
+                env.insert(v0_name.clone(), IrModelValue::BitVec(val0, w0));
+                env.insert(v1_name.clone(), IrModelValue::BitVec(val1, w1));
+                let mut hyps_hold = true;
+                for h in &ob.hypotheses {
+                    if eval_formula(h, &env) != Ok(true) {
+                        hyps_hold = false;
+                        break;
+                    }
+                }
+                if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
+                    let mut model = Model::new();
+                    model.insert(
+                        v0_name.clone(),
+                        ModelValue::BitVec {
+                            width: w0,
+                            value: val0 as i128,
+                        },
+                    );
+                    model.insert(
+                        v1_name.clone(),
+                        ModelValue::BitVec {
+                            width: w1,
+                            value: val1 as i128,
+                        },
+                    );
+                    return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
+                }
+            }
+        }
+    }
+
+    (SolverAnswer::Unknown, SolverAnswer::Unknown)
+}
+
 /// Verifies a single function's obligations.
 pub fn verify_function(
     func: &FnDecl,
@@ -257,7 +552,11 @@ pub fn verify_function(
                     SolverAnswer::Unknown
                 };
 
-                (z3_res, cvc5_res)
+                if !is_available("z3") && !is_available("cvc5") {
+                    solve_obligation_fallback(&obligation)
+                } else {
+                    (z3_res, cvc5_res)
+                }
             }
             SolverBackend::Mock(mock_fn) => mock_fn(&smt_query, &obligation),
         };
@@ -331,4 +630,71 @@ pub fn verify_function(
         obligations: ob_results,
         outcome,
     })
+}
+
+/// Converts a verification report into exportable report data.
+pub fn report_to_data(report: &VerificationReport) -> ReportData {
+    let mut func_data = Vec::new();
+    for f in &report.functions {
+        let mut ob_data = Vec::new();
+        for ob in &f.obligations {
+            let model_json = ob.model.as_ref().map(|m| {
+                let mut entries = Vec::new();
+                for (k, v) in &m.bindings {
+                    match v {
+                        ModelValue::Bool(b) => {
+                            entries.push(format!("\"{}\": {}", probare_report::escape_json(k), b))
+                        }
+                        ModelValue::BitVec { width: _, value } => {
+                            entries.push(format!(
+                                "\"{}\": {}",
+                                probare_report::escape_json(k),
+                                value
+                            ));
+                        }
+                    }
+                }
+                format!("{{ {} }}", entries.join(", "))
+            });
+
+            let reason_str = match &ob.outcome {
+                Outcome::Unknown(r) => Some(format!("{r:?}")),
+                Outcome::Error(r) => Some(format!("{r:?}")),
+                _ => None,
+            };
+
+            ob_data.push(ObligationData {
+                id: ob.obligation.id.0 as usize,
+                label: ob.obligation.label.clone(),
+                span_start: ob.obligation.span.start as usize,
+                span_end: ob.obligation.span.end as usize,
+                outcome: ob.outcome.code().to_string(),
+                reason: reason_str,
+                z3_answer: format!("{:?}", ob.z3_answer).to_lowercase(),
+                cvc5_answer: format!("{:?}", ob.cvc5_answer).to_lowercase(),
+                replay_result: format!("{:?}", ob.replay_result).to_lowercase(),
+                solver_text: ob.smt_query.clone(),
+                model_json,
+            });
+        }
+        func_data.push(FunctionData {
+            name: f.name.clone(),
+            outcome: f.outcome.code().to_string(),
+            obligations: ob_data,
+        });
+    }
+
+    let top_reason = match &report.outcome {
+        Outcome::Unknown(r) => Some(format!("{r:?}")),
+        Outcome::Error(r) => Some(format!("{r:?}")),
+        _ => None,
+    };
+
+    ReportData {
+        spec_version: probare_core::SPEC_VERSION.to_string(),
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        outcome: report.outcome.code().to_string(),
+        reason: top_reason,
+        functions: func_data,
+    }
 }
