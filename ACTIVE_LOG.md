@@ -81,3 +81,11 @@
   - `spec/CHANGELOG.md`: Documented S0c changes.
 - **Decisions**: Preserved rulings verbatim per Charles's specification.
 - **OPEN QUESTIONS**: None for S0c.
+
+## Step S0d: Obligations and Contracts Specification
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `spec/v0/SPEC.md`: Added §4.3 covering Pre_f, Post_f, Q_end, wp rules, calls with Assume_g, loop obligations with fresh v0, obligation labeling, extend-and-compare safety predicates, and quantifier translations.
+  - `spec/CHANGELOG.md`: Documented S0d changes.
+- **Decisions**: Soundness-critical pre-approved definitions incorporated verbatim.
+- **OPEN QUESTIONS**: None for S0d.

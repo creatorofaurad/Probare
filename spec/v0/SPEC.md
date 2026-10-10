@@ -158,6 +158,52 @@ I
 
 ### 4.3 Obligations and contracts
 
+#### 4.3.1 Contract Definitions and Function Goals
+- `Pre_f = AND over requires R of (safe(R) AND R)`.
+- `Post_f(result) = AND over ensures E of (safe(E) AND E)`.
+- Parameters are immutable, so `old(e)` is translated as `e`.
+- Verification goal for function `f`: `Pre_f => wp(body, Q_end)`.
+  - For a void function: `Q_end = Post_f`.
+  - For a function with a return type: `Q_end = false` (sema guarantees it is unreachable).
+
+#### 4.3.2 Weakest-Precondition Rules
+- **Assignment**: `wp(x = e, Q) = safe(e) AND Q[x := e]` (a `let` is the same with a fresh `x`).
+- **Array Assignment**: `wp(a[i] = e, Q) = safe(i) AND safe(e) AND 0 <= i < N AND Q[a := store(a, i, e)]`.
+- **Sequence**: `wp(s1; s2, Q) = wp(s1, wp(s2, Q))`.
+- **Conditional**: `wp(if c {s1} else {s2}, Q) = safe(c) AND (c => wp(s1, Q)) AND (not c => wp(s2, Q))` (a missing `else` is skip).
+- **Assertion**: `wp(assert P, Q) = safe(P) AND P AND Q`.
+- **Return**: `wp(return e, Q) = safe(e) AND Post_f[result := e]` and `wp(return, Q) = Post_f` (`Q` is ignored).
+- **Function Calls**: `wp(x = g(args), Q) = safe(args, left to right) AND Pre_g[params := args] AND forall r. (Assume_g[params := args, result := r] => Q[x := r])`, where `Assume_g` is the conjunction of `g`'s ensures WITHOUT their `safe()` parts (`g`'s own verification establishes them). A void call has no `r` and no `x`.
+
+#### 4.3.3 Loop Rule and Obligations
+For loop `while c invariant I1..Ik decreases V { B }`:
+Let `Inv = AND (safe(Ii) AND Ii)`, `M` = outer variables (including arrays) assigned in `B`, and `v0` a fresh variable of `V`'s type.
+The loop yields these obligations:
+- (entry) `Inv`
+- (well-formed) `forall M. Inv => safe(c) AND safe(V) AND 0 <= V`
+- (preserve and decrease) `forall M. (Inv AND c AND V = v0) => wp(B, Inv AND safe(V) AND 0 <= V AND V < v0)`
+- (exit) `forall M. (Inv AND not c) => Q`
+Signed measures use signed comparisons.
+
+#### 4.3.4 Obligation Labeling and Separation
+Each top-level conjunct becomes a SEPARATE obligation with its own hypotheses and a label (rule name plus source span), so a failing check can be pointed at.
+
+#### 4.3.5 Safety Predicates (Extend-and-Compare)
+Safety predicates are defined once, by extend-and-compare, never as solver builtins:
+- `+`, `-`, `*` are computed in a widened bit-width (`w+1` for add and sub, `2w` for mul, extended per the type's signedness) and the result must lie within the type's `[MIN, MAX]`.
+- Unary `-` requires `a != MIN`.
+- `/` and `%` require `divisor != 0` and, for signed types, not `(a == MIN && divisor == -1)`.
+- A shift requires its amount to satisfy `0 <= amount < w` (unsigned: `amount < w`), and bits shifted out are lost silently.
+- An index requires `0 <= i < N`, compared after widening the index to a signed width of at least `bits + 1`.
+- `e as T` requires the value to lie within `T`'s bounds, compared after widening to a signed width of `max(src, dst) + 1`.
+After safety holds, operations are plain bit-vector operations (`bvadd`, `bvsdiv`, `bvlshr` for unsigned `>>`, `bvashr` for signed `>>`, and so on).
+
+#### 4.3.6 Quantifier Translations
+Quantifiers translate to:
+- `forall i. (lo <= i < hi) => B`
+- `exists i. (lo <= i < hi) AND B`
+with comparisons matching the bound type's signedness.
+
 ## 5. Encoding
 
 - Integers: SMT-LIB bit-vectors of the exact width (`QF_BV`, `QF_ABV` for arrays). Signed operations use the signed bit-vector operators.

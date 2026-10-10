@@ -11,8 +11,9 @@ None.
 - **S0a**: DONE (implemented, tests pass, unreviewed) - restored headings and bumped version to 0.1.3-draft.
 - **S0b**: DONE (implemented, tests pass, unreviewed) - safety rules for quantifiers, old, result, absorbing errors.
 - **S0c**: DONE (implemented, tests pass, unreviewed) - M2 rulings codified into §2.2 and §2.3.
-- **S0d**: In progress
-- **S1**: Pending
+- **S0d**: DONE (implemented, tests pass, unreviewed) - formal obligations, contracts, extend-and-compare safety predicates, and quantifier rules.
+- **S0 (Summary)**: DONE (all 4 sub-steps committed, tagged checkpoint/s0).
+- **S1**: In progress
 - **S2**: Pending
 - **S3**: Pending
 - **S4**: Pending
