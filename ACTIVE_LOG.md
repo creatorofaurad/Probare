@@ -110,3 +110,19 @@
 - **Decisions**: Preserved `sema_hoisting_rules.rs` byte-for-byte unmodified per Fence 3.
 - **OPEN QUESTIONS**:
   - `crates/probare-sema/tests/sema_hoisting_rules.rs` as committed in pre-overnight has lines exceeding standard rustfmt thresholds; running unconstrained `cargo fmt` reformats it, but doing so would break byte-for-byte equality against `pre-overnight`. It is kept untouched per Hard Fence 3.
+
+## Step S2: Logic IR (`probare-ir`)
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-ir/src/sort.rs`: Implemented `Sort` (`Bool`, `BitVec(u32)`, `Array(Sort, Sort)`).
+  - `crates/probare-ir/src/term.rs`: Implemented `Term` (variables, bit-vector literals, unary/binary BV ops, sign/zero extension, extract, array select/store).
+  - `crates/probare-ir/src/formula.rs`: Implemented `Formula` (True, False, Var, Not, And, Or, Implies, Iff, Eq, BV comparisons BvULt/BvULe/BvUGt/BvUGe/BvSLt/BvSLe/BvSGt/BvSGe, and bounded quantifiers Forall/Exists). Implemented `std::ops::Not` for `Formula`.
+  - `crates/probare-ir/src/predicates.rs`: Implemented extend-and-compare safety predicates for `+`, `-`, `*`, unary `-`, `/`, `%`, shifts, array index, and integer casts per §4.3.5.
+  - `crates/probare-ir/src/eval.rs`: Implemented concrete evaluator `eval_term` and `eval_formula` supporting bit-vector arithmetic, array lookups, and bounded quantifier domain extraction.
+  - `crates/probare-ir/tests/safety_predicates_exhaustive.rs`: Added 12 exhaustive unit tests for all safety predicates against mathematical `i128` arithmetic over all values for 8-bit types.
+- **Test Results**:
+  - All 12 exhaustive safety predicate tests pass.
+  - All workspace tests pass.
+  - Clippy and Lean checks 100% green.
+- **Decisions**: Safety predicates use extend-and-compare logic matching §4.3.5 exactly.
+- **OPEN QUESTIONS**: None.

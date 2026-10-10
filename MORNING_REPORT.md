@@ -14,7 +14,7 @@ None.
 - **S0d**: DONE (implemented, tests pass, unreviewed) - formal obligations, contracts, extend-and-compare safety predicates, and quantifier rules.
 - **S0 (Summary)**: DONE (all 4 sub-steps committed, tagged checkpoint/s0).
 - **S1**: DONE (implemented, tests pass, unreviewed) - M2 lowering completed, call restrictions implemented per Rulings 13 and 14, short-circuit, evaluation order, and shadowing tests pass. Tagged checkpoint/m2.
-- **S2**: In progress
+- **S2**: DONE (implemented, tests pass, unreviewed) - Logic IR (`probare-ir`) with Sort, Term, Formula, extend-and-compare safety predicates, concrete evaluator, and exhaustive 8-bit safety tests. Tagged checkpoint/m5a.
 - **S3**: Pending
 - **S4**: Pending
 - **S5**: Pending
