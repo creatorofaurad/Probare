@@ -1,8 +1,6 @@
-# ADR 0005: Use chumsky for parsing Probare-core / Forge-core
+# ADR 0005: Hand-written lexer and recursive-descent parser for Forge-syntax
 
-- Status: proposed
-- Crate: `chumsky`
-- Version: `=0.9.3`
-- License: MIT
-- Reason: Module M1 (`forge-syntax`) requires a parser and lexer with precise span tracking and error recovery for the Probare-core grammar (spec §2.2). `chumsky` provides parser combinators that produce structured errors without panicking. Version 0.9.3 is the stable 0.9 release series, avoiding unstable alpha APIs while strictly adhering to `unsafe_code = "forbid"` and the zero-panic invariant on untrusted input.
-- Consequences: Adds `chumsky = "=0.9.3"` to `crates/forge-syntax/Cargo.toml`.
+- Status: rejected (original proposal for chumsky dependency rejected; hand-written zero-dependency approach accepted)
+- Decision: Do not add `chumsky` or any external dependency to `forge-syntax`. Implement a hand-written lexer and recursive-descent parser with precedence climbing for binary operators in `forge-syntax` using only the Rust standard library.
+- Reason: Keeps the trusted base entirely dependency-free per ADR 0004 and the zero-dependency mandate for trusted crates. A recursive-descent parser with explicit nesting-depth bounds (limit 256) ensures total stack safety, zero heap explosion, and predictable error reporting without third-party supply chain risks.
+- Consequences: Parser and lexer are maintained directly in `crates/forge-syntax`.

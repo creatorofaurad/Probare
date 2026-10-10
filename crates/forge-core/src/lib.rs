@@ -13,4 +13,4 @@ pub use span::Span;
 
 /// Version of the Forge-core specification this build implements.
 /// Appears in every machine-readable output. See `spec/`.
-pub const SPEC_VERSION: &str = "0.1.0-draft";
+pub const SPEC_VERSION: &str = "0.1.1-draft";
