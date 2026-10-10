@@ -82,8 +82,10 @@ name = "probare-vcgen"
 version = "0.0.0"
 dependencies = [
  "probare-core",
+ "probare-interp",
  "probare-ir",
  "probare-sema",
+ "probare-syntax",
 ]
 
 [[package]]

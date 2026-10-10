@@ -126,3 +126,22 @@
   - Clippy and Lean checks 100% green.
 - **Decisions**: Safety predicates use extend-and-compare logic matching §4.3.5 exactly.
 - **OPEN QUESTIONS**: None.
+
+## Step S3: Weakest-Precondition Generator (`probare-vcgen`)
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-ir/src/term.rs`, `crates/probare-ir/src/formula.rs`: Added capture-avoiding `substitute` and `free_vars` methods for substitution calculus.
+  - `crates/probare-vcgen/src/obligation.rs`: Implemented `ObligationId` and `Obligation { id, label, span, hypotheses, goal }`.
+  - `crates/probare-vcgen/src/error.rs`: Implemented `VcError`.
+  - `crates/probare-vcgen/src/expr.rs`: Implemented `expr_to_term`, `expr_to_formula`, `safe_expr`, `type_to_sort`, `var_symbol`, `extend_to_64`, and `TypeExt` bit-width/signedness traits.
+  - `crates/probare-vcgen/src/generator.rs`: Implemented backwards weakest-precondition engine and obligation separation for assignment, array index store, statement sequences, conditional branches, assertions, return statements, function calls with Pre_g/Assume_g, and loops with fresh v0 and outer modified variable quantification M.
+  - `crates/probare-vcgen/tests/wp_rules_handworked.rs`: 7 unit tests verifying hand-worked weakest-precondition formulas per construct from §4.3.
+  - `crates/probare-vcgen/tests/conformance_vcs.rs`: Conformance 001 (`add_guarded`), Conformance 002 (`add_unguarded`), and Conformance 003 (`abs`) verification tests.
+  - `crates/probare-vcgen/tests/soundness_differential.rs`: Soundness differential test over 7,500 deterministic pseudo-random inputs testing `requires holds AND all obligations hold == interpreter finishes without error AND ensures hold` with 100% agreement.
+- **Test Results**:
+  - 13/13 unit and integration tests passing in `probare-vcgen`.
+  - Workspace total: 120+ tests green.
+  - Clippy and Lean checks 100% green.
+- **Decisions**: Preserved exact wp rules from §4.3 without heuristic approximations.
+- **OPEN QUESTIONS**: None.
+

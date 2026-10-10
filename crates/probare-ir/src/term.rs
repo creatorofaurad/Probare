@@ -116,4 +116,139 @@ impl Term {
     pub fn bit_width(&self) -> Option<u32> {
         self.sort()?.bit_width()
     }
+
+    /// Collects all free variable names occurring in the term.
+    pub fn free_vars(&self, set: &mut std::collections::HashSet<String>) {
+        match self {
+            Term::Var(name, _) => {
+                set.insert(name.clone());
+            }
+            Term::BoolLit(_) | Term::BitVecLit(_, _) => {}
+            Term::BVAdd(a, b)
+            | Term::BVSub(a, b)
+            | Term::BVMul(a, b)
+            | Term::BVUDiv(a, b)
+            | Term::BVSDiv(a, b)
+            | Term::BVURem(a, b)
+            | Term::BVSRem(a, b)
+            | Term::BVAnd(a, b)
+            | Term::BVOr(a, b)
+            | Term::BVXor(a, b)
+            | Term::BVShl(a, b)
+            | Term::BVLshr(a, b)
+            | Term::BVAshr(a, b)
+            | Term::Select(a, b) => {
+                a.free_vars(set);
+                b.free_vars(set);
+            }
+            Term::BVNeg(a)
+            | Term::BVNot(a)
+            | Term::ZeroExtend(_, a)
+            | Term::SignExtend(_, a)
+            | Term::Extract(_, _, a) => {
+                a.free_vars(set);
+            }
+            Term::Store(a, b, c) => {
+                a.free_vars(set);
+                b.free_vars(set);
+                c.free_vars(set);
+            }
+            Term::Ite(c, a, b) => {
+                c.free_vars(set);
+                a.free_vars(set);
+                b.free_vars(set);
+            }
+        }
+    }
+
+    /// Substitutes free occurrences of `target_var` with `replacement`.
+    pub fn substitute(&self, target_var: &str, replacement: &Term) -> Term {
+        match self {
+            Term::Var(name, _) => {
+                if name == target_var {
+                    replacement.clone()
+                } else {
+                    self.clone()
+                }
+            }
+            Term::BoolLit(_) | Term::BitVecLit(_, _) => self.clone(),
+            Term::BVAdd(a, b) => Term::BVAdd(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVSub(a, b) => Term::BVSub(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVMul(a, b) => Term::BVMul(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVUDiv(a, b) => Term::BVUDiv(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVSDiv(a, b) => Term::BVSDiv(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVURem(a, b) => Term::BVURem(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVSRem(a, b) => Term::BVSRem(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVNeg(a) => Term::BVNeg(Box::new(a.substitute(target_var, replacement))),
+            Term::BVAnd(a, b) => Term::BVAnd(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVOr(a, b) => Term::BVOr(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVXor(a, b) => Term::BVXor(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVNot(a) => Term::BVNot(Box::new(a.substitute(target_var, replacement))),
+            Term::BVShl(a, b) => Term::BVShl(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVLshr(a, b) => Term::BVLshr(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::BVAshr(a, b) => Term::BVAshr(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::ZeroExtend(k, a) => {
+                Term::ZeroExtend(*k, Box::new(a.substitute(target_var, replacement)))
+            }
+            Term::SignExtend(k, a) => {
+                Term::SignExtend(*k, Box::new(a.substitute(target_var, replacement)))
+            }
+            Term::Extract(hi, lo, a) => {
+                Term::Extract(*hi, *lo, Box::new(a.substitute(target_var, replacement)))
+            }
+            Term::Select(a, b) => Term::Select(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::Store(a, b, c) => Term::Store(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+                Box::new(c.substitute(target_var, replacement)),
+            ),
+            Term::Ite(c, a, b) => Term::Ite(
+                Box::new(c.substitute(target_var, replacement)),
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+        }
+    }
 }

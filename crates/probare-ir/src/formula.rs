@@ -147,6 +147,253 @@ impl Formula {
             body: Box::new(body),
         }
     }
+
+    /// Collects all free variable names occurring in the formula.
+    pub fn free_vars(&self, set: &mut std::collections::HashSet<String>) {
+        match self {
+            Formula::True | Formula::False => {}
+            Formula::Var(name) => {
+                set.insert(name.clone());
+            }
+            Formula::Not(p) => p.free_vars(set),
+            Formula::And(list) | Formula::Or(list) => {
+                for p in list {
+                    p.free_vars(set);
+                }
+            }
+            Formula::Implies(a, b) | Formula::Iff(a, b) => {
+                a.free_vars(set);
+                b.free_vars(set);
+            }
+            Formula::Eq(a, b)
+            | Formula::BvULt(a, b)
+            | Formula::BvULe(a, b)
+            | Formula::BvUGt(a, b)
+            | Formula::BvUGe(a, b)
+            | Formula::BvSLt(a, b)
+            | Formula::BvSLe(a, b)
+            | Formula::BvSGt(a, b)
+            | Formula::BvSGe(a, b) => {
+                a.free_vars(set);
+                b.free_vars(set);
+            }
+            Formula::Forall { var, body, .. } | Formula::Exists { var, body, .. } => {
+                let mut inner_set = std::collections::HashSet::new();
+                body.free_vars(&mut inner_set);
+                inner_set.remove(var);
+                set.extend(inner_set);
+            }
+        }
+    }
+
+    /// Substitutes free occurrences of `target_var` with `replacement` term.
+    pub fn substitute(&self, target_var: &str, replacement: &Term) -> Formula {
+        match self {
+            Formula::True => Formula::True,
+            Formula::False => Formula::False,
+            Formula::Var(name) => {
+                if name == target_var {
+                    match replacement {
+                        Term::BoolLit(true) => Formula::True,
+                        Term::BoolLit(false) => Formula::False,
+                        Term::Var(other, Sort::Bool) => Formula::Var(other.clone()),
+                        _ => Formula::Eq(
+                            Box::new(replacement.clone()),
+                            Box::new(Term::BoolLit(true)),
+                        ),
+                    }
+                } else {
+                    self.clone()
+                }
+            }
+            Formula::Not(p) => Formula::negate(p.substitute(target_var, replacement)),
+            Formula::And(list) => Formula::and(
+                list.iter()
+                    .map(|p| p.substitute(target_var, replacement))
+                    .collect(),
+            ),
+            Formula::Or(list) => Formula::or(
+                list.iter()
+                    .map(|p| p.substitute(target_var, replacement))
+                    .collect(),
+            ),
+            Formula::Implies(a, b) => Formula::implies(
+                a.substitute(target_var, replacement),
+                b.substitute(target_var, replacement),
+            ),
+            Formula::Iff(a, b) => Formula::Iff(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::Eq(a, b) => Formula::eq(
+                a.substitute(target_var, replacement),
+                b.substitute(target_var, replacement),
+            ),
+            Formula::BvULt(a, b) => Formula::BvULt(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::BvULe(a, b) => Formula::BvULe(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::BvUGt(a, b) => Formula::BvUGt(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::BvUGe(a, b) => Formula::BvUGe(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::BvSLt(a, b) => Formula::BvSLt(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::BvSLe(a, b) => Formula::BvSLe(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::BvSGt(a, b) => Formula::BvSGt(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::BvSGe(a, b) => Formula::BvSGe(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+            ),
+            Formula::Forall { var, sort, body } => {
+                if var == target_var {
+                    self.clone()
+                } else {
+                    let mut repl_free = std::collections::HashSet::new();
+                    replacement.free_vars(&mut repl_free);
+                    if repl_free.contains(var) {
+                        let fresh_var = fresh_name(var, body, replacement);
+                        let renamed_body = body.substitute(
+                            var,
+                            &Term::Var(fresh_var.clone(), sort.clone()),
+                        );
+                        Formula::Forall {
+                            var: fresh_var,
+                            sort: sort.clone(),
+                            body: Box::new(renamed_body.substitute(target_var, replacement)),
+                        }
+                    } else {
+                        Formula::Forall {
+                            var: var.clone(),
+                            sort: sort.clone(),
+                            body: Box::new(body.substitute(target_var, replacement)),
+                        }
+                    }
+                }
+            }
+            Formula::Exists { var, sort, body } => {
+                if var == target_var {
+                    self.clone()
+                } else {
+                    let mut repl_free = std::collections::HashSet::new();
+                    replacement.free_vars(&mut repl_free);
+                    if repl_free.contains(var) {
+                        let fresh_var = fresh_name(var, body, replacement);
+                        let renamed_body = body.substitute(
+                            var,
+                            &Term::Var(fresh_var.clone(), sort.clone()),
+                        );
+                        Formula::Exists {
+                            var: fresh_var,
+                            sort: sort.clone(),
+                            body: Box::new(renamed_body.substitute(target_var, replacement)),
+                        }
+                    } else {
+                        Formula::Exists {
+                            var: var.clone(),
+                            sort: sort.clone(),
+                            body: Box::new(body.substitute(target_var, replacement)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Substitutes free occurrences of propositional variable `target_var` with `replacement` formula.
+    pub fn substitute_formula(&self, target_var: &str, replacement: &Formula) -> Formula {
+        match self {
+            Formula::True => Formula::True,
+            Formula::False => Formula::False,
+            Formula::Var(name) => {
+                if name == target_var {
+                    replacement.clone()
+                } else {
+                    self.clone()
+                }
+            }
+            Formula::Not(p) => Formula::negate(p.substitute_formula(target_var, replacement)),
+            Formula::And(list) => Formula::and(
+                list.iter()
+                    .map(|p| p.substitute_formula(target_var, replacement))
+                    .collect(),
+            ),
+            Formula::Or(list) => Formula::or(
+                list.iter()
+                    .map(|p| p.substitute_formula(target_var, replacement))
+                    .collect(),
+            ),
+            Formula::Implies(a, b) => Formula::implies(
+                a.substitute_formula(target_var, replacement),
+                b.substitute_formula(target_var, replacement),
+            ),
+            Formula::Iff(a, b) => Formula::Iff(
+                Box::new(a.substitute_formula(target_var, replacement)),
+                Box::new(b.substitute_formula(target_var, replacement)),
+            ),
+            Formula::Eq(a, b) => Formula::Eq(a.clone(), b.clone()),
+            Formula::BvULt(a, b) => Formula::BvULt(a.clone(), b.clone()),
+            Formula::BvULe(a, b) => Formula::BvULe(a.clone(), b.clone()),
+            Formula::BvUGt(a, b) => Formula::BvUGt(a.clone(), b.clone()),
+            Formula::BvUGe(a, b) => Formula::BvUGe(a.clone(), b.clone()),
+            Formula::BvSLt(a, b) => Formula::BvSLt(a.clone(), b.clone()),
+            Formula::BvSLe(a, b) => Formula::BvSLe(a.clone(), b.clone()),
+            Formula::BvSGt(a, b) => Formula::BvSGt(a.clone(), b.clone()),
+            Formula::BvSGe(a, b) => Formula::BvSGe(a.clone(), b.clone()),
+            Formula::Forall { var, sort, body } => {
+                if var == target_var {
+                    self.clone()
+                } else {
+                    Formula::Forall {
+                        var: var.clone(),
+                        sort: sort.clone(),
+                        body: Box::new(body.substitute_formula(target_var, replacement)),
+                    }
+                }
+            }
+            Formula::Exists { var, sort, body } => {
+                if var == target_var {
+                    self.clone()
+                } else {
+                    Formula::Exists {
+                        var: var.clone(),
+                        sort: sort.clone(),
+                        body: Box::new(body.substitute_formula(target_var, replacement)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fresh_name(base: &str, body: &Formula, repl: &Term) -> String {
+    let mut used = std::collections::HashSet::new();
+    body.free_vars(&mut used);
+    repl.free_vars(&mut used);
+    let mut idx = 0;
+    loop {
+        let candidate = format!("{}_{}", base, idx);
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
 }
 
 impl std::ops::Not for Formula {

@@ -16,3 +16,7 @@ workspace = true
 probare-core = { path = "../probare-core" }
 probare-sema = { path = "../probare-sema" }
 probare-ir = { path = "../probare-ir" }
+
+[dev-dependencies]
+probare-syntax = { path = "../probare-syntax" }
+probare-interp = { path = "../probare-interp" }

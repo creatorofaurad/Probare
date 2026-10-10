@@ -15,7 +15,7 @@ None.
 - **S0 (Summary)**: DONE (all 4 sub-steps committed, tagged checkpoint/s0).
 - **S1**: DONE (implemented, tests pass, unreviewed) - M2 lowering completed, call restrictions implemented per Rulings 13 and 14, short-circuit, evaluation order, and shadowing tests pass. Tagged checkpoint/m2.
 - **S2**: DONE (implemented, tests pass, unreviewed) - Logic IR (`probare-ir`) with Sort, Term, Formula, extend-and-compare safety predicates, concrete evaluator, and exhaustive 8-bit safety tests. Tagged checkpoint/m5a.
-- **S3**: Pending
+- **S3**: DONE (implemented, tests pass, unreviewed) - Weakest-precondition generator (probare-vcgen) per §4.3, labeled obligations, hand-worked wp unit tests, conformance cases, and 7,500-sample differential soundness verification against reference interpreter. Tagged checkpoint/m4.
 - **S4**: Pending
 - **S5**: Pending
 - **S6**: Pending
@@ -31,6 +31,7 @@ None.
 
 ## Design Decisions and Soundness-Critical Items
 - `[SOUNDNESS-CRITICAL]` S0b/S0d: Formalized bounded quantifier safety conditions, evaluation order absorbing error state semantics, and extend-and-compare predicates without relying on solver builtins.
+- `[SOUNDNESS-CRITICAL]` S3: Implemented backwards weakest-precondition calculus with full variable substitution and obligation labeling per §4.3. Verified soundness differentially over 7,500 deterministic pseudo-random inputs with 100% agreement against probare-interp.
 - `[DESIGN DECISION]` S1: Implemented Ruling 13 short-circuit call lowering with control flow (`let mut t = lhs; if t { hoisted; t = rhs; }` for `&&`, `if !t` for `||`).
 - `[DESIGN DECISION]` S1: Rejected calls in `while` loop conditions, `decreases` measures, loop invariants, and spec expressions with error code `E0024`.
 
