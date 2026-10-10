@@ -175,5 +175,28 @@
 - **Decisions**: Gate 3 targets direct SMT-LIB 2; WhyML emitter deferred to Gate 4.
 - **OPEN QUESTIONS**: None.
 
+## Step S6: Solver Subprocess Runner & Output Parser (`probare-driver`)
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-driver/src/model.rs`:
+    - Implemented `Model`, `ModelValue` (`BitVec`, `Bool`), and `parse_model` for extracting variable assignments from SMT-LIB 2 `(get-value ...)` output.
+    - Robust S-expression parser supporting bit-vectors (`#b...`, `#x...`, `(_ bvN W)`, `(bvneg ...)`), booleans, and piped symbols.
+  - `crates/probare-driver/src/parse.rs`:
+    - Implemented `parse_answer` mapping solver outputs to `SolverAnswer` (`Unsat`, `Sat(Model)`, `Unknown`, `Timeout`, `Crash`, `Malformed`).
+    - Enforced the invariant that a malformed model produces `Malformed`, never `Sat`.
+  - `crates/probare-driver/src/runner.rs`:
+    - Implemented `SolverConfig` (`z3`, `cvc5`, `custom`), `is_available` PATH checker, and `run_solver`.
+    - Executed child processes with process-group isolation (`cmd.process_group(0)`) and pipe communication on stdin/stdout without temporary file leaks.
+    - Handled timeouts using thread communication and process group termination (`kill -s KILL -<pid>`).
+  - `crates/probare-driver/tests/driver_tests.rs`:
+    - 14 tests covering all 6 outcomes via mock runners (`/bin/sh`), parsing edge cases, and real solver skip guards when tools are not installed.
+- **Test Results**:
+  - 14/14 tests passing in `probare-driver`.
+  - Workspace total: 140+ unit/integration tests passing.
+  - Clippy and Lean checks 100% green.
+- **Decisions**: Pure standard library process execution with process group kill; zero network or temporary file dependencies.
+- **OPEN QUESTIONS**: None.
+
+
 
 

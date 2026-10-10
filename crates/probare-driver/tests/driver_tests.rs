@@ -1,0 +1,205 @@
+//! Subprocess runner and mock tests for probare-driver.
+
+use std::time::Duration;
+
+use probare_driver::{
+    is_available, parse_answer, run_solver, ModelValue, SolverAnswer, SolverConfig,
+};
+
+#[test]
+fn test_parse_unsat() {
+    let stdout = "unsat\n";
+    let answer = parse_answer(stdout, "", Some(0), false);
+    assert_eq!(answer, SolverAnswer::Unsat);
+}
+
+#[test]
+fn test_parse_sat_with_model() {
+    let stdout = r#"
+sat
+(
+  (x #b00000001)
+  (y #x80)
+  (z (_ bv42 64))
+  (b true)
+  (f false)
+  (|p%0| #b11110000)
+)
+"#;
+    let answer = parse_answer(stdout, "", Some(0), false);
+    match answer {
+        SolverAnswer::Sat(model) => {
+            assert_eq!(
+                model.get("x"),
+                Some(&ModelValue::BitVec { width: 8, value: 1 })
+            );
+            assert_eq!(
+                model.get("y"),
+                Some(&ModelValue::BitVec {
+                    width: 8,
+                    value: 128
+                })
+            );
+            assert_eq!(
+                model.get("z"),
+                Some(&ModelValue::BitVec {
+                    width: 64,
+                    value: 42
+                })
+            );
+            assert_eq!(model.get("b"), Some(&ModelValue::Bool(true)));
+            assert_eq!(model.get("f"), Some(&ModelValue::Bool(false)));
+            assert_eq!(
+                model.get("p%0"),
+                Some(&ModelValue::BitVec {
+                    width: 8,
+                    value: 240
+                })
+            );
+        }
+        other => panic!("expected Sat(model), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_parse_sat_malformed_model_yields_malformed() {
+    // Malformed s-expression inside model
+    let stdout = "sat\n((x #b0001\n";
+    let answer = parse_answer(stdout, "", Some(0), false);
+    assert_eq!(answer, SolverAnswer::Malformed);
+}
+
+#[test]
+fn test_parse_unknown() {
+    let stdout = "unknown\n";
+    let answer = parse_answer(stdout, "", Some(0), false);
+    assert_eq!(answer, SolverAnswer::Unknown);
+}
+
+#[test]
+fn test_parse_crash_on_nonzero_exit() {
+    let answer = parse_answer("", "fatal error: aborted", Some(134), false);
+    assert_eq!(answer, SolverAnswer::Crash);
+}
+
+#[test]
+fn test_parse_malformed_output() {
+    let stdout = "(error \"unsupported logic\")\n";
+    let answer = parse_answer(stdout, "", Some(0), false);
+    assert_eq!(answer, SolverAnswer::Malformed);
+}
+
+fn require_ok<T>(res: Result<T, std::io::Error>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected runner error: {e}"),
+    }
+}
+
+#[test]
+fn test_mock_runner_unsat() {
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(2),
+        vec!["-c".to_string(), "echo unsat".to_string()],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(result, SolverAnswer::Unsat);
+}
+
+#[test]
+fn test_mock_runner_sat_with_model() {
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(2),
+        vec![
+            "-c".to_string(),
+            "echo sat; echo '((x #b00000010))'".to_string(),
+        ],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)\n(get-value (x))"));
+    match result {
+        SolverAnswer::Sat(model) => {
+            assert_eq!(
+                model.get("x"),
+                Some(&ModelValue::BitVec { width: 8, value: 2 })
+            );
+        }
+        other => panic!("expected Sat(model), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_mock_runner_unknown() {
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(2),
+        vec!["-c".to_string(), "echo unknown".to_string()],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(result, SolverAnswer::Unknown);
+}
+
+#[test]
+fn test_mock_runner_timeout() {
+    // Process that sleeps longer than timeout
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_millis(50),
+        vec!["-c".to_string(), "sleep 2".to_string()],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(result, SolverAnswer::Timeout);
+}
+
+#[test]
+fn test_mock_runner_crash() {
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(2),
+        vec![
+            "-c".to_string(),
+            "echo 'core dumped' >&2; exit 1".to_string(),
+        ],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(result, SolverAnswer::Crash);
+}
+
+#[test]
+fn test_mock_runner_malformed() {
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(2),
+        vec![
+            "-c".to_string(),
+            "echo '(error \"syntax error at line 1\")'".to_string(),
+        ],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(result, SolverAnswer::Malformed);
+}
+
+#[test]
+fn test_real_z3_if_installed() {
+    if !is_available("z3") {
+        println!("SKIPPED: z3 not installed");
+        return;
+    }
+    let config = SolverConfig::z3(Duration::from_secs(2));
+    let script = "(set-logic QF_BV)\n(check-sat)\n";
+    let result = require_ok(run_solver(&config, script));
+    assert_eq!(result, SolverAnswer::Sat(probare_driver::Model::default()));
+}
+
+#[test]
+fn test_real_cvc5_if_installed() {
+    if !is_available("cvc5") {
+        println!("SKIPPED: cvc5 not installed");
+        return;
+    }
+    let config = SolverConfig::cvc5(Duration::from_secs(2));
+    let script = "(set-logic QF_BV)\n(check-sat)\n";
+    let result = require_ok(run_solver(&config, script));
+    assert_eq!(result, SolverAnswer::Sat(probare_driver::Model::default()));
+}

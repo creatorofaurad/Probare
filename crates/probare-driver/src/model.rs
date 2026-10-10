@@ -1,0 +1,310 @@
+//! Model representation and SMT-LIB 2 model parser.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Extracted model value from solver output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelValue {
+    /// Bit-vector value with bit-width and unsigned/2's-complement value.
+    BitVec {
+        /// Bit-width of the bit-vector.
+        width: u32,
+        /// Concrete value.
+        value: i128,
+    },
+    /// Boolean value.
+    Bool(bool),
+}
+
+impl ModelValue {
+    /// Returns the integer value if this is a bit-vector.
+    pub fn as_i128(&self) -> Option<i128> {
+        match self {
+            Self::BitVec { value, .. } => Some(*value),
+            Self::Bool(_) => None,
+        }
+    }
+
+    /// Returns the bool value if this is a boolean.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::BitVec { .. } => None,
+        }
+    }
+}
+
+/// Variable assignments extracted from a counter-model.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Model {
+    /// Bindings from variable name to model value.
+    pub bindings: BTreeMap<String, ModelValue>,
+}
+
+impl Model {
+    /// Creates an empty model.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the value bound to the given variable name.
+    pub fn get(&self, name: &str) -> Option<&ModelValue> {
+        self.bindings.get(name)
+    }
+
+    /// Returns integer value for a variable.
+    pub fn get_i128(&self, name: &str) -> Option<i128> {
+        self.get(name).and_then(|v| v.as_i128())
+    }
+
+    /// Returns bool value for a variable.
+    pub fn get_bool(&self, name: &str) -> Option<bool> {
+        self.get(name).and_then(|v| v.as_bool())
+    }
+
+    /// Inserts a variable binding.
+    pub fn insert(&mut self, name: String, val: ModelValue) {
+        self.bindings.insert(name, val);
+    }
+}
+
+/// Errors that can occur when parsing a solver model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelParseError {
+    /// Syntax error or unexpected token.
+    SyntaxError(String),
+    /// Unbalanced or malformed S-expression.
+    MalformedSExpr,
+    /// Unrecognized value representation.
+    InvalidValue(String),
+}
+
+impl fmt::Display for ModelParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SyntaxError(msg) => write!(f, "model syntax error: {msg}"),
+            Self::MalformedSExpr => write!(f, "malformed or unbalanced S-expression in model"),
+            Self::InvalidValue(val) => write!(f, "invalid model value: {val}"),
+        }
+    }
+}
+
+impl std::error::Error for ModelParseError {}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Open,
+    Close,
+    Atom(String),
+}
+
+fn tokenize(input: &str) -> Result<Vec<Token>, ModelParseError> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == ';' {
+            // Comment until newline
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '(' {
+            tokens.push(Token::Open);
+            i += 1;
+        } else if c == ')' {
+            tokens.push(Token::Close);
+            i += 1;
+        } else if c == '|' {
+            // Quoted symbol
+            i += 1;
+            let mut sym = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '|' {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                sym.push(chars[i]);
+                i += 1;
+            }
+            if !closed {
+                return Err(ModelParseError::SyntaxError("unclosed | symbol".into()));
+            }
+            tokens.push(Token::Atom(sym));
+        } else {
+            // Standard atom
+            let mut atom = String::new();
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && chars[i] != '('
+                && chars[i] != ')'
+                && chars[i] != ';'
+                && chars[i] != '|'
+            {
+                atom.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(Token::Atom(atom));
+        }
+    }
+
+    Ok(tokens)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SExpr {
+    Atom(String),
+    List(Vec<SExpr>),
+}
+
+fn parse_sexpr(tokens: &[Token], pos: &mut usize) -> Result<SExpr, ModelParseError> {
+    if *pos >= tokens.len() {
+        return Err(ModelParseError::MalformedSExpr);
+    }
+
+    match &tokens[*pos] {
+        Token::Open => {
+            *pos += 1;
+            let mut list = Vec::new();
+            while *pos < tokens.len() && tokens[*pos] != Token::Close {
+                let elem = parse_sexpr(tokens, pos)?;
+                list.push(elem);
+            }
+            if *pos >= tokens.len() || tokens[*pos] != Token::Close {
+                return Err(ModelParseError::MalformedSExpr);
+            }
+            *pos += 1;
+            Ok(SExpr::List(list))
+        }
+        Token::Atom(s) => {
+            *pos += 1;
+            Ok(SExpr::Atom(s.clone()))
+        }
+        Token::Close => Err(ModelParseError::MalformedSExpr),
+    }
+}
+
+fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
+    match sexpr {
+        SExpr::Atom(s) => {
+            if let Some(rest) = s.strip_prefix("#b") {
+                if rest.is_empty() || !rest.chars().all(|c| c == '0' || c == '1') {
+                    return Err(ModelParseError::InvalidValue(s.clone()));
+                }
+                let width = rest.len() as u32;
+                let value = i128::from_str_radix(rest, 2)
+                    .map_err(|_| ModelParseError::InvalidValue(s.clone()))?;
+                Ok(ModelValue::BitVec { width, value })
+            } else if let Some(rest) = s.strip_prefix("#x") {
+                if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(ModelParseError::InvalidValue(s.clone()));
+                }
+                let width = (rest.len() * 4) as u32;
+                let value = i128::from_str_radix(rest, 16)
+                    .map_err(|_| ModelParseError::InvalidValue(s.clone()))?;
+                Ok(ModelValue::BitVec { width, value })
+            } else if s == "true" {
+                Ok(ModelValue::Bool(true))
+            } else if s == "false" {
+                Ok(ModelValue::Bool(false))
+            } else if let Ok(val) = s.parse::<i128>() {
+                Ok(ModelValue::BitVec {
+                    width: 64,
+                    value: val,
+                })
+            } else {
+                Err(ModelParseError::InvalidValue(s.clone()))
+            }
+        }
+        SExpr::List(items) => {
+            // Handle (_ bvN W)
+            if items.len() == 3 {
+                if let (SExpr::Atom(underscore), SExpr::Atom(bv_s), SExpr::Atom(w_s)) =
+                    (&items[0], &items[1], &items[2])
+                {
+                    if underscore == "_" && bv_s.starts_with("bv") {
+                        let val_s = &bv_s[2..];
+                        let val = val_s
+                            .parse::<i128>()
+                            .map_err(|_| ModelParseError::InvalidValue(bv_s.clone()))?;
+                        let width = w_s
+                            .parse::<u32>()
+                            .map_err(|_| ModelParseError::InvalidValue(w_s.clone()))?;
+                        return Ok(ModelValue::BitVec { width, value: val });
+                    }
+                }
+            }
+            // Handle (bvneg (_ bvN W))
+            if items.len() == 2 {
+                if let (SExpr::Atom(op), sub) = (&items[0], &items[1]) {
+                    if op == "bvneg" {
+                        let sub_val = parse_value(sub)?;
+                        if let ModelValue::BitVec { width, value } = sub_val {
+                            let mask = if width >= 128 {
+                                !0
+                            } else {
+                                (1i128 << width) - 1
+                            };
+                            let neg_val = (-value) & mask;
+                            return Ok(ModelValue::BitVec {
+                                width,
+                                value: neg_val,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(ModelParseError::InvalidValue(format!("{sexpr:?}")))
+        }
+    }
+}
+
+/// Parses an SMT-LIB 2 `(get-value ...)` output response into a [`Model`].
+pub fn parse_model(input: &str) -> Result<Model, ModelParseError> {
+    let tokens = tokenize(input)?;
+    if tokens.is_empty() {
+        return Ok(Model::default());
+    }
+
+    let mut pos = 0;
+    let sexpr = parse_sexpr(&tokens, &mut pos)?;
+    if pos != tokens.len() {
+        return Err(ModelParseError::MalformedSExpr);
+    }
+
+    let mut model = Model::new();
+    match sexpr {
+        SExpr::List(pairs) => {
+            for pair in pairs {
+                match pair {
+                    SExpr::List(items) if items.len() == 2 => {
+                        let var_name = match &items[0] {
+                            SExpr::Atom(name) => name.clone(),
+                            _ => {
+                                return Err(ModelParseError::SyntaxError(
+                                    "expected variable name atom".into(),
+                                ))
+                            }
+                        };
+                        let val = parse_value(&items[1])?;
+                        model.insert(var_name, val);
+                    }
+                    _ => {
+                        return Err(ModelParseError::SyntaxError(
+                            "expected (var value) pair".into(),
+                        ))
+                    }
+                }
+            }
+        }
+        _ => return Err(ModelParseError::SyntaxError("expected outer list".into())),
+    }
+
+    Ok(model)
+}
