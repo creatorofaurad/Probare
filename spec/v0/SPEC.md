@@ -89,6 +89,8 @@ Expressions evaluate left-to-right, with short-circuiting for boolean and implic
 - `a || b`: evaluates `a`; if `true`, returns `true` without evaluating `b`.
 - `P ==> Q` (in specifications): evaluates `P`; if `false`, returns `true` without evaluating `Q`.
 
+If evaluating an operand reaches an error state, the whole expression is in that error state and later operands are not evaluated.
+
 ### 3.2 Error states
 Execution moves to `Err(kind)` on any of:
 - `Overflow` for `+ - *` and unary `-` when the exact mathematical result does not fit the type,
@@ -113,6 +115,9 @@ Weakest-precondition rules (`safe(e)` defined below):
 - `safe(a && b) = safe(a) ∧ (a ⇒ safe(b))`
 - `safe(a || b) = safe(a) ∧ (¬a ⇒ safe(b))`
 - `safe(P ==> Q) = safe(P) ∧ (P ⇒ safe(Q))`
+- `safe(forall i in lo..hi: B) = safe(lo) ∧ safe(hi) ∧ (∀i. (lo ≤ i < hi ⇒ safe(B)))`; same for `exists`. A `forall` over an empty range is true; an `exists` over an empty range is false. The bound variable has the type of the bounds.
+- `safe(old(e)) = safe(e)` in the function-entry state. `result` is always safe.
+- If evaluating an operand reaches an error state, the whole expression is in that error state and later operands are not evaluated.
 - For all other operators: `safe(op(e1, ..., en)) = safe(e1) ∧ ... ∧ safe(en) ∧ op_safe(e1, ..., en)` per §3.2.
 
 ### 4.2 Weakest-precondition rules

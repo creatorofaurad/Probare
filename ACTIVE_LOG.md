@@ -65,3 +65,11 @@
   - `spec/v0/SPEC.md`: Restored `## 3. Semantics` heading, added `### 4.2 Weakest-precondition rules` and `### 4.3 Obligations and contracts`.
 - **Decisions**: Structural alignment with Charles's approved spec layout.
 - **OPEN QUESTIONS**: None for S0a.
+
+## Step S0b: Safety Rules Amendments
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `spec/v0/SPEC.md`: Added safety conditions for `forall` and `exists` bounded ranges, `old(e)`, `result`, and absorbing evaluation error semantics in §3.1 and §4.1.
+  - `spec/CHANGELOG.md`: Documented S0b changes.
+- **Decisions**: Preserved soundness-critical pre-approved definitions verbatim.
+- **OPEN QUESTIONS**: None for S0b.

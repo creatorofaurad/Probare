@@ -9,8 +9,8 @@ None.
 ## Summary per Step
 - **Session Start**: Branch `overnight/build` initialized, base tag `pre-overnight` created.
 - **S0a**: DONE (implemented, tests pass, unreviewed) - restored headings and bumped version to 0.1.3-draft.
-- **S0b**: In progress
-- **S0c**: Pending
+- **S0b**: DONE (implemented, tests pass, unreviewed) - safety rules for quantifiers, old, result, absorbing errors.
+- **S0c**: In progress
 - **S0d**: Pending
 - **S1**: Pending
 - **S2**: Pending
