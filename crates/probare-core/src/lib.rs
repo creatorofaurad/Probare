@@ -13,4 +13,4 @@ pub use span::Span;
 
 /// Version of the Probare-core specification this build implements.
 /// Appears in every machine-readable output. See `spec/`.
-pub const SPEC_VERSION: &str = "0.1.2-draft";
+pub const SPEC_VERSION: &str = "0.1.3-draft";

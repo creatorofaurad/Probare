@@ -1,0 +1,44 @@
+# Probare Overnight Build Report
+
+**STATUS: UNREVIEWED**
+All work completed tonight is UNREVIEWED. It is implemented, tests pass, but has not been verified or audited by a human.
+
+## FATAL Issues
+None.
+
+## Summary per Step
+- **Session Start**: Branch `overnight/build` initialized, base tag `pre-overnight` created.
+- **S0a**: DONE (implemented, tests pass, unreviewed) - restored headings and bumped version to 0.1.3-draft.
+- **S0b**: In progress
+- **S0c**: Pending
+- **S0d**: Pending
+- **S1**: Pending
+- **S2**: Pending
+- **S3**: Pending
+- **S4**: Pending
+- **S5**: Pending
+- **S6**: Pending
+- **S7**: Pending
+- **S8**: Pending
+- **S9**: Pending
+
+## Solvers Installed on System
+- z3: MISSING
+- cvc5: MISSING
+- why3: MISSING
+*(All solver-dependent steps will use mock runners or skip real-solver execution with explicit notices.)*
+
+## Design Decisions and Soundness-Critical Items
+(Will be recorded as steps execute)
+
+## Spec Gaps and Conservative Choices
+(Will be recorded as steps execute)
+
+## Skipped Tests
+None yet.
+
+## Morning Verification Instructions
+Run:
+```sh
+tools/morning-check.sh
+```

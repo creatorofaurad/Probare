@@ -1,6 +1,6 @@
 # Probare-core v0 Specification (Gate 1)
 
-Status: draft for implementation. Everything here is a requirement on the implementation; nothing in it may be "improved" by the implementer without the spec being changed first.
+Status: draft for implementation (0.1.3-draft). Everything here is a requirement on the implementation; nothing in it may be "improved" by the implementer without the spec being changed first.
 
 ## 0. Scope
 
@@ -80,6 +80,8 @@ Calls are allowed only to functions declared **earlier** in the file (acyclic ca
 ### 2.3 Typing
 Strict: no implicit conversions; `as` is the only conversion (§3.3). Binary operands have the same type. Comparison yields `bool`. `decreases` expression must be an unsigned type or a non-negative signed value (obligation, §4).
 
+## 3. Semantics
+
 ### 3.1 State and Evaluation Order
 A state maps each variable to a value (bool, fixed-width integer, or array of such). Execution is small-step over (statement, state).
 Expressions evaluate left-to-right, with short-circuiting for boolean and implication operators:
@@ -113,6 +115,8 @@ Weakest-precondition rules (`safe(e)` defined below):
 - `safe(P ==> Q) = safe(P) ∧ (P ⇒ safe(Q))`
 - For all other operators: `safe(op(e1, ..., en)) = safe(e1) ∧ ... ∧ safe(en) ∧ op_safe(e1, ..., en)` per §3.2.
 
+### 4.2 Weakest-precondition rules
+
 | Construct | wp(S, Q) |
 |---|---|
 | `x = e` | `safe(e) ∧ Q[e/x]` |
@@ -134,6 +138,8 @@ I
 ```
 
 `old(e)` in `ensures` refers to the value at function entry. Each function yields one top-level VC: `requires ⇒ wp(body, true)` combined with the `return`/fall-through rules. Obligations are split into independent goals with a label saying which rule and source line produced each, so diagnostics can point at the exact failing check.
+
+### 4.3 Obligations and contracts
 
 ## 5. Encoding
 

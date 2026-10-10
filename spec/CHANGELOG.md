@@ -1,5 +1,8 @@
 # Spec changelog
 
+## 0.1.3-draft
+- Restored semantics and verification condition structural headings (§3, §4.2, §4.3).
+
 ## 0.1.2-draft
 - Soundness-critical semantics and verification condition clarifications (Rulings 11 and 12):
   - Evaluation order and short-circuiting: `&&` and `||` short-circuit in executable code; `P ==> Q` short-circuits in specifications (evaluates `Q` only if `P` holds); other operators evaluate left-to-right.

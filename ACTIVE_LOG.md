@@ -56,3 +56,12 @@
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
 - `cargo test --workspace`: PASS (18 tests green)
 - `tools/check-lean-clean.sh`: PASS
+
+## Step S0a: Spec Structure Restoration
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-core/src/lib.rs`: Bump `SPEC_VERSION` to `0.1.3-draft`.
+  - `spec/CHANGELOG.md`: Added `0.1.3-draft` header.
+  - `spec/v0/SPEC.md`: Restored `## 3. Semantics` heading, added `### 4.2 Weakest-precondition rules` and `### 4.3 Obligations and contracts`.
+- **Decisions**: Structural alignment with Charles's approved spec layout.
+- **OPEN QUESTIONS**: None for S0a.
