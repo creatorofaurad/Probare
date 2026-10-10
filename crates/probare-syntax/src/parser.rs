@@ -178,7 +178,7 @@ impl Parser {
     fn parse_fn_decl(&mut self) -> Result<FnDecl, SyntaxError> {
         let fn_span = self.consume(&TokenKind::Fn, "fn")?.span;
 
-        let (name, name_span) = match self.peek().kind.clone() {
+        let (name, _name_span) = match self.peek().kind.clone() {
             TokenKind::Ident(s) => {
                 let span = self.peek().span;
                 self.advance();
@@ -198,10 +198,10 @@ impl Parser {
         let mut params = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
-                let param_name = match self.peek().kind.clone() {
+                let (param_name, param_name_span) = match self.peek().kind.clone() {
                     TokenKind::Ident(s) => {
-                        self.advance();
-                        s
+                        let tok = self.advance();
+                        (s, tok.span)
                     }
                     _ => {
                         let tok = self.peek();
@@ -214,7 +214,7 @@ impl Parser {
                 };
                 self.consume(&TokenKind::Colon, ":")?;
                 let (ty, _) = self.parse_type()?;
-                let p_span = name_span.merge(self.tokens[self.pos - 1].span);
+                let p_span = param_name_span.merge(self.tokens[self.pos - 1].span);
                 params.push(Param {
                     name: param_name,
                     ty,
