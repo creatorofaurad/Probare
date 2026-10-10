@@ -1,5 +1,5 @@
 [package]
-name = "forge-interp"
+name = "probare-interp"
 description = "Reference interpreter: executable semantics and test oracle (spec section 3)"
 version.workspace = true
 edition.workspace = true
@@ -13,5 +13,5 @@ trust = "trusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
-forge-sema = { path = "../forge-sema" }
+probare-core = { path = "../probare-core" }
+probare-sema = { path = "../probare-sema" }

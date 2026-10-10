@@ -2,8 +2,8 @@
 
 A `Proved` result is only as trustworthy as everything listed here.
 
-**Trusted:** forge-core, forge-syntax, forge-sema, forge-interp,
-forge-vcgen, forge-verdict, the Why3 translation, Z3, cvc5, the Lean kernel.
+**Trusted:** probare-core, probare-syntax, probare-sema, probare-interp,
+probare-vcgen, probare-verdict, the Why3 translation, Z3, cvc5, the Lean kernel.
 
 **Mitigations:**
 - Z3 and cvc5 must both answer `unsat` (spec 6).

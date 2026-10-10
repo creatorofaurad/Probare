@@ -3,7 +3,7 @@
 # Soundness first: a case expecting `refuted` that comes back `proved` is fatal.
 set -u
 cd "$(dirname "$0")/.."
-BIN="${FORGE_BIN:-target/debug/forge}"
+BIN="${PROBARE_BIN:-target/debug/forge}"
 fail=0; fatal=0
 for d in conformance/cases/*/; do
   expected=$(cat "$d/expected")

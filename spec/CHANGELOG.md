@@ -11,4 +11,4 @@
   - Nesting depth limit: maximum 256 for expressions and blocks. Exceeding returns `SyntaxError::TooDeep`.
 
 ## 0.1.0-draft
-- Initial draft of Forge-core v0 (language, semantics, VC rules, results, TCB).
+- Initial draft of Probare-core v0 (language, semantics, VC rules, results, TCB).

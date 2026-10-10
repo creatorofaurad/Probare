@@ -1,5 +1,5 @@
 [package]
-name = "forge-driver"
+name = "probare-driver"
 description = "Runs external tools (why3, z3, cvc5) as pinned subprocesses with timeouts"
 version.workspace = true
 edition.workspace = true
@@ -13,4 +13,4 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
+probare-core = { path = "../probare-core" }

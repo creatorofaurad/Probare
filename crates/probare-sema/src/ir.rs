@@ -1,10 +1,10 @@
 //! Typed intermediate representation and semantic analysis structures.
 //!
-//! Shared by `forge-interp`, `forge-sema`, and `forge-vcgen`.
+//! Shared by `probare-interp`, `probare-sema`, and `probare-vcgen`.
 
-use forge_core::{IntTy, Span};
+use probare_core::{IntTy, Span};
 
-/// Types in Forge-core (spec section 2.1).
+/// Types in Probare-core (spec section 2.1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     /// `bool`

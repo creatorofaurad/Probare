@@ -1,4 +1,4 @@
-//! Fixed-width integer types of Forge-core (spec section 2.1).
+//! Fixed-width integer types of Probare-core (spec section 2.1).
 
 /// A fixed-width integer type. Only 8, 16, 32 and 64 bits exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1,5 +1,5 @@
 [package]
-name = "forge-cli"
+name = "probare-cli"
 description = "The forge command-line tool"
 version.workspace = true
 edition.workspace = true
@@ -13,17 +13,17 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
-forge-syntax = { path = "../forge-syntax" }
-forge-sema = { path = "../forge-sema" }
-forge-interp = { path = "../forge-interp" }
-forge-ir = { path = "../forge-ir" }
-forge-vcgen = { path = "../forge-vcgen" }
-forge-smt = { path = "../forge-smt" }
-forge-why3 = { path = "../forge-why3" }
-forge-driver = { path = "../forge-driver" }
-forge-verdict = { path = "../forge-verdict" }
-forge-report = { path = "../forge-report" }
+probare-core = { path = "../probare-core" }
+probare-syntax = { path = "../probare-syntax" }
+probare-sema = { path = "../probare-sema" }
+probare-interp = { path = "../probare-interp" }
+probare-ir = { path = "../probare-ir" }
+probare-vcgen = { path = "../probare-vcgen" }
+probare-smt = { path = "../probare-smt" }
+probare-why3 = { path = "../probare-why3" }
+probare-driver = { path = "../probare-driver" }
+probare-verdict = { path = "../probare-verdict" }
+probare-report = { path = "../probare-report" }
 
 [[bin]]
 name = "forge"

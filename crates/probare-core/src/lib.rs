@@ -1,4 +1,4 @@
-//! Dependency-free foundation types shared by every Forge crate.
+//! Dependency-free foundation types shared by every Probare crate.
 //!
 //! This crate is part of the trusted base (see `TRUST.md`). It must stay tiny,
 //! must not gain dependencies, and must never contain `unsafe` code.
@@ -11,6 +11,6 @@ pub use error::RuntimeError;
 pub use int::IntTy;
 pub use span::Span;
 
-/// Version of the Forge-core specification this build implements.
+/// Version of the Probare-core specification this build implements.
 /// Appears in every machine-readable output. See `spec/`.
 pub const SPEC_VERSION: &str = "0.1.1-draft";

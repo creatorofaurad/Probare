@@ -7,7 +7,7 @@
 //! (it must provide `parse(&str)` and the `SyntaxError::TooDeep` variant).
 //! These tests do not depend on the shape of the AST.
 
-use forge_syntax::{parse, SyntaxError};
+use probare_syntax::{parse, SyntaxError};
 use std::thread;
 
 /// Runs `f` on a thread with a 1 MiB stack, the smallest we promise to support.

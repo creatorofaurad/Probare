@@ -1,5 +1,5 @@
 [package]
-name = "forge-report"
+name = "probare-report"
 description = "Versioned JSON and SARIF output"
 version.workspace = true
 edition.workspace = true
@@ -13,5 +13,5 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
-forge-verdict = { path = "../forge-verdict" }
+probare-core = { path = "../probare-core" }
+probare-verdict = { path = "../probare-verdict" }

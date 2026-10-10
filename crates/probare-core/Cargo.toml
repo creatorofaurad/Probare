@@ -1,5 +1,5 @@
 [package]
-name = "forge-core"
+name = "probare-core"
 description = "Dependency-free shared types: spans, integer types, error kinds, spec version"
 version.workspace = true
 edition.workspace = true

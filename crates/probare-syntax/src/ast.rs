@@ -1,6 +1,6 @@
-//! Abstract Syntax Tree for Forge-core (spec section 2).
+//! Abstract Syntax Tree for Probare-core (spec section 2).
 
-use forge_core::{IntTy, Span};
+use probare_core::{IntTy, Span};
 
 /// A node wrapped with its source span.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +18,7 @@ impl<T> Spanned<T> {
     }
 }
 
-/// A Forge-core type (spec section 2.1).
+/// A Probare-core type (spec section 2.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ty {
     /// `bool`

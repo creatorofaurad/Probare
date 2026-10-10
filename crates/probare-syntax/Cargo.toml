@@ -1,6 +1,6 @@
 [package]
-name = "forge-syntax"
-description = "Forge-core lexer, parser and AST (spec section 2)"
+name = "probare-syntax"
+description = "Probare-core lexer, parser and AST (spec section 2)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,4 +13,4 @@ trust = "trusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
+probare-core = { path = "../probare-core" }

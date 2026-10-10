@@ -1,5 +1,5 @@
 [package]
-name = "forge-sema"
+name = "probare-sema"
 description = "Type checker and typed IR (spec section 2.3)"
 version.workspace = true
 edition.workspace = true
@@ -13,5 +13,5 @@ trust = "trusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
-forge-syntax = { path = "../forge-syntax" }
+probare-core = { path = "../probare-core" }
+probare-syntax = { path = "../probare-syntax" }

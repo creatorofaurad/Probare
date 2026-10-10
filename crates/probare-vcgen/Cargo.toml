@@ -1,5 +1,5 @@
 [package]
-name = "forge-vcgen"
+name = "probare-vcgen"
 description = "Weakest-precondition VC generator (spec section 4)"
 version.workspace = true
 edition.workspace = true
@@ -13,6 +13,6 @@ trust = "trusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
-forge-sema = { path = "../forge-sema" }
-forge-ir = { path = "../forge-ir" }
+probare-core = { path = "../probare-core" }
+probare-sema = { path = "../probare-sema" }
+probare-ir = { path = "../probare-ir" }

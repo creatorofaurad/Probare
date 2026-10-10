@@ -1,8 +1,8 @@
-//! Canonical pretty-printer for Forge-core AST (spec section 2).
+//! Canonical pretty-printer for Probare-core AST (spec section 2).
 
 use crate::ast::*;
 
-/// Pretty-prints a [`Program`] into canonical Forge source text.
+/// Pretty-prints a [`Program`] into canonical Probare source text.
 pub fn print_program(prog: &Program) -> String {
     let mut out = String::new();
     for (i, f) in prog.fns.iter().enumerate() {

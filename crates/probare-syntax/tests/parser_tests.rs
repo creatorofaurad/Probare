@@ -1,7 +1,9 @@
-//! Comprehensive tests for forge-syntax (module M1).
+#![allow(clippy::unwrap_used)]
+#![allow(missing_docs)]
+//! Comprehensive tests for probare-syntax (module M1).
 
-use forge_core::Span;
-use forge_syntax::*;
+use probare_core::Span;
+use probare_syntax::*;
 
 const CASE_001: &str = r#"fn add_guarded(a: u8, b: u8) -> u8
 requires a <= 100;

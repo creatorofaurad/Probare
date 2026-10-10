@@ -1,8 +1,8 @@
 //! Expression evaluation and absorbing error transitions (spec section 3.2, 3.3).
 
 use crate::value::Value;
-use forge_core::RuntimeError;
-use forge_sema::{BinOp, Expr, ExprKind, Type, UnOp};
+use probare_core::RuntimeError;
+use probare_sema::{BinOp, Expr, ExprKind, Type, UnOp};
 use std::collections::HashMap;
 
 /// Runtime environment mapping variable names to their values.
@@ -54,7 +54,7 @@ pub struct EvalContext<'a> {
     /// Return value for evaluating `result` in postconditions.
     pub result_val: Option<&'a Value>,
     /// Available declared functions for call dispatch.
-    pub functions: &'a [forge_sema::FnDecl],
+    pub functions: &'a [probare_sema::FnDecl],
 }
 
 /// Evaluates a typed expression in the given context.
@@ -339,7 +339,7 @@ fn eval_cast(val: Value, target_ty: &Type) -> Result<Value, RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_core::{IntTy, Span};
+    use probare_core::{IntTy, Span};
 
     fn dummy_span() -> Span {
         Span::new(0, 0)

@@ -12,7 +12,7 @@ mod exit {
     pub const USAGE: u8 = 64;
 }
 
-const USAGE: &str = "usage: forge <command>\n\ncommands:\n  check <file>   verify a Forge-core file (not implemented yet)\n  version        print version information";
+const USAGE: &str = "usage: forge <command>\n\ncommands:\n  check <file>   verify a Probare-core file (not implemented yet)\n  version        print version information";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,7 +21,7 @@ fn main() -> ExitCode {
             println!(
                 "forge {} (spec {})",
                 env!("CARGO_PKG_VERSION"),
-                forge_core::SPEC_VERSION
+                probare_core::SPEC_VERSION
             );
             ExitCode::SUCCESS
         }

@@ -1,8 +1,8 @@
-//! Hand-written lexer for Forge-core (spec section 2.2).
+//! Hand-written lexer for Probare-core (spec section 2.2).
 
-use forge_core::Span;
+use probare_core::Span;
 
-/// A lexical token kind in Forge-core.
+/// A lexical token kind in Probare-core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     /// Keyword `fn`
@@ -46,12 +46,12 @@ pub enum TokenKind {
     /// Type `bool`
     BoolTy,
     /// Fixed-width integer type
-    IntTy(forge_core::IntTy),
+    IntTy(probare_core::IntTy),
 
     /// Boolean literal
     BoolLit(bool),
     /// Integer literal
-    IntLit(i128, Option<forge_core::IntTy>),
+    IntLit(i128, Option<probare_core::IntTy>),
 
     /// Identifier
     Ident(String),
@@ -310,14 +310,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, (LexError, Span)> {
                 None
             } else {
                 match suffix_str {
-                    "u8" => Some(forge_core::IntTy::U8),
-                    "u16" => Some(forge_core::IntTy::U16),
-                    "u32" => Some(forge_core::IntTy::U32),
-                    "u64" => Some(forge_core::IntTy::U64),
-                    "i8" => Some(forge_core::IntTy::I8),
-                    "i16" => Some(forge_core::IntTy::I16),
-                    "i32" => Some(forge_core::IntTy::I32),
-                    "i64" => Some(forge_core::IntTy::I64),
+                    "u8" => Some(probare_core::IntTy::U8),
+                    "u16" => Some(probare_core::IntTy::U16),
+                    "u32" => Some(probare_core::IntTy::U32),
+                    "u64" => Some(probare_core::IntTy::U64),
+                    "i8" => Some(probare_core::IntTy::I8),
+                    "i16" => Some(probare_core::IntTy::I16),
+                    "i32" => Some(probare_core::IntTy::I32),
+                    "i64" => Some(probare_core::IntTy::I64),
                     _ => {
                         return Err((
                             LexError::InvalidIntLiteral,
@@ -362,14 +362,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, (LexError, Span)> {
                 "true" => TokenKind::BoolLit(true),
                 "false" => TokenKind::BoolLit(false),
                 "bool" => TokenKind::BoolTy,
-                "u8" => TokenKind::IntTy(forge_core::IntTy::U8),
-                "u16" => TokenKind::IntTy(forge_core::IntTy::U16),
-                "u32" => TokenKind::IntTy(forge_core::IntTy::U32),
-                "u64" => TokenKind::IntTy(forge_core::IntTy::U64),
-                "i8" => TokenKind::IntTy(forge_core::IntTy::I8),
-                "i16" => TokenKind::IntTy(forge_core::IntTy::I16),
-                "i32" => TokenKind::IntTy(forge_core::IntTy::I32),
-                "i64" => TokenKind::IntTy(forge_core::IntTy::I64),
+                "u8" => TokenKind::IntTy(probare_core::IntTy::U8),
+                "u16" => TokenKind::IntTy(probare_core::IntTy::U16),
+                "u32" => TokenKind::IntTy(probare_core::IntTy::U32),
+                "u64" => TokenKind::IntTy(probare_core::IntTy::U64),
+                "i8" => TokenKind::IntTy(probare_core::IntTy::I8),
+                "i16" => TokenKind::IntTy(probare_core::IntTy::I16),
+                "i32" => TokenKind::IntTy(probare_core::IntTy::I32),
+                "i64" => TokenKind::IntTy(probare_core::IntTy::I64),
                 _ => TokenKind::Ident(word.to_string()),
             };
 

@@ -1,5 +1,5 @@
 [package]
-name = "forge-smt"
+name = "probare-smt"
 description = "SMT-LIB 2 QF_ABV emitter; shipped for tests, cross-check path (spec section 5, 7)"
 version.workspace = true
 edition.workspace = true
@@ -13,5 +13,5 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
-forge-ir = { path = "../forge-ir" }
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }

@@ -1,5 +1,5 @@
 [package]
-name = "forge-ir"
+name = "probare-ir"
 description = "Logic IR for verification conditions (terms and formulas)"
 version.workspace = true
 edition.workspace = true
@@ -13,4 +13,4 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
+probare-core = { path = "../probare-core" }

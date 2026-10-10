@@ -1,6 +1,6 @@
 # Conformance suite
 
-Language-independent test cases for Forge-core. Each case is a directory:
+Language-independent test cases for Probare-core. Each case is a directory:
 
 ```
 cases/<id>_<name>/

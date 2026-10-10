@@ -1,5 +1,5 @@
-name = "Forge"
-defaultTargets = ["Forge"]
+name = "Probare"
+defaultTargets = ["Probare"]
 
 [[lean_lib]]
-name = "Forge"
+name = "Probare"

@@ -1,4 +1,4 @@
-# Forge
+# Probare
 
 A verification-aware toolchain: it takes a program and a specification and
 returns **Proved**, **Refuted** (with a concrete failing input), or **Unknown**.
@@ -7,7 +7,7 @@ It must never say Proved when the property can fail.
 Status: scaffold. Nothing verifies yet; see `ARCHITECTURE.md` for the plan and
 `spec/v0/SPEC.md` for the contract.
 
-## What Forge does not guarantee
+## What Probare does not guarantee
 - Anything about machine code (v0 generates none), hardware, or code it does
   not read.
 - That your specification says what you meant.
@@ -27,5 +27,5 @@ Status: scaffold. Nothing verifies yet; see `ARCHITECTURE.md` for the plan and
 ```
 cargo generate-lockfile   # first time only, then commit Cargo.lock
 cargo test --workspace --locked
-cargo run -p forge-cli -- version
+cargo run -p probare-cli -- version
 ```

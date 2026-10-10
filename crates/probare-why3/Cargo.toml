@@ -1,5 +1,5 @@
 [package]
-name = "forge-why3"
+name = "probare-why3"
 description = "WhyML emitter and Why3 task driver (spec section 5, 7)"
 version.workspace = true
 edition.workspace = true
@@ -13,5 +13,5 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
-forge-ir = { path = "../forge-ir" }
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }

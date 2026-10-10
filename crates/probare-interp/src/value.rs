@@ -1,7 +1,7 @@
-//! Value domain for the Forge-core reference interpreter (spec section 3.1).
+//! Value domain for the Probare-core reference interpreter (spec section 3.1).
 
-use forge_core::{IntTy, RuntimeError};
-use forge_sema::Type;
+use probare_core::{IntTy, RuntimeError};
+use probare_sema::Type;
 
 /// Runtime value representation.
 ///

@@ -2,8 +2,8 @@
 
 use crate::eval::{eval_expr, Env, EvalContext};
 use crate::value::Value;
-use forge_core::RuntimeError;
-use forge_sema::{FnDecl, LValue, Stmt};
+use probare_core::RuntimeError;
+use probare_sema::{FnDecl, LValue, Stmt};
 
 /// Execution outcome of a block or function body.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,8 +312,8 @@ pub fn exec_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_core::{IntTy, Span};
-    use forge_sema::{BinOp, Expr, ExprKind, Param, Type};
+    use probare_core::{IntTy, Span};
+    use probare_sema::{BinOp, Expr, ExprKind, Param, Type};
 
     fn span() -> Span {
         Span::new(0, 0)
@@ -586,7 +586,7 @@ mod tests {
                     then_block: vec![Stmt::Return {
                         val: Some(Expr {
                             kind: ExprKind::Unary(
-                                forge_sema::UnOp::Neg,
+                                probare_sema::UnOp::Neg,
                                 Box::new(Expr {
                                     kind: ExprKind::Var("x".to_string()),
                                     ty: i8_ty.clone(),

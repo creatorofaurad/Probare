@@ -1,4 +1,4 @@
-//! Runtime error kinds of Forge-core (spec section 3.2).
+//! Runtime error kinds of Probare-core (spec section 3.2).
 
 use core::fmt;
 

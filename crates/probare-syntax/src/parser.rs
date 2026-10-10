@@ -1,8 +1,8 @@
-//! Recursive-descent parser with precedence climbing for Forge-core.
+//! Recursive-descent parser with precedence climbing for Probare-core.
 
 use crate::ast::*;
 use crate::lexer::{lex, LexError, Token, TokenKind};
-use forge_core::Span;
+use probare_core::Span;
 
 /// Error encountered during parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]

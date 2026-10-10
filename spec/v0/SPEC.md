@@ -1,4 +1,4 @@
-# Forge-core v0 Specification (Gate 1)
+# Probare-core v0 Specification (Gate 1)
 
 Status: draft for implementation. Everything here is a requirement on the implementation; nothing in it may be "improved" by the implementer without the spec being changed first.
 
@@ -10,7 +10,7 @@ Status: draft for implementation. Everything here is a requirement on the implem
 
 ## 1. Soundness contract
 
-The one guarantee: **Forge never reports `Proved` for a program that can violate its specification or reach an error state.** It may report `Unknown` freely.
+The one guarantee: **Probare never reports `Proved` for a program that can violate its specification or reach an error state.** It may report `Unknown` freely.
 
 Rules that follow from it (all mandatory):
 
@@ -18,7 +18,7 @@ Rules that follow from it (all mandatory):
 2. Solver timeout, `unknown`, crash, or malformed output is `Unknown` or `Error`, never `Proved`.
 3. `Proved` requires **both** Z3 and cvc5 to report the negated VC unsatisfiable.
 4. `Refuted` requires a concrete execution, replayed in the reference interpreter from a state satisfying `requires`, that reaches an error state or violates `ensures`. A solver model alone is never enough.
-5. No Lean file used by Forge may contain `sorry` or any axiom outside the whitelist in §8.
+5. No Lean file used by Probare may contain `sorry` or any axiom outside the whitelist in §8.
 
 ## 2. Language
 
@@ -133,11 +133,11 @@ I
 - Overflow checks use only standard SMT-LIB: extend operands by one bit (or double the width for `*`) and compare against the type's bounds. Do not use solver-specific overflow predicates.
 - Arrays: SMT arrays from index bit-vectors to element bit-vectors.
 - Bounded quantifiers: encoded with quantifiers; if a solver cannot decide them the result is `Unknown`.
-- Gate 2 spike (must be resolved before Gate 2 completes): how signed and unsigned bit-vector semantics map onto Why3's `bv` theories. If they do not map cleanly, define the integer semantics in a Forge WhyML prelude and prove the prelude against the SMT-LIB definitions in tests.
+- Gate 2 spike (must be resolved before Gate 2 completes): how signed and unsigned bit-vector semantics map onto Why3's `bv` theories. If they do not map cleanly, define the integer semantics in a Probare WhyML prelude and prove the prelude against the SMT-LIB definitions in tests.
 
 ## 6. Results
 
-| Solver outcomes (negated VC) | Forge result |
+| Solver outcomes (negated VC) | Probare result |
 |---|---|
 | Z3 `unsat` and cvc5 `unsat` | `Proved` |
 | any `sat`, model replays to a real violation from the entry state | `Refuted` (with the concrete input) |
@@ -170,11 +170,11 @@ Enforcement by script: the build fails if any `.lean` file contains `sorry` or `
 
 ## 9. Trusted computing base (v0, stated openly)
 
-Trusted: the Forge parser/typechecker, the VC generator (until `wp_sound` is mechanized and linked to the implementation), the Why3 translation, Z3, cvc5, the reference interpreter, the Lean kernel.
+Trusted: the Probare parser/typechecker, the VC generator (until `wp_sound` is mechanized and linked to the implementation), the Why3 translation, Z3, cvc5, the reference interpreter, the Lean kernel.
 
 Mitigations: the differential harness (§10), solver agreement (§1.3), model replay (§1.4), the test-only SMT-LIB emitter (§7).
 
-Not guaranteed: anything about generated machine code (none is generated), hardware, undefined behavior in code Forge does not read, or the quality of the user's specification.
+Not guaranteed: anything about generated machine code (none is generated), hardware, undefined behavior in code Probare does not read, or the quality of the user's specification.
 
 ## 10. Test requirements
 

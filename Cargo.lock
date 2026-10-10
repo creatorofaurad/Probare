@@ -3,99 +3,99 @@
 version = 4
 
 [[package]]
-name = "forge-cli"
+name = "probare-cli"
 version = "0.0.0"
 dependencies = [
- "forge-core",
- "forge-driver",
- "forge-interp",
- "forge-ir",
- "forge-report",
- "forge-sema",
- "forge-smt",
- "forge-syntax",
- "forge-vcgen",
- "forge-verdict",
- "forge-why3",
+ "probare-core",
+ "probare-driver",
+ "probare-interp",
+ "probare-ir",
+ "probare-report",
+ "probare-sema",
+ "probare-smt",
+ "probare-syntax",
+ "probare-vcgen",
+ "probare-verdict",
+ "probare-why3",
 ]
 
 [[package]]
-name = "forge-core"
+name = "probare-core"
 version = "0.0.0"
 
 [[package]]
-name = "forge-driver"
+name = "probare-driver"
 version = "0.0.0"
 dependencies = [
- "forge-core",
+ "probare-core",
 ]
 
 [[package]]
-name = "forge-interp"
+name = "probare-interp"
 version = "0.0.0"
 dependencies = [
- "forge-core",
- "forge-sema",
+ "probare-core",
+ "probare-sema",
 ]
 
 [[package]]
-name = "forge-ir"
+name = "probare-ir"
 version = "0.0.0"
 dependencies = [
- "forge-core",
+ "probare-core",
 ]
 
 [[package]]
-name = "forge-report"
+name = "probare-report"
 version = "0.0.0"
 dependencies = [
- "forge-core",
- "forge-verdict",
+ "probare-core",
+ "probare-verdict",
 ]
 
 [[package]]
-name = "forge-sema"
+name = "probare-sema"
 version = "0.0.0"
 dependencies = [
- "forge-core",
- "forge-syntax",
+ "probare-core",
+ "probare-syntax",
 ]
 
 [[package]]
-name = "forge-smt"
+name = "probare-smt"
 version = "0.0.0"
 dependencies = [
- "forge-core",
- "forge-ir",
+ "probare-core",
+ "probare-ir",
 ]
 
 [[package]]
-name = "forge-syntax"
+name = "probare-syntax"
 version = "0.0.0"
 dependencies = [
- "forge-core",
+ "probare-core",
 ]
 
 [[package]]
-name = "forge-vcgen"
+name = "probare-vcgen"
 version = "0.0.0"
 dependencies = [
- "forge-core",
- "forge-ir",
- "forge-sema",
+ "probare-core",
+ "probare-ir",
+ "probare-sema",
 ]
 
 [[package]]
-name = "forge-verdict"
+name = "probare-verdict"
 version = "0.0.0"
 dependencies = [
- "forge-core",
+ "probare-core",
 ]
 
 [[package]]
-name = "forge-why3"
+name = "probare-why3"
 version = "0.0.0"
 dependencies = [
- "forge-core",
- "forge-ir",
+ "probare-core",
+ "probare-ir",
 ]

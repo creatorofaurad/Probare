@@ -1,5 +1,5 @@
 [package]
-name = "forge-verdict"
+name = "probare-verdict"
 description = "Result combiner: the only place a Proved outcome can be created (spec section 6)"
 version.workspace = true
 edition.workspace = true
@@ -13,4 +13,4 @@ trust = "trusted"
 workspace = true
 
 [dependencies]
-forge-core = { path = "../forge-core" }
+probare-core = { path = "../probare-core" }

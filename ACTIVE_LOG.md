@@ -1,9 +1,9 @@
-# Forge Active Execution Log
+# Probare Active Execution Log
 
 ## Current Status
 - **Date/Time**: 2026-10-10
 - **Operator**: Charles
-- **Active Module**: M1 (`forge-syntax` / `probare-syntax`)
+- **Active Module**: M1 (`probare-syntax` / `probare-syntax`)
 - **Current Trust Tier**: trusted
 - **Soundness Baseline**: 100% Green, no unsafe, no unwrap in trusted paths.
 - **Pending Ruling**: Dependency approval for ADR 0005 (`chumsky = "=0.9.3"`).
@@ -11,21 +11,21 @@
 ## Module Pipeline & State Register
 | Module | Crate | Role | Trust | Status |
 |---|---|---|---|---|
-| Core | `forge-core` | types, bounds, errors, spans | trusted | IMPLEMENTED & VERIFIED |
-| Verdict | `forge-verdict` | combine(), ProvedToken, outcome table | trusted | IMPLEMENTED & VERIFIED |
-| M3 | `forge-interp` | reference interpreter, execution oracle, replay engine | trusted | IMPLEMENTED & VERIFIED (6 unit tests) |
-| M2 IR | `forge-sema` | typed AST/IR definitions | trusted | IMPLEMENTED (ir.rs) |
-| M1 | `forge-syntax` | parser, AST (chumsky) | trusted | STUB |
-| M2 Sema | `forge-sema` | type checker, typed AST generator | trusted | STUB |
-| M4 | `forge-vcgen` | weakest-precondition generator | trusted | STUB |
-| M4/M5 | `forge-ir` | logic IR | untrusted | STUB |
-| M5 | `forge-why3` | WhyML emitter | untrusted | STUB |
-| M5 | `forge-smt` | SMT-LIB direct cross-check | untrusted | STUB |
-| M6 | `forge-driver` | solver process runner (z3, cvc5) | untrusted | STUB |
+| Core | `probare-core` | types, bounds, errors, spans | trusted | IMPLEMENTED & VERIFIED |
+| Verdict | `probare-verdict` | combine(), ProvedToken, outcome table | trusted | IMPLEMENTED & VERIFIED |
+| M3 | `probare-interp` | reference interpreter, execution oracle, replay engine | trusted | IMPLEMENTED & VERIFIED (6 unit tests) |
+| M2 IR | `probare-sema` | typed AST/IR definitions | trusted | IMPLEMENTED (ir.rs) |
+| M1 | `probare-syntax` | parser, AST (chumsky) | trusted | STUB |
+| M2 Sema | `probare-sema` | type checker, typed AST generator | trusted | STUB |
+| M4 | `probare-vcgen` | weakest-precondition generator | trusted | STUB |
+| M4/M5 | `probare-ir` | logic IR | untrusted | STUB |
+| M5 | `probare-why3` | WhyML emitter | untrusted | STUB |
+| M5 | `probare-smt` | SMT-LIB direct cross-check | untrusted | STUB |
+| M6 | `probare-driver` | solver process runner (z3, cvc5) | untrusted | STUB |
 | M7 | wiring | end-to-end integration | trusted/untrusted | STUB |
-| M8 | `forge-report` / `forge-cli` | JSON/SARIF output, CLI check | untrusted | STUB |
+| M8 | `probare-report` / `probare-cli` | JSON/SARIF output, CLI check | untrusted | STUB |
 
-## M3 (forge-interp) Architecture & Invariants
+## M3 (probare-interp) Architecture & Invariants
 - **Spec Section**: §3 (State, Error States, Casts, Correctness, Execution).
 - **Zero dynamic dependency rule**: Standard library only (ADR 0004).
 - **Values (`Value`)**:
