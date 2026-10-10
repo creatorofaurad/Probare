@@ -12,7 +12,7 @@ pub mod pretty;
 pub use ast::{
     BinOp, Expr, FnDecl, LValue, Literal, Param, Program, Spanned, Spec, Stmt, Ty, UnOp,
 };
-pub use probare_core::{IntTy, Span};
 pub use lexer::{lex, LexError, Token, TokenKind};
 pub use parser::{parse, SyntaxError};
 pub use pretty::print_program;
+pub use probare_core::{IntTy, Span};
