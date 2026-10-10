@@ -3,9 +3,10 @@
 ## Current Status
 - **Date/Time**: 2026-10-10
 - **Operator**: Charles
-- **Active Module**: M3 (`forge-interp`)
+- **Active Module**: M1 (`forge-syntax` / `probare-syntax`)
 - **Current Trust Tier**: trusted
 - **Soundness Baseline**: 100% Green, no unsafe, no unwrap in trusted paths.
+- **Pending Ruling**: Dependency approval for ADR 0005 (`chumsky = "=0.9.3"`).
 
 ## Module Pipeline & State Register
 | Module | Crate | Role | Trust | Status |
