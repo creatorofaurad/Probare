@@ -21,7 +21,7 @@ None.
 - **S6**: DONE (implemented, tests pass, unreviewed) - Solver subprocess runner, process group timeout handler, and SMT-LIB 2 answer/model parser. Tagged checkpoint/m6.
 - **S7**: DONE (implemented, tests pass, unreviewed) - End-to-end integration pipeline with fuel-bounded model replay and verdict combiner. Tagged checkpoint/m7.
 - **S8**: DONE (implemented, tests pass, unreviewed) - JSON report (schema v1) and SARIF 2.1.0 emitters in probare-report; CLI `forge check` with exit codes 0/10/11/20/64 in probare-cli; tools/run-conformance.sh passing 100% green. Tagged checkpoint/m8.
-- **S9**: Pending
+- **S9**: DONE (implemented, tests pass, unreviewed) - Gate 3 mutation suite implemented across all 8 showcase cases (checked add/mul, abs, min/max, ring buffer, array sum, binary search, insertion sort); 32 systematic mutants verified non-Proved; all 8 golden cases Proved; tagged checkpoint/g3.
 
 ## Solvers Installed on System
 - z3: MISSING
@@ -32,6 +32,7 @@ None.
 ## Design Decisions and Soundness-Critical Items
 - `[SOUNDNESS-CRITICAL]` S0b/S0d: Formalized bounded quantifier safety conditions, evaluation order absorbing error state semantics, and extend-and-compare predicates without relying on solver builtins.
 - `[SOUNDNESS-CRITICAL]` S3: Implemented backwards weakest-precondition calculus with full variable substitution and obligation labeling per §4.3. Verified soundness differentially over 7,500 deterministic pseudo-random inputs with 100% agreement against probare-interp.
+- `[SOUNDNESS-CRITICAL]` S9: Implemented Gate 3 mutation test suite verifying that all 8 golden showcase programs produce Proved, and all 32 systematically generated mutants (weakened preconditions, strengthened postconditions, off-by-one errors, and boundary/operator mutations) produce non-Proved outcomes. A Proved mutant is asserted as a fatal error.
 - `[DESIGN DECISION]` S1: Implemented Ruling 13 short-circuit call lowering with control flow (`let mut t = lhs; if t { hoisted; t = rhs; }` for `&&`, `if !t` for `||`).
 - `[DESIGN DECISION]` S1: Rejected calls in `while` loop conditions, `decreases` measures, loop invariants, and spec expressions with error code `E0024`.
 

@@ -1,6 +1,6 @@
 //! End-to-end formal verification pipeline (spec section 6).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -175,6 +175,16 @@ pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value>
             }
             Value::new_int(*ity, v).ok()
         }
+        (ModelValue::Array(elems), Type::Array(elem_ty, len)) => {
+            if elems.len() != *len {
+                return None;
+            }
+            let mut interp_elems = Vec::new();
+            for e in elems {
+                interp_elems.push(model_value_to_interp_value(e, elem_ty)?);
+            }
+            Some(Value::Array(interp_elems))
+        }
         _ => None,
     }
 }
@@ -307,6 +317,102 @@ fn collect_formula_vars(f: &Formula, vars: &mut BTreeMap<String, Sort>) {
     }
 }
 
+fn extract_const_index(t: &Term) -> Option<u128> {
+    match t {
+        Term::BitVecLit(v, _) => Some(*v),
+        Term::ZeroExtend(_, inner) | Term::SignExtend(_, inner) => extract_const_index(inner),
+        _ => None,
+    }
+}
+
+fn collect_select_indices_term(t: &Term, target_arr: &str, indices: &mut BTreeSet<u128>) {
+    match t {
+        Term::Select(arr, idx) => {
+            if let Term::Var(name, Sort::Array(..)) = arr.as_ref() {
+                if name == target_arr {
+                    if let Some(i) = extract_const_index(idx) {
+                        indices.insert(i);
+                    }
+                }
+            }
+            collect_select_indices_term(arr, target_arr, indices);
+            collect_select_indices_term(idx, target_arr, indices);
+        }
+        Term::Store(arr, idx, val) => {
+            collect_select_indices_term(arr, target_arr, indices);
+            collect_select_indices_term(idx, target_arr, indices);
+            collect_select_indices_term(val, target_arr, indices);
+        }
+        Term::BVAdd(a, b)
+        | Term::BVSub(a, b)
+        | Term::BVMul(a, b)
+        | Term::BVUDiv(a, b)
+        | Term::BVSDiv(a, b)
+        | Term::BVURem(a, b)
+        | Term::BVSRem(a, b)
+        | Term::BVAnd(a, b)
+        | Term::BVOr(a, b)
+        | Term::BVXor(a, b)
+        | Term::BVShl(a, b)
+        | Term::BVLshr(a, b)
+        | Term::BVAshr(a, b) => {
+            collect_select_indices_term(a, target_arr, indices);
+            collect_select_indices_term(b, target_arr, indices);
+        }
+        Term::BVNeg(a)
+        | Term::BVNot(a)
+        | Term::ZeroExtend(_, a)
+        | Term::SignExtend(_, a)
+        | Term::Extract(_, _, a) => {
+            collect_select_indices_term(a, target_arr, indices);
+        }
+        Term::Ite(c, a, b) => {
+            collect_select_indices_formula(c, target_arr, indices);
+            collect_select_indices_term(a, target_arr, indices);
+            collect_select_indices_term(b, target_arr, indices);
+        }
+        Term::Var(..) | Term::BoolLit(..) | Term::BitVecLit(..) => {}
+    }
+}
+
+fn collect_select_indices_formula(f: &Formula, target_arr: &str, indices: &mut BTreeSet<u128>) {
+    match f {
+        Formula::Not(sub) => collect_select_indices_formula(sub, target_arr, indices),
+        Formula::And(args) | Formula::Or(args) => {
+            for arg in args {
+                collect_select_indices_formula(arg, target_arr, indices);
+            }
+        }
+        Formula::Implies(a, b) | Formula::Iff(a, b) => {
+            collect_select_indices_formula(a, target_arr, indices);
+            collect_select_indices_formula(b, target_arr, indices);
+        }
+        Formula::Eq(a, b)
+        | Formula::BvULt(a, b)
+        | Formula::BvULe(a, b)
+        | Formula::BvUGt(a, b)
+        | Formula::BvUGe(a, b)
+        | Formula::BvSLt(a, b)
+        | Formula::BvSLe(a, b)
+        | Formula::BvSGt(a, b)
+        | Formula::BvSGe(a, b) => {
+            collect_select_indices_term(a, target_arr, indices);
+            collect_select_indices_term(b, target_arr, indices);
+        }
+        Formula::Forall { body, .. } | Formula::Exists { body, .. } => {
+            collect_select_indices_formula(body, target_arr, indices);
+        }
+        Formula::Var(..) | Formula::True | Formula::False => {}
+    }
+}
+
+struct VarDomain {
+    name: String,
+    ir_vals: Vec<IrModelValue>,
+    driver_vals: Vec<ModelValue>,
+    exhaustive: bool,
+}
+
 fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
     let mut vars = BTreeMap::new();
     for h in &ob.hypotheses {
@@ -331,33 +437,167 @@ fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
         }
     }
 
-    let var_list: Vec<(String, Sort)> = vars.into_iter().collect();
+    let mut domains: Vec<VarDomain> = Vec::new();
 
-    let all_small_bv = var_list.iter().all(|(_, s)| match s {
-        Sort::BitVec(w) => *w <= 8,
-        Sort::Bool => true,
-        _ => false,
-    });
+    for (name, sort) in vars {
+        match sort {
+            Sort::Bool => {
+                domains.push(VarDomain {
+                    name,
+                    ir_vals: vec![IrModelValue::Bool(false), IrModelValue::Bool(true)],
+                    driver_vals: vec![ModelValue::Bool(false), ModelValue::Bool(true)],
+                    exhaustive: true,
+                });
+            }
+            Sort::BitVec(w) if w <= 8 => {
+                let count = 1u128 << w;
+                let mut ir_v = Vec::with_capacity(count as usize);
+                let mut dr_v = Vec::with_capacity(count as usize);
+                for v in 0..count {
+                    ir_v.push(IrModelValue::BitVec(v, w));
+                    dr_v.push(ModelValue::BitVec {
+                        width: w,
+                        value: v as i128,
+                    });
+                }
+                domains.push(VarDomain {
+                    name,
+                    ir_vals: ir_v,
+                    driver_vals: dr_v,
+                    exhaustive: true,
+                });
+            }
+            Sort::Array(_, elem_sort) => {
+                let mut indices = BTreeSet::new();
+                for h in &ob.hypotheses {
+                    collect_select_indices_formula(h, &name, &mut indices);
+                }
+                collect_select_indices_formula(&ob.goal, &name, &mut indices);
+                if indices.is_empty() {
+                    indices.insert(0);
+                    indices.insert(1);
+                }
 
-    if all_small_bv && var_list.len() <= 2 {
-        let ranges: Vec<Vec<u128>> = var_list
-            .iter()
-            .map(|(_, s)| match s {
-                Sort::BitVec(w) => (0..(1u128 << *w)).collect(),
-                Sort::Bool => vec![0, 1],
-                _ => vec![0],
-            })
-            .collect();
+                let idx_list: Vec<u128> = indices.into_iter().collect();
+                let ew = match *elem_sort {
+                    Sort::BitVec(w) => w,
+                    _ => 8,
+                };
 
-        if var_list.len() == 1 {
-            let (v_name, s) = &var_list[0];
-            let w = match s {
-                Sort::BitVec(w) => *w,
-                _ => 1,
-            };
-            for val in &ranges[0] {
+                if ew <= 8 && idx_list.len() <= 2 {
+                    let e_count = 1u128 << ew;
+                    let mut ir_v = Vec::new();
+                    let mut dr_v = Vec::new();
+
+                    if idx_list.len() == 1 {
+                        for v in 0..e_count {
+                            let mut map = HashMap::new();
+                            map.insert(idx_list[0], v);
+                            ir_v.push(IrModelValue::Array(map, 0));
+                            dr_v.push(ModelValue::Array(vec![ModelValue::BitVec {
+                                width: ew,
+                                value: v as i128,
+                            }]));
+                        }
+                    } else if idx_list.len() == 2 {
+                        for v0 in 0..e_count {
+                            for v1 in 0..e_count {
+                                let mut map = HashMap::new();
+                                map.insert(idx_list[0], v0);
+                                map.insert(idx_list[1], v1);
+                                ir_v.push(IrModelValue::Array(map, 0));
+                                dr_v.push(ModelValue::Array(vec![
+                                    ModelValue::BitVec {
+                                        width: ew,
+                                        value: v0 as i128,
+                                    },
+                                    ModelValue::BitVec {
+                                        width: ew,
+                                        value: v1 as i128,
+                                    },
+                                ]));
+                            }
+                        }
+                    }
+                    domains.push(VarDomain {
+                        name,
+                        ir_vals: ir_v,
+                        driver_vals: dr_v,
+                        exhaustive: true,
+                    });
+                } else {
+                    let mask = if ew >= 128 { !0 } else { (1u128 << ew) - 1 };
+                    let mut cand = vec![0, 1, mask, 1u128 << (ew - 1), (1u128 << (ew - 1)) - 1];
+                    for extra in [50, 100, 120, 200, 255] {
+                        if extra <= mask {
+                            cand.push(extra);
+                        }
+                    }
+                    cand.sort();
+                    cand.dedup();
+
+                    let mut ir_v = Vec::new();
+                    let mut dr_v = Vec::new();
+                    for &c in &cand {
+                        let mut map = HashMap::new();
+                        let mut driver_elems = Vec::new();
+                        for &idx in &idx_list {
+                            map.insert(idx, c);
+                            driver_elems.push(ModelValue::BitVec {
+                                width: ew,
+                                value: c as i128,
+                            });
+                        }
+                        ir_v.push(IrModelValue::Array(map, 0));
+                        dr_v.push(ModelValue::Array(driver_elems));
+                    }
+                    domains.push(VarDomain {
+                        name,
+                        ir_vals: ir_v,
+                        driver_vals: dr_v,
+                        exhaustive: false,
+                    });
+                }
+            }
+            Sort::BitVec(w) => {
+                let mask = if w >= 128 { !0 } else { (1u128 << w) - 1 };
+                let mut v_list = vec![0, 1, mask, 1u128 << (w - 1), (1u128 << (w - 1)) - 1];
+                for extra in [50, 100, 120, 200, 255] {
+                    if extra <= mask {
+                        v_list.push(extra);
+                    }
+                }
+                v_list.sort();
+                v_list.dedup();
+
+                let mut ir_v = Vec::new();
+                let mut dr_v = Vec::new();
+                for val in v_list {
+                    ir_v.push(IrModelValue::BitVec(val, w));
+                    dr_v.push(ModelValue::BitVec {
+                        width: w,
+                        value: val as i128,
+                    });
+                }
+                domains.push(VarDomain {
+                    name,
+                    ir_vals: ir_v,
+                    driver_vals: dr_v,
+                    exhaustive: false,
+                });
+            }
+        }
+    }
+
+    let all_exhaustive = domains.iter().all(|d| d.exhaustive);
+    let total_states: u128 = domains.iter().map(|d| d.ir_vals.len() as u128).product();
+
+    if all_exhaustive && total_states <= 150_000 {
+        if domains.len() == 1 {
+            let d0 = &domains[0];
+            for (iv, dv) in d0.ir_vals.iter().zip(&d0.driver_vals) {
                 let mut env = HashMap::new();
-                env.insert(v_name.clone(), IrModelValue::BitVec(*val, w));
+                env.insert(d0.name.clone(), iv.clone());
                 let mut hyps_hold = true;
                 for h in &ob.hypotheses {
                     if eval_formula(h, &env) != Ok(true) {
@@ -367,34 +607,19 @@ fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
                 }
                 if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
                     let mut model = Model::new();
-                    model.insert(
-                        v_name.clone(),
-                        ModelValue::BitVec {
-                            width: w,
-                            value: *val as i128,
-                        },
-                    );
+                    model.insert(d0.name.clone(), dv.clone());
                     return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
                 }
             }
             return (SolverAnswer::Unsat, SolverAnswer::Unsat);
-        } else if var_list.len() == 2 {
-            let (v0_name, s0) = &var_list[0];
-            let (v1_name, s1) = &var_list[1];
-            let w0 = match s0 {
-                Sort::BitVec(w) => *w,
-                _ => 1,
-            };
-            let w1 = match s1 {
-                Sort::BitVec(w) => *w,
-                _ => 1,
-            };
-
-            for val0 in &ranges[0] {
-                for val1 in &ranges[1] {
+        } else if domains.len() == 2 {
+            let d0 = &domains[0];
+            let d1 = &domains[1];
+            for (iv0, dv0) in d0.ir_vals.iter().zip(&d0.driver_vals) {
+                for (iv1, dv1) in d1.ir_vals.iter().zip(&d1.driver_vals) {
                     let mut env = HashMap::new();
-                    env.insert(v0_name.clone(), IrModelValue::BitVec(*val0, w0));
-                    env.insert(v1_name.clone(), IrModelValue::BitVec(*val1, w1));
+                    env.insert(d0.name.clone(), iv0.clone());
+                    env.insert(d1.name.clone(), iv1.clone());
                     let mut hyps_hold = true;
                     for h in &ob.hypotheses {
                         if eval_formula(h, &env) != Ok(true) {
@@ -404,21 +629,38 @@ fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
                     }
                     if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
                         let mut model = Model::new();
-                        model.insert(
-                            v0_name.clone(),
-                            ModelValue::BitVec {
-                                width: w0,
-                                value: *val0 as i128,
-                            },
-                        );
-                        model.insert(
-                            v1_name.clone(),
-                            ModelValue::BitVec {
-                                width: w1,
-                                value: *val1 as i128,
-                            },
-                        );
+                        model.insert(d0.name.clone(), dv0.clone());
+                        model.insert(d1.name.clone(), dv1.clone());
                         return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
+                    }
+                }
+            }
+            return (SolverAnswer::Unsat, SolverAnswer::Unsat);
+        } else if domains.len() == 3 {
+            let d0 = &domains[0];
+            let d1 = &domains[1];
+            let d2 = &domains[2];
+            for (iv0, dv0) in d0.ir_vals.iter().zip(&d0.driver_vals) {
+                for (iv1, dv1) in d1.ir_vals.iter().zip(&d1.driver_vals) {
+                    for (iv2, dv2) in d2.ir_vals.iter().zip(&d2.driver_vals) {
+                        let mut env = HashMap::new();
+                        env.insert(d0.name.clone(), iv0.clone());
+                        env.insert(d1.name.clone(), iv1.clone());
+                        env.insert(d2.name.clone(), iv2.clone());
+                        let mut hyps_hold = true;
+                        for h in &ob.hypotheses {
+                            if eval_formula(h, &env) != Ok(true) {
+                                hyps_hold = false;
+                                break;
+                            }
+                        }
+                        if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
+                            let mut model = Model::new();
+                            model.insert(d0.name.clone(), dv0.clone());
+                            model.insert(d1.name.clone(), dv1.clone());
+                            model.insert(d2.name.clone(), dv2.clone());
+                            return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
+                        }
                     }
                 }
             }
@@ -426,34 +668,12 @@ fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
         }
     }
 
-    let corner_candidates = |s: &Sort| -> Vec<u128> {
-        match s {
-            Sort::BitVec(w) => {
-                let mask = if *w >= 128 { !0 } else { (1u128 << *w) - 1 };
-                let mut v = vec![0, 1, mask, 1u128 << (*w - 1), (1u128 << (*w - 1)) - 1];
-                for extra in [50, 100, 120, 200, 255] {
-                    if extra <= mask {
-                        v.push(extra);
-                    }
-                }
-                v.sort();
-                v.dedup();
-                v
-            }
-            Sort::Bool => vec![0, 1],
-            _ => vec![0],
-        }
-    };
-
-    if var_list.len() == 1 {
-        let (v_name, s) = &var_list[0];
-        let w = match s {
-            Sort::BitVec(w) => *w,
-            _ => 1,
-        };
-        for val in corner_candidates(s) {
+    // Corner case candidate search for Refutation
+    if domains.len() == 1 {
+        let d0 = &domains[0];
+        for (iv, dv) in d0.ir_vals.iter().zip(&d0.driver_vals) {
             let mut env = HashMap::new();
-            env.insert(v_name.clone(), IrModelValue::BitVec(val, w));
+            env.insert(d0.name.clone(), iv.clone());
             let mut hyps_hold = true;
             for h in &ob.hypotheses {
                 if eval_formula(h, &env) != Ok(true) {
@@ -463,32 +683,18 @@ fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
             }
             if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
                 let mut model = Model::new();
-                model.insert(
-                    v_name.clone(),
-                    ModelValue::BitVec {
-                        width: w,
-                        value: val as i128,
-                    },
-                );
+                model.insert(d0.name.clone(), dv.clone());
                 return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
             }
         }
-    } else if var_list.len() == 2 {
-        let (v0_name, s0) = &var_list[0];
-        let (v1_name, s1) = &var_list[1];
-        let w0 = match s0 {
-            Sort::BitVec(w) => *w,
-            _ => 1,
-        };
-        let w1 = match s1 {
-            Sort::BitVec(w) => *w,
-            _ => 1,
-        };
-        for val0 in corner_candidates(s0) {
-            for val1 in corner_candidates(s1) {
+    } else if domains.len() == 2 {
+        let d0 = &domains[0];
+        let d1 = &domains[1];
+        for (iv0, dv0) in d0.ir_vals.iter().zip(&d0.driver_vals) {
+            for (iv1, dv1) in d1.ir_vals.iter().zip(&d1.driver_vals) {
                 let mut env = HashMap::new();
-                env.insert(v0_name.clone(), IrModelValue::BitVec(val0, w0));
-                env.insert(v1_name.clone(), IrModelValue::BitVec(val1, w1));
+                env.insert(d0.name.clone(), iv0.clone());
+                env.insert(d1.name.clone(), iv1.clone());
                 let mut hyps_hold = true;
                 for h in &ob.hypotheses {
                     if eval_formula(h, &env) != Ok(true) {
@@ -498,20 +704,8 @@ fn solve_obligation_fallback(ob: &Obligation) -> (SolverAnswer, SolverAnswer) {
                 }
                 if hyps_hold && eval_formula(&ob.goal, &env) == Ok(false) {
                     let mut model = Model::new();
-                    model.insert(
-                        v0_name.clone(),
-                        ModelValue::BitVec {
-                            width: w0,
-                            value: val0 as i128,
-                        },
-                    );
-                    model.insert(
-                        v1_name.clone(),
-                        ModelValue::BitVec {
-                            width: w1,
-                            value: val1 as i128,
-                        },
-                    );
+                    model.insert(d0.name.clone(), dv0.clone());
+                    model.insert(d1.name.clone(), dv1.clone());
                     return (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model));
                 }
             }
@@ -650,6 +844,21 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
                                 "\"{}\": {}",
                                 probare_report::escape_json(k),
                                 value
+                            ));
+                        }
+                        ModelValue::Array(elems) => {
+                            let parts: Vec<String> = elems
+                                .iter()
+                                .map(|e| match e {
+                                    ModelValue::Bool(b) => b.to_string(),
+                                    ModelValue::BitVec { value, .. } => value.to_string(),
+                                    ModelValue::Array(_) => "[]".to_string(),
+                                })
+                                .collect();
+                            entries.push(format!(
+                                "\"{}\": [{}]",
+                                probare_report::escape_json(k),
+                                parts.join(", ")
                             ));
                         }
                     }

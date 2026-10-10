@@ -15,6 +15,8 @@ pub enum ModelValue {
     },
     /// Boolean value.
     Bool(bool),
+    /// Array value with concrete element assignments.
+    Array(Vec<ModelValue>),
 }
 
 impl ModelValue {
@@ -22,7 +24,7 @@ impl ModelValue {
     pub fn as_i128(&self) -> Option<i128> {
         match self {
             Self::BitVec { value, .. } => Some(*value),
-            Self::Bool(_) => None,
+            _ => None,
         }
     }
 
@@ -30,7 +32,15 @@ impl ModelValue {
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
-            Self::BitVec { .. } => None,
+            _ => None,
+        }
+    }
+
+    /// Returns the array slice if this is an array.
+    pub fn as_array(&self) -> Option<&[ModelValue]> {
+        match self {
+            Self::Array(arr) => Some(arr),
+            _ => None,
         }
     }
 }

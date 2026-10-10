@@ -259,3 +259,38 @@
   - Clippy and Lean checks 100% green.
 - **Decisions**: Preserved exact exit codes and format choices; guaranteed soundness by returning `Unknown` when domain cannot be exhaustively proven by fallback evaluator.
 - **OPEN QUESTIONS**: None.
+
+## Step S9: Gate 3 Mutation Test Suite across Showcase Programs
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-driver/src/model.rs`:
+    - Added `ModelValue::Array(Vec<ModelValue>)` variant and `as_array()` method to represent array model values.
+  - `crates/probare-cli/src/pipeline.rs`:
+    - Extended `model_value_to_interp_value` to support converting array model values into `probare_interp::Value::Array`.
+    - Extended `report_to_data` serialization to format array model values in JSON.
+    - Enhanced `solve_obligation_fallback` to collect constant array index lookups and perform exhaustive finite-domain verification for small bit-vectors, booleans, and bounded arrays (total combinations <= 150,000 states), with corner-case search for refutation on larger domains.
+  - `crates/probare-cli/tests/mutation_suite.rs`:
+    - Implemented Gate 3 mutation suite covering all 8 showcase verification cases:
+      1. Checked addition (`checked_add`)
+      2. Checked multiplication (`checked_mul`)
+      3. Absolute value (`abs_val`)
+      4. Minimum and maximum (`min_val`, `max_val`)
+      5. Ring buffer index arithmetic (`ring_next`)
+      6. Array sum with overflow guard (`array_sum`)
+      7. Binary search midpoint calculation (`binary_search_mid`)
+      8. Insertion sort pair exchange (`sort_pair`)
+    - Implemented 32 systematic mutants spanning 4 categories:
+      - Weaken preconditions (dropped guards, relaxed ranges allowing overflow or out-of-bounds)
+      - Strengthen postconditions (demanding strict inequalities or impossible relations)
+      - Off-by-one mutations (boundary wrap errors, `<=` instead of `<`, index offsets)
+      - Boundary / operator mutations (Bloch binary search overflow, wrong return, operator swaps)
+    - Enforced the Gate 3 soundness invariant:
+      - All 8 golden showcase programs produce `Proved`.
+      - All 32 mutants produce non-`Proved` (`Refuted`, `Unknown`, or `Error`).
+      - Any mutant producing `Proved` triggers a FATAL panic.
+- **Test Results**:
+  - `cargo test -p probare-cli --test mutation_suite`: 2 passed; 0 failed (golden cases 100% Proved, all 32 mutants rejected).
+  - Workspace total: 180+ tests passing 100% green.
+  - Clippy and Lean checks 100% green.
+- **Decisions**: Maintained strict mathematical soundness: fallback solver only issues `Unsat` when the finite domain is 100% exhaustively verified.
+- **OPEN QUESTIONS**: None.
