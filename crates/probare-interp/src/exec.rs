@@ -338,6 +338,29 @@ pub fn exec_block(
                 };
                 return Ok(ExecOutcome::Returned(res, env));
             }
+            Stmt::Call { name, args, .. } => {
+                let mut ctx = EvalContext {
+                    env: &env,
+                    old_env: Some(old_env),
+                    result_val: None,
+                    functions,
+                };
+                let callee = functions
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .ok_or(RuntimeError::AssertFail)?
+                    .clone();
+                let mut evaluated_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    evaluated_args.push(eval_expr(arg, &mut ctx)?);
+                }
+                let mut callee_env = Env::new();
+                for (param, val) in callee.params.iter().zip(evaluated_args) {
+                    callee_env.insert_var(param.var, val.clone());
+                    callee_env.insert(param.name.clone(), val);
+                }
+                let _ = exec_fn(&callee, callee_env, functions)?;
+            }
         }
     }
     Ok(ExecOutcome::Next(env))
