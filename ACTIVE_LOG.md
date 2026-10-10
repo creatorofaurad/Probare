@@ -165,4 +165,15 @@
 - **Decisions**: Emitted standard SMT-LIB 2 S-expressions. S-expression balance validator checks every emitted script before returning.
 - **OPEN QUESTIONS**: None.
 
+## Step S5: Why3 Spike Analysis & Architecture Decision
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `docs/spikes/why3-bv-mapping.md`: Documented Why3's `bv` theories (`bv.BV64`, etc.) vs SMT-LIB 2 bit-vectors (`(_ BitVec w)`). Explained Why3's unsigned-centric semantics (`to_uint`), requirements for signed conversions, division rounding differences, and toolchain absence. Recommended direct SMT-LIB 2 (`QF_ABV`/`QF_BV`) for Gate 3, deferring Why3 to Gate 4.
+  - `docs/adr/0006-why3-bv-mapping-spike.md`: Created ADR 0006 documenting the Gate 3 direct SMT-LIB decision and marking ADR 0003 pending this spike (without modifying ADR 0003 per Hard Fence 3).
+- **Test Results**:
+  - Workspace tests and checks passing 100% green.
+- **Decisions**: Gate 3 targets direct SMT-LIB 2; WhyML emitter deferred to Gate 4.
+- **OPEN QUESTIONS**: None.
+
+
 

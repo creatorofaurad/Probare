@@ -17,7 +17,7 @@ None.
 - **S2**: DONE (implemented, tests pass, unreviewed) - Logic IR (`probare-ir`) with Sort, Term, Formula, extend-and-compare safety predicates, concrete evaluator, and exhaustive 8-bit safety tests. Tagged checkpoint/m5a.
 - **S3**: DONE (implemented, tests pass, unreviewed) - Weakest-precondition generator (probare-vcgen) per §4.3, labeled obligations, hand-worked wp unit tests, conformance cases, and 7,500-sample differential soundness verification against reference interpreter. Tagged checkpoint/m4.
 - **S4**: DONE (implemented, tests pass, unreviewed) - SMT-LIB 2 QF_ABV/QF_BV emitter and s-expression balance validator. Tagged checkpoint/m5c.
-- **S5**: Pending
+- **S5**: DONE (implemented, tests pass, unreviewed) - Why3 bit-vector mapping spike and ADR 0006; direct SMT-LIB 2 chosen for Gate 3.
 - **S6**: Pending
 - **S7**: Pending
 - **S8**: Pending
