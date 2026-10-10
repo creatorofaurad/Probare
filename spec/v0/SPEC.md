@@ -80,10 +80,12 @@ Calls are allowed only to functions declared **earlier** in the file (acyclic ca
 ### 2.3 Typing
 Strict: no implicit conversions; `as` is the only conversion (§3.3). Binary operands have the same type. Comparison yields `bool`. `decreases` expression must be an unsigned type or a non-negative signed value (obligation, §4).
 
-## 3. Semantics
-
-### 3.1 State
+### 3.1 State and Evaluation Order
 A state maps each variable to a value (bool, fixed-width integer, or array of such). Execution is small-step over (statement, state).
+Expressions evaluate left-to-right, with short-circuiting for boolean and implication operators:
+- `a && b`: evaluates `a`; if `false`, returns `false` without evaluating `b`.
+- `a || b`: evaluates `a`; if `true`, returns `true` without evaluating `b`.
+- `P ==> Q` (in specifications): evaluates `P`; if `false`, returns `true` without evaluating `Q`.
 
 ### 3.2 Error states
 Execution moves to `Err(kind)` on any of:
@@ -103,7 +105,13 @@ A function is **correct** iff for every initial state satisfying `requires`: exe
 
 ## 4. Verification conditions
 
-Weakest-precondition rules (`safe(e)` = the conjunction of the absence-of-error conditions for every subexpression of `e`, per §3.2):
+Weakest-precondition rules (`safe(e)` defined below):
+
+### 4.1 Expression Safety Conditions (`safe(e)`)
+- `safe(a && b) = safe(a) ∧ (a ⇒ safe(b))`
+- `safe(a || b) = safe(a) ∧ (¬a ⇒ safe(b))`
+- `safe(P ==> Q) = safe(P) ∧ (P ⇒ safe(Q))`
+- For all other operators: `safe(op(e1, ..., en)) = safe(e1) ∧ ... ∧ safe(en) ∧ op_safe(e1, ..., en)` per §3.2.
 
 | Construct | wp(S, Q) |
 |---|---|

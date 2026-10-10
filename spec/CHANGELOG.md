@@ -1,5 +1,14 @@
 # Spec changelog
 
+## 0.1.2-draft
+- Soundness-critical semantics and verification condition clarifications (Rulings 11 and 12):
+  - Evaluation order and short-circuiting: `&&` and `||` short-circuit in executable code; `P ==> Q` short-circuits in specifications (evaluates `Q` only if `P` holds); other operators evaluate left-to-right.
+  - Short-circuit safety condition rules:
+    - `safe(a && b) = safe(a) ∧ (a ⇒ safe(b))`
+    - `safe(a || b) = safe(a) ∧ (¬a ⇒ safe(b))`
+    - `safe(P ==> Q) = safe(P) ∧ (P ⇒ safe(Q))`
+    - Other operators retain the standard conjunction of subexpression safety.
+
 ## 0.1.1-draft
 - Clarifications and syntactic decisions where the spec was silent:
   - Comments: `//` line comments only.
