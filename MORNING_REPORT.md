@@ -16,7 +16,7 @@ None.
 - **S1**: DONE (implemented, tests pass, unreviewed) - M2 lowering completed, call restrictions implemented per Rulings 13 and 14, short-circuit, evaluation order, and shadowing tests pass. Tagged checkpoint/m2.
 - **S2**: DONE (implemented, tests pass, unreviewed) - Logic IR (`probare-ir`) with Sort, Term, Formula, extend-and-compare safety predicates, concrete evaluator, and exhaustive 8-bit safety tests. Tagged checkpoint/m5a.
 - **S3**: DONE (implemented, tests pass, unreviewed) - Weakest-precondition generator (probare-vcgen) per §4.3, labeled obligations, hand-worked wp unit tests, conformance cases, and 7,500-sample differential soundness verification against reference interpreter. Tagged checkpoint/m4.
-- **S4**: Pending
+- **S4**: DONE (implemented, tests pass, unreviewed) - SMT-LIB 2 QF_ABV/QF_BV emitter and s-expression balance validator. Tagged checkpoint/m5c.
 - **S5**: Pending
 - **S6**: Pending
 - **S7**: Pending

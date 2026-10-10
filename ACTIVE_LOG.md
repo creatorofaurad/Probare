@@ -145,3 +145,24 @@
 - **Decisions**: Preserved exact wp rules from §4.3 without heuristic approximations.
 - **OPEN QUESTIONS**: None.
 
+## Step S4: SMT-LIB 2 Emitter (`probare-smt`)
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-smt/src/emitter.rs`:
+    - Implemented `emit_sort` (`Bool`, `BitVec(w)` -> `(_ BitVec w)`, `Array(I, E)` -> `(Array I E)`).
+    - Implemented `emit_term` for variables, bit-vector literals (`#b...` or `#x...`), unary bitwise not and neg (`bvnot`, `bvneg`), binary BV ops (`bvadd`, `bvsub`, `bvmul`, `bvudiv`, `bvsdiv`, `bvurem`, `bvsrem`, `bvshl`, `bvlshr`, `bvashr`, `bvand`, `bvor`, `bvxor`), sign/zero extend (`(_ sign_extend k)`, `(_ zero_extend k)`), extract (`((_ extract hi lo) t)`), and array `select` / `store`.
+    - Implemented `emit_formula` for True, False, Var, Not, And, Or, Implies, Iff, Eq, BV comparisons (`bvult`, `bvule`, `bvugt`, `bvuge`, `bvslt`, `bvsle`, `bvsgt`, `bvsge`), and bounded quantifiers `forall` / `exists`.
+    - Implemented `detect_logic` (`QF_BV`, `QF_ABV`, `BV`, `ABV`).
+    - Implemented `emit_query` generating valid SMT-LIB 2 scripts with `set-logic`, declared free variables, `assert` hypotheses, negated goal `assert (not goal)`, `check-sat`, and `get-model` / `get-value`.
+  - `crates/probare-smt/src/validate.rs`:
+    - Implemented `validate_smtlib` verifying S-expression parentheses balance, string literal escaping, comments, and non-empty token structure.
+  - `crates/probare-smt/tests/emitter_tests.rs`:
+    - 6 unit tests covering sort emission, term/formula emission, bit-vector literal syntax, logic detection, symbol formatting, and query validation.
+- **Test Results**:
+  - 6/6 tests passing in `probare-smt`.
+  - Workspace tests passing 100% green.
+  - Clippy and Lean checks 100% green.
+- **Decisions**: Emitted standard SMT-LIB 2 S-expressions. S-expression balance validator checks every emitted script before returning.
+- **OPEN QUESTIONS**: None.
+
+

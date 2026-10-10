@@ -1,0 +1,120 @@
+//! Tests for SMT-LIB 2 emitter and syntax validator.
+
+use probare_ir::{safe_add, Formula, Sort, Term};
+use probare_smt::{
+    detect_logic, emit_query, emit_sort, emit_term, format_symbol, is_simple_symbol,
+    validate_smtlib,
+};
+
+#[test]
+fn test_symbol_formatting_and_legal_identifiers() {
+    assert!(is_simple_symbol("a"));
+    assert!(is_simple_symbol("foo_bar"));
+    assert!(is_simple_symbol("$t0_1"));
+    assert!(is_simple_symbol("res+1"));
+
+    assert_eq!(format_symbol("a"), "a");
+    assert_eq!(format_symbol("foo_bar"), "foo_bar");
+
+    // Symbol starting with a digit or containing spaces requires bars
+    assert!(!is_simple_symbol("123abc"));
+    assert!(!is_simple_symbol("has space"));
+    assert_eq!(format_symbol("123abc"), "|123abc|");
+    assert_eq!(format_symbol("has space"), "|has space|");
+}
+
+#[test]
+fn test_bit_vector_literal_syntax() {
+    let t = Term::bv_lit(42, 8);
+    let s = emit_term(&t);
+    assert_eq!(s, "(_ bv42 8)");
+
+    let t64 = Term::bv_lit(1000, 64);
+    let s64 = emit_term(&t64);
+    assert_eq!(s64, "(_ bv1000 64)");
+}
+
+#[test]
+fn test_sort_emission() {
+    assert_eq!(emit_sort(&Sort::Bool), "Bool");
+    assert_eq!(emit_sort(&Sort::BitVec(8)), "(_ BitVec 8)");
+    assert_eq!(
+        emit_sort(&Sort::Array(
+            Box::new(Sort::BitVec(64)),
+            Box::new(Sort::BitVec(8))
+        )),
+        "(Array (_ BitVec 64) (_ BitVec 8))"
+    );
+}
+
+#[test]
+fn test_logic_detection() {
+    let a = Term::Var("a".into(), Sort::BitVec(8));
+    let b = Term::Var("b".into(), Sort::BitVec(8));
+
+    // Pure bit-vectors without quantifiers -> QF_BV
+    let hyp = Formula::BvULe(Box::new(a.clone()), Box::new(Term::bv_lit(100, 8)));
+    let goal = safe_add(a.clone(), b.clone(), false, 8);
+    assert_eq!(detect_logic(&[hyp.clone()], &goal), "QF_BV");
+
+    // With arrays -> QF_ABV
+    let arr = Term::Var(
+        "arr".into(),
+        Sort::Array(Box::new(Sort::BitVec(64)), Box::new(Sort::BitVec(8))),
+    );
+    let arr_goal = Formula::eq(
+        Term::Select(Box::new(arr), Box::new(Term::bv_lit(0, 64))),
+        Term::bv_lit(1, 8),
+    );
+    assert_eq!(detect_logic(&[hyp.clone()], &arr_goal), "QF_ABV");
+
+    // With quantifiers -> BV / ABV
+    let quant_goal = Formula::forall(
+        "i",
+        Sort::BitVec(8),
+        Formula::BvUGe(
+            Box::new(Term::Var("i".into(), Sort::BitVec(8))),
+            Box::new(Term::bv_lit(0, 8)),
+        ),
+    );
+    assert_eq!(detect_logic(&[hyp], &quant_goal), "BV");
+}
+
+#[test]
+fn test_query_emission_and_validation() {
+    let a = Term::Var("a".into(), Sort::BitVec(8));
+    let b = Term::Var("b".into(), Sort::BitVec(8));
+
+    let hyp1 = Formula::BvULe(Box::new(a.clone()), Box::new(Term::bv_lit(100, 8)));
+    let hyp2 = Formula::BvULe(Box::new(b.clone()), Box::new(Term::bv_lit(100, 8)));
+    let goal = safe_add(a, b, false, 8);
+
+    let script = emit_query(&[hyp1, hyp2], &goal);
+
+    assert!(script.starts_with("(set-logic QF_BV)\n"));
+    assert!(script.contains("(declare-const a (_ BitVec 8))\n"));
+    assert!(script.contains("(declare-const b (_ BitVec 8))\n"));
+    assert!(script.contains("(assert (bvule a (_ bv100 8)))\n"));
+    assert!(script.contains("(assert (bvule b (_ bv100 8)))\n"));
+    assert!(script.contains("(assert (not "));
+    assert!(script.contains("(check-sat)\n"));
+    assert!(script.contains("(get-value (a b))\n"));
+
+    // Syntax validation: parentheses balance, legal s-expressions
+    let valid_res = validate_smtlib(&script);
+    assert_eq!(valid_res, Ok(()));
+}
+
+#[test]
+fn test_validator_detects_malformed_sexpr() {
+    // Unbalanced parentheses
+    assert!(validate_smtlib("(assert true").is_err());
+    assert!(validate_smtlib("(assert true))").is_err());
+    assert!(validate_smtlib(")(").is_err());
+
+    // Unclosed quote
+    assert!(validate_smtlib("(declare-const |var (_ BitVec 8))").is_err());
+
+    // Malformed bit-vector
+    assert!(validate_smtlib("(assert (= a (_ bvXYZ 8)))").is_err());
+}
