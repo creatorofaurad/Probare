@@ -7,7 +7,7 @@
 //! Required entry point (change only this `use` line if the crate is renamed):
 //!     pub fn check_source(source: &str) -> Result<ir::Program, SemaError>
 
-use probare_sema::{check_source, ir, SemaError};
+use probare_sema::check_source;
 
 fn ok(src: &str) {
     assert!(check_source(src).is_ok(), "should ACCEPT: {src}");

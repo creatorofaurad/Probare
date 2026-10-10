@@ -4,6 +4,64 @@
 
 use probare_core::{IntTy, Span};
 
+/// Strongly typed variable identifier (spec M2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VarId(pub u32);
+
+/// Information stored in the side table for a variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarInfo {
+    /// Source variable name or synthesized temporary name (e.g. `$t0`).
+    pub name: String,
+    /// Type of the variable.
+    pub ty: Type,
+    /// Mutability flag.
+    pub is_mut: bool,
+}
+
+/// Variable table mapping `VarId` to metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VarTable {
+    vars: Vec<VarInfo>,
+}
+
+impl VarTable {
+    /// Creates an empty variable table.
+    pub fn new() -> Self {
+        Self { vars: Vec::new() }
+    }
+
+    /// Allocates a new variable in the table.
+    pub fn insert(&mut self, name: String, ty: Type, is_mut: bool) -> VarId {
+        let id = VarId(self.vars.len() as u32);
+        self.vars.push(VarInfo { name, ty, is_mut });
+        id
+    }
+
+    /// Gets info for a variable.
+    pub fn get(&self, id: VarId) -> Option<&VarInfo> {
+        self.vars.get(id.0 as usize)
+    }
+
+    /// Number of variables in the table.
+    pub fn len(&self) -> usize {
+        self.vars.len()
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+
+    /// Iterator over (VarId, &VarInfo).
+    pub fn iter(&self) -> impl Iterator<Item = (VarId, &VarInfo)> {
+        self.vars
+            .iter()
+            .enumerate()
+            .map(|(i, info)| (VarId(i as u32), info))
+    }
+}
+
 /// Types in Probare-core (spec section 2.1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -85,8 +143,8 @@ pub enum ExprKind {
     BoolLit(bool),
     /// Integer literal.
     IntLit(i128),
-    /// Variable reference.
-    Var(String),
+    /// Variable reference by ID.
+    Var(VarId),
     /// Array indexing `expr[index]`.
     Index(Box<Expr>, Box<Expr>),
     /// Function call `name(args...)`.
@@ -107,8 +165,10 @@ pub enum ExprKind {
     Implies(Box<Expr>, Box<Expr>),
     /// Spec bounded universal quantifier `forall x in lo..hi: spec`.
     Forall {
-        /// Bound variable name.
-        var: String,
+        /// Bound variable identifier.
+        var: VarId,
+        /// Bound variable source name.
+        name: String,
         /// Half-open lower bound (inclusive).
         lo: Box<Expr>,
         /// Half-open upper bound (exclusive).
@@ -118,8 +178,10 @@ pub enum ExprKind {
     },
     /// Spec bounded existential quantifier `exists x in lo..hi: spec`.
     Exists {
-        /// Bound variable name.
-        var: String,
+        /// Bound variable identifier.
+        var: VarId,
+        /// Bound variable source name.
+        name: String,
         /// Half-open lower bound (inclusive).
         lo: Box<Expr>,
         /// Half-open upper bound (exclusive).
@@ -133,9 +195,9 @@ pub enum ExprKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LValue {
     /// Simple variable `x = e`.
-    Var(String, Span),
+    Var(VarId, Span),
     /// Array index assignment `a[i] = e`.
-    Index(String, Box<Expr>, Span),
+    Index(VarId, Box<Expr>, Span),
 }
 
 /// Statements (spec section 2.2).
@@ -143,6 +205,8 @@ pub enum LValue {
 pub enum Stmt {
     /// Local declaration: `let [mut] x: T = e;`.
     Let {
+        /// Variable identifier.
+        var: VarId,
         /// Variable name.
         name: String,
         /// Variable type.
@@ -206,7 +270,9 @@ pub enum Stmt {
 /// Function parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
-    /// Parameter identifier.
+    /// Parameter variable identifier.
+    pub var: VarId,
+    /// Parameter identifier name.
     pub name: String,
     /// Parameter type.
     pub ty: Type,
@@ -229,6 +295,8 @@ pub struct FnDecl {
     pub ensures: Vec<Expr>,
     /// Function body statements.
     pub body: Vec<Stmt>,
+    /// Side table mapping VarId to metadata.
+    pub var_table: VarTable,
     /// Full declaration span.
     pub span: Span,
 }

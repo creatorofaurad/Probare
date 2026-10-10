@@ -5,4 +5,7 @@
 
 pub mod ir;
 
-pub use ir::{BinOp, Expr, ExprKind, FnDecl, LValue, Param, Program, Stmt, Type, UnOp};
+pub use ir::{
+    BinOp, Expr, ExprKind, FnDecl, LValue, Param, Program, Stmt, Type, UnOp, VarId, VarInfo,
+    VarTable,
+};

@@ -32,9 +32,25 @@ pub enum ReplayOutcome {
 /// Executes a function body in a given environment.
 pub fn exec_fn(
     func: &FnDecl,
-    env: Env,
+    mut env: Env,
     functions: &[FnDecl],
 ) -> Result<Option<Value>, RuntimeError> {
+    // Sync parameter names to VarIds if passed by name
+    for param in &func.params {
+        if env.get_var(param.var).is_none() {
+            if let Some(v) = env.get(&param.name).cloned() {
+                env.insert_var(param.var, v);
+            }
+        }
+    }
+    for (var_id, info) in func.var_table.iter() {
+        if env.get_var(var_id).is_none() {
+            if let Some(v) = env.get(&info.name).cloned() {
+                env.insert_var(var_id, v);
+            }
+        }
+    }
+
     // Check preconditions
     let old_env = env.clone();
     for req in &func.requires {
@@ -73,8 +89,24 @@ pub fn exec_fn(
 }
 
 /// Replays a function and returns explicit `ReplayOutcome` for verdict determination.
-pub fn replay_fn(func: &FnDecl, entry_env: Env, functions: &[FnDecl]) -> ReplayOutcome {
-    // 1. Verify requires: If not satisfied, this is not a valid counterexample from entry state
+pub fn replay_fn(func: &FnDecl, mut entry_env: Env, functions: &[FnDecl]) -> ReplayOutcome {
+    // 1. Sync parameter names to VarIds if passed by name
+    for param in &func.params {
+        if entry_env.get_var(param.var).is_none() {
+            if let Some(v) = entry_env.get(&param.name).cloned() {
+                entry_env.insert_var(param.var, v);
+            }
+        }
+    }
+    for (var_id, info) in func.var_table.iter() {
+        if entry_env.get_var(var_id).is_none() {
+            if let Some(v) = entry_env.get(&info.name).cloned() {
+                entry_env.insert_var(var_id, v);
+            }
+        }
+    }
+
+    // 2. Verify requires: If not satisfied, this is not a valid counterexample from entry state
     let old_env = entry_env.clone();
     for req in &func.requires {
         let mut ctx = EvalContext {
@@ -92,14 +124,14 @@ pub fn replay_fn(func: &FnDecl, entry_env: Env, functions: &[FnDecl]) -> ReplayO
         }
     }
 
-    // 2. Execute statements
+    // 3. Execute statements
     let (res_val, final_env) = match exec_block(&func.body, entry_env, &old_env, functions) {
         Ok(ExecOutcome::Returned(v, e)) => (v, e),
         Ok(ExecOutcome::Next(e)) => (None, e),
         Err(err) => return ReplayOutcome::Error(err),
     };
 
-    // 3. Verify ensures
+    // 4. Verify ensures
     for ens in &func.ensures {
         let mut ctx = EvalContext {
             env: &final_env,
@@ -129,6 +161,7 @@ pub fn exec_block(
     for stmt in stmts {
         match stmt {
             Stmt::Let {
+                var,
                 name,
                 is_mut: _,
                 init,
@@ -141,6 +174,7 @@ pub fn exec_block(
                     functions,
                 };
                 let val = eval_expr(init, &mut ctx)?;
+                env.insert_var(*var, val.clone());
                 env.insert(name.clone(), val);
             }
             Stmt::Assign { lhs, rhs, .. } => {
@@ -152,20 +186,20 @@ pub fn exec_block(
                 };
                 let val = eval_expr(rhs, &mut ctx)?;
                 match lhs {
-                    LValue::Var(name, _) => {
-                        if env.get(name).is_some() {
-                            env.insert(name.clone(), val);
+                    LValue::Var(var_id, _) => {
+                        if env.get_var(*var_id).is_some() {
+                            env.insert_var(*var_id, val);
                         } else {
                             return Err(RuntimeError::AssertFail);
                         }
                     }
-                    LValue::Index(arr_name, idx_expr, _) => {
+                    LValue::Index(var_id, idx_expr, _) => {
                         let idx_val = eval_expr(idx_expr, &mut ctx)?;
                         let (_, idx) = idx_val.as_int()?;
                         if idx < 0 {
                             return Err(RuntimeError::OutOfBounds);
                         }
-                        let arr_ref = env.get_mut(arr_name).ok_or(RuntimeError::AssertFail)?;
+                        let arr_ref = env.get_var_mut(*var_id).ok_or(RuntimeError::AssertFail)?;
                         match arr_ref {
                             Value::Array(ref mut elems) => {
                                 let uidx = idx as usize;
@@ -313,7 +347,7 @@ pub fn exec_block(
 mod tests {
     use super::*;
     use probare_core::{IntTy, Span};
-    use probare_sema::{BinOp, Expr, ExprKind, Param, Type};
+    use probare_sema::{BinOp, Expr, ExprKind, Param, Type, VarTable};
 
     fn span() -> Span {
         Span::new(0, 0)
@@ -329,15 +363,21 @@ mod tests {
         let sp = span();
         let u8_ty = Type::Int(IntTy::U8);
 
+        let mut vt = VarTable::new();
+        let va = vt.insert("a".to_string(), u8_ty.clone(), false);
+        let vb = vt.insert("b".to_string(), u8_ty.clone(), false);
+
         let func = FnDecl {
             name: "add_guarded".to_string(),
             params: vec![
                 Param {
+                    var: va,
                     name: "a".to_string(),
                     ty: u8_ty.clone(),
                     span: sp,
                 },
                 Param {
+                    var: vb,
                     name: "b".to_string(),
                     ty: u8_ty.clone(),
                     span: sp,
@@ -349,7 +389,7 @@ mod tests {
                     kind: ExprKind::Binary(
                         BinOp::Le,
                         Box::new(Expr {
-                            kind: ExprKind::Var("a".to_string()),
+                            kind: ExprKind::Var(va),
                             ty: u8_ty.clone(),
                             span: sp,
                         }),
@@ -366,7 +406,7 @@ mod tests {
                     kind: ExprKind::Binary(
                         BinOp::Le,
                         Box::new(Expr {
-                            kind: ExprKind::Var("b".to_string()),
+                            kind: ExprKind::Var(vb),
                             ty: u8_ty.clone(),
                             span: sp,
                         }),
@@ -392,12 +432,12 @@ mod tests {
                         kind: ExprKind::Binary(
                             BinOp::Add,
                             Box::new(Expr {
-                                kind: ExprKind::Var("a".to_string()),
+                                kind: ExprKind::Var(va),
                                 ty: u8_ty.clone(),
                                 span: sp,
                             }),
                             Box::new(Expr {
-                                kind: ExprKind::Var("b".to_string()),
+                                kind: ExprKind::Var(vb),
                                 ty: u8_ty.clone(),
                                 span: sp,
                             }),
@@ -414,12 +454,12 @@ mod tests {
                     kind: ExprKind::Binary(
                         BinOp::Add,
                         Box::new(Expr {
-                            kind: ExprKind::Var("a".to_string()),
+                            kind: ExprKind::Var(va),
                             ty: u8_ty.clone(),
                             span: sp,
                         }),
                         Box::new(Expr {
-                            kind: ExprKind::Var("b".to_string()),
+                            kind: ExprKind::Var(vb),
                             ty: u8_ty.clone(),
                             span: sp,
                         }),
@@ -429,6 +469,7 @@ mod tests {
                 }),
                 span: sp,
             }],
+            var_table: vt,
             span: sp,
         };
 
@@ -476,15 +517,21 @@ mod tests {
         let sp = span();
         let u8_ty = Type::Int(IntTy::U8);
 
+        let mut vt = VarTable::new();
+        let va = vt.insert("a".to_string(), u8_ty.clone(), false);
+        let vb = vt.insert("b".to_string(), u8_ty.clone(), false);
+
         let func = FnDecl {
             name: "add_unguarded".to_string(),
             params: vec![
                 Param {
+                    var: va,
                     name: "a".to_string(),
                     ty: u8_ty.clone(),
                     span: sp,
                 },
                 Param {
+                    var: vb,
                     name: "b".to_string(),
                     ty: u8_ty.clone(),
                     span: sp,
@@ -498,12 +545,12 @@ mod tests {
                     kind: ExprKind::Binary(
                         BinOp::Add,
                         Box::new(Expr {
-                            kind: ExprKind::Var("a".to_string()),
+                            kind: ExprKind::Var(va),
                             ty: u8_ty.clone(),
                             span: sp,
                         }),
                         Box::new(Expr {
-                            kind: ExprKind::Var("b".to_string()),
+                            kind: ExprKind::Var(vb),
                             ty: u8_ty.clone(),
                             span: sp,
                         }),
@@ -513,6 +560,7 @@ mod tests {
                 }),
                 span: sp,
             }],
+            var_table: vt,
             span: sp,
         };
 
@@ -538,9 +586,13 @@ mod tests {
         let sp = span();
         let i8_ty = Type::Int(IntTy::I8);
 
+        let mut vt = VarTable::new();
+        let vx = vt.insert("x".to_string(), i8_ty.clone(), false);
+
         let func = FnDecl {
             name: "abs".to_string(),
             params: vec![Param {
+                var: vx,
                 name: "x".to_string(),
                 ty: i8_ty.clone(),
                 span: sp,
@@ -570,7 +622,7 @@ mod tests {
                         kind: ExprKind::Binary(
                             BinOp::Lt,
                             Box::new(Expr {
-                                kind: ExprKind::Var("x".to_string()),
+                                kind: ExprKind::Var(vx),
                                 ty: i8_ty.clone(),
                                 span: sp,
                             }),
@@ -588,7 +640,7 @@ mod tests {
                             kind: ExprKind::Unary(
                                 probare_sema::UnOp::Neg,
                                 Box::new(Expr {
-                                    kind: ExprKind::Var("x".to_string()),
+                                    kind: ExprKind::Var(vx),
                                     ty: i8_ty.clone(),
                                     span: sp,
                                 }),
@@ -603,13 +655,14 @@ mod tests {
                 },
                 Stmt::Return {
                     val: Some(Expr {
-                        kind: ExprKind::Var("x".to_string()),
+                        kind: ExprKind::Var(vx),
                         ty: i8_ty.clone(),
                         span: sp,
                     }),
                     span: sp,
                 },
             ],
+            var_table: vt,
             span: sp,
         };
 

@@ -2,46 +2,73 @@
 
 use crate::value::Value;
 use probare_core::RuntimeError;
-use probare_sema::{BinOp, Expr, ExprKind, Type, UnOp};
+use probare_sema::{BinOp, Expr, ExprKind, Type, UnOp, VarId};
 use std::collections::HashMap;
 
-/// Runtime environment mapping variable names to their values.
+/// Runtime environment mapping variable IDs and names to their values.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Env {
-    bindings: HashMap<String, Value>,
+    vars: HashMap<VarId, Value>,
+    names: HashMap<String, Value>,
 }
 
 impl Env {
     /// Creates a new empty environment.
     pub fn new() -> Self {
         Self {
-            bindings: HashMap::new(),
+            vars: HashMap::new(),
+            names: HashMap::new(),
         }
     }
 
-    /// Inserts or updates a variable binding.
+    /// Inserts or updates a variable binding by source name.
     pub fn insert(&mut self, name: String, val: Value) {
-        self.bindings.insert(name, val);
+        self.names.insert(name, val);
     }
 
-    /// Looks up a variable binding.
+    /// Inserts or updates a variable binding by VarId.
+    pub fn insert_var(&mut self, var: VarId, val: Value) {
+        self.vars.insert(var, val);
+    }
+
+    /// Looks up a variable binding by VarId.
+    pub fn get_var(&self, var: VarId) -> Option<&Value> {
+        self.vars.get(&var)
+    }
+
+    /// Gets a mutable reference to a variable binding by VarId.
+    pub fn get_var_mut(&mut self, var: VarId) -> Option<&mut Value> {
+        self.vars.get_mut(&var)
+    }
+
+    /// Looks up a variable binding by name.
     pub fn get(&self, name: &str) -> Option<&Value> {
-        self.bindings.get(name)
+        self.names.get(name)
     }
 
-    /// Gets a mutable reference to a variable binding.
+    /// Gets a mutable reference to a variable binding by name.
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
-        self.bindings.get_mut(name)
+        self.names.get_mut(name)
     }
 
-    /// Removes a variable binding.
+    /// Removes a variable binding by name.
     pub fn remove(&mut self, name: &str) -> Option<Value> {
-        self.bindings.remove(name)
+        self.names.remove(name)
     }
 
-    /// Returns all current bindings.
+    /// Removes a variable binding by VarId.
+    pub fn remove_var(&mut self, var: VarId) -> Option<Value> {
+        self.vars.remove(&var)
+    }
+
+    /// Returns all current name bindings.
     pub fn bindings(&self) -> &HashMap<String, Value> {
-        &self.bindings
+        &self.names
+    }
+
+    /// Returns all current VarId bindings.
+    pub fn var_bindings(&self) -> &HashMap<VarId, Value> {
+        &self.vars
     }
 }
 
@@ -65,7 +92,11 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             Type::Int(ty) => Value::new_int(*ty, *n),
             _ => Err(RuntimeError::Overflow),
         },
-        ExprKind::Var(name) => ctx.env.get(name).cloned().ok_or(RuntimeError::AssertFail),
+        ExprKind::Var(var_id) => ctx
+            .env
+            .get_var(*var_id)
+            .cloned()
+            .ok_or(RuntimeError::AssertFail),
         ExprKind::Index(arr_expr, idx_expr) => {
             let arr_val = eval_expr(arr_expr, ctx)?;
             let idx_val = eval_expr(idx_expr, ctx)?;
@@ -102,6 +133,7 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             // Call function in a fresh frame
             let mut callee_env = Env::new();
             for (param, val) in callee.params.iter().zip(evaluated_args) {
+                callee_env.insert_var(param.var, val.clone());
                 callee_env.insert(param.name.clone(), val);
             }
 
@@ -159,7 +191,13 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
                 Ok(Value::Bool(q_val))
             }
         }
-        ExprKind::Forall { var, lo, hi, body } => {
+        ExprKind::Forall {
+            var,
+            name,
+            lo,
+            hi,
+            body,
+        } => {
             let lo_val = eval_expr(lo, ctx)?;
             let hi_val = eval_expr(hi, ctx)?;
             let (ty_lo, lo_num) = lo_val.as_int()?;
@@ -168,7 +206,9 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             let mut current = lo_num;
             while current < hi_num {
                 let mut loop_env = ctx.env.clone();
-                loop_env.insert(var.clone(), Value::new_int(ty_lo, current)?);
+                let v = Value::new_int(ty_lo, current)?;
+                loop_env.insert_var(*var, v.clone());
+                loop_env.insert(name.clone(), v);
                 let mut sub_ctx = EvalContext {
                     env: &loop_env,
                     old_env: ctx.old_env,
@@ -183,7 +223,13 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             }
             Ok(Value::Bool(true))
         }
-        ExprKind::Exists { var, lo, hi, body } => {
+        ExprKind::Exists {
+            var,
+            name,
+            lo,
+            hi,
+            body,
+        } => {
             let lo_val = eval_expr(lo, ctx)?;
             let hi_val = eval_expr(hi, ctx)?;
             let (ty_lo, lo_num) = lo_val.as_int()?;
@@ -192,7 +238,9 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             let mut current = lo_num;
             while current < hi_num {
                 let mut loop_env = ctx.env.clone();
-                loop_env.insert(var.clone(), Value::new_int(ty_lo, current)?);
+                let v = Value::new_int(ty_lo, current)?;
+                loop_env.insert_var(*var, v.clone());
+                loop_env.insert(name.clone(), v);
                 let mut sub_ctx = EvalContext {
                     env: &loop_env,
                     old_env: ctx.old_env,
