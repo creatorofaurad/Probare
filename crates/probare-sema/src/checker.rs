@@ -10,9 +10,8 @@ use std::collections::HashMap;
 
 /// Runs semantic analysis on source text, returning the typed IR program or a semantic error.
 pub fn check_source(source: &str) -> Result<Program, SemaError> {
-    let syn_program = probare_syntax::parse(source).map_err(|e| {
-        SemaError::new("E0001", format!("parse error: {:?}", e), e.span())
-    })?;
+    let syn_program = probare_syntax::parse(source)
+        .map_err(|e| SemaError::new("E0001", format!("parse error: {:?}", e), e.span()))?;
     check_program(&syn_program)
 }
 
@@ -83,10 +82,11 @@ impl Checker {
         var_id
     }
 
-    fn fresh_temp(&mut self, ty: Type) -> VarId {
+    fn fresh_temp(&mut self, ty: Type) -> (VarId, String) {
         let name = format!("$t{}", self.temp_counter);
         self.temp_counter += 1;
-        self.var_table.insert(name, ty, false)
+        let var_id = self.var_table.insert(name.clone(), ty, false);
+        (var_id, name)
     }
 
     fn lookup_var(&self, name: &str) -> Option<VarId> {
@@ -100,7 +100,11 @@ impl Checker {
 
     fn check_fn_decl(&mut self, f: &syn::FnDecl) -> Result<FnDecl, SemaError> {
         // 1. Check duplicate function name
-        if self.checked_functions.iter().any(|existing| existing.name == f.name) {
+        if self
+            .checked_functions
+            .iter()
+            .any(|existing| existing.name == f.name)
+        {
             return Err(SemaError::new(
                 "E0002",
                 format!("duplicate function name: {}", f.name),
@@ -231,7 +235,10 @@ impl Checker {
                 if ir_init.ty != ir_ty {
                     return Err(SemaError::new(
                         "E0006",
-                        format!("let initializer type mismatch: expected {}, found {}", ir_ty, ir_init.ty),
+                        format!(
+                            "let initializer type mismatch: expected {}, found {}",
+                            ir_ty, ir_init.ty
+                        ),
                         init.span,
                     ));
                 }
@@ -257,7 +264,13 @@ impl Checker {
                                 lhs.span,
                             )
                         })?;
-                        let var_info = self.var_table.get(var_id).cloned().unwrap();
+                        let var_info = self.var_table.get(var_id).cloned().ok_or_else(|| {
+                            SemaError::new(
+                                "E0004",
+                                format!("assignment to undeclared variable `{}`", name),
+                                lhs.span,
+                            )
+                        })?;
                         if !var_info.is_mut {
                             return Err(SemaError::new(
                                 "E0005",
@@ -265,11 +278,15 @@ impl Checker {
                                 lhs.span,
                             ));
                         }
-                        let ir_rhs = self.check_expr(&rhs.node, rhs.span, Some(&var_info.ty), &mut hoisted)?;
+                        let ir_rhs =
+                            self.check_expr(&rhs.node, rhs.span, Some(&var_info.ty), &mut hoisted)?;
                         if ir_rhs.ty != var_info.ty {
                             return Err(SemaError::new(
                                 "E0006",
-                                format!("assignment type mismatch: expected {}, found {}", var_info.ty, ir_rhs.ty),
+                                format!(
+                                    "assignment type mismatch: expected {}, found {}",
+                                    var_info.ty, ir_rhs.ty
+                                ),
                                 rhs.span,
                             ));
                         }
@@ -288,7 +305,13 @@ impl Checker {
                                 lhs.span,
                             )
                         })?;
-                        let var_info = self.var_table.get(var_id).cloned().unwrap();
+                        let var_info = self.var_table.get(var_id).cloned().ok_or_else(|| {
+                            SemaError::new(
+                                "E0004",
+                                format!("assignment to undeclared array `{}`", name),
+                                lhs.span,
+                            )
+                        })?;
                         if !var_info.is_mut {
                             return Err(SemaError::new(
                                 "E0005",
@@ -319,11 +342,15 @@ impl Checker {
                                 idx_expr.span,
                             ));
                         }
-                        let ir_rhs = self.check_expr(&rhs.node, rhs.span, Some(&elem_ty), &mut hoisted)?;
+                        let ir_rhs =
+                            self.check_expr(&rhs.node, rhs.span, Some(&elem_ty), &mut hoisted)?;
                         if ir_rhs.ty != elem_ty {
                             return Err(SemaError::new(
                                 "E0006",
-                                format!("array element assignment type mismatch: expected {}, found {}", elem_ty, ir_rhs.ty),
+                                format!(
+                                    "array element assignment type mismatch: expected {}, found {}",
+                                    elem_ty, ir_rhs.ty
+                                ),
                                 rhs.span,
                             ));
                         }
@@ -412,7 +439,8 @@ impl Checker {
                 self.in_spec = false;
 
                 let mut dec_hoisted = Vec::new();
-                let ir_dec = self.check_expr(&decreases.node, decreases.span, None, &mut dec_hoisted)?;
+                let ir_dec =
+                    self.check_expr(&decreases.node, decreases.span, None, &mut dec_hoisted)?;
                 if !matches!(ir_dec.ty, Type::Int(_)) {
                     return Err(SemaError::new(
                         "E0022",
@@ -467,16 +495,23 @@ impl Checker {
                     (Some(expected), None) => {
                         return Err(SemaError::new(
                             "E0014",
-                            format!("non-void function must return a value of type {:?}", expected),
+                            format!(
+                                "non-void function must return a value of type {:?}",
+                                expected
+                            ),
                             stmt.span,
                         ));
                     }
                     (Some(expected), Some(expr)) => {
-                        let ir_expr = self.check_expr(&expr.node, expr.span, Some(expected), &mut hoisted)?;
+                        let ir_expr =
+                            self.check_expr(&expr.node, expr.span, Some(expected), &mut hoisted)?;
                         if ir_expr.ty != *expected {
                             return Err(SemaError::new(
                                 "E0006",
-                                format!("return type mismatch: expected {:?}, found {:?}", expected, ir_expr.ty),
+                                format!(
+                                    "return type mismatch: expected {:?}, found {:?}",
+                                    expected, ir_expr.ty
+                                ),
                                 expr.span,
                             ));
                         }
@@ -524,11 +559,15 @@ impl Checker {
                 let mut ir_args = Vec::new();
                 for (arg, param) in args.iter().zip(&callee.params) {
                     let mut hoisted = Vec::new();
-                    let ir_arg = self.check_expr(&arg.node, arg.span, Some(&param.ty), &mut hoisted)?;
+                    let ir_arg =
+                        self.check_expr(&arg.node, arg.span, Some(&param.ty), &mut hoisted)?;
                     if ir_arg.ty != param.ty {
                         return Err(SemaError::new(
                             "E0006",
-                            format!("argument type mismatch: expected {:?}, found {:?}", param.ty, ir_arg.ty),
+                            format!(
+                                "argument type mismatch: expected {:?}, found {:?}",
+                                param.ty, ir_arg.ty
+                            ),
                             arg.span,
                         ));
                     }
@@ -570,12 +609,21 @@ impl Checker {
                         span,
                     )
                 })?;
-                let var_info = self.var_table.get(var_id).cloned().unwrap();
+                let var_info = self.var_table.get(var_id).cloned().ok_or_else(|| {
+                    SemaError::new(
+                        "E0004",
+                        format!("use of undeclared variable `{}`", name),
+                        span,
+                    )
+                })?;
                 if let Some(expected) = expected_ty {
                     if var_info.ty != *expected {
                         return Err(SemaError::new(
                             "E0006",
-                            format!("variable `{}` has type {:?}, expected {:?}", name, var_info.ty, expected),
+                            format!(
+                                "variable `{}` has type {:?}, expected {:?}",
+                                name, var_info.ty, expected
+                            ),
                             span,
                         ));
                     }
@@ -635,9 +683,12 @@ impl Checker {
 
                 let (ir_op, required_inner_ty, res_ty) = match op {
                     syn::UnOp::Neg => {
-                        let ir_inner = self.check_expr(&inner.node, inner.span, expected_ty, hoisted)?;
+                        let ir_inner =
+                            self.check_expr(&inner.node, inner.span, expected_ty, hoisted)?;
                         match ir_inner.ty {
-                            Type::Int(ity) if ity.is_signed() => (UnOp::Neg, ir_inner.ty.clone(), ir_inner.ty.clone()),
+                            Type::Int(ity) if ity.is_signed() => {
+                                (UnOp::Neg, ir_inner.ty.clone(), ir_inner.ty.clone())
+                            }
                             Type::Int(_) => {
                                 return Err(SemaError::new(
                                     "E0009",
@@ -655,18 +706,16 @@ impl Checker {
                         }
                     }
                     syn::UnOp::Not => {
-                        let ir_inner = self.check_expr(&inner.node, inner.span, Some(&Type::Bool), hoisted)?;
+                        let ir_inner =
+                            self.check_expr(&inner.node, inner.span, Some(&Type::Bool), hoisted)?;
                         if ir_inner.ty != Type::Bool {
-                            return Err(SemaError::new(
-                                "E0009",
-                                "! operator requires bool",
-                                span,
-                            ));
+                            return Err(SemaError::new("E0009", "! operator requires bool", span));
                         }
                         (UnOp::Not, Type::Bool, Type::Bool)
                     }
                     syn::UnOp::BitNot => {
-                        let ir_inner = self.check_expr(&inner.node, inner.span, expected_ty, hoisted)?;
+                        let ir_inner =
+                            self.check_expr(&inner.node, inner.span, expected_ty, hoisted)?;
                         if !matches!(ir_inner.ty, Type::Int(_)) {
                             return Err(SemaError::new(
                                 "E0009",
@@ -678,7 +727,8 @@ impl Checker {
                     }
                 };
 
-                let ir_inner = self.check_expr(&inner.node, inner.span, Some(&required_inner_ty), hoisted)?;
+                let ir_inner =
+                    self.check_expr(&inner.node, inner.span, Some(&required_inner_ty), hoisted)?;
                 Ok(Expr {
                     kind: ExprKind::Unary(ir_op, Box::new(ir_inner)),
                     ty: res_ty,
@@ -723,12 +773,8 @@ impl Checker {
                         ))
                     }
                 };
-                let ir_idx = self.check_expr(
-                    &idx.node,
-                    idx.span,
-                    Some(&Type::Int(IntTy::U64)),
-                    hoisted,
-                )?;
+                let ir_idx =
+                    self.check_expr(&idx.node, idx.span, Some(&Type::Int(IntTy::U64)), hoisted)?;
                 if !matches!(ir_idx.ty, Type::Int(_)) {
                     return Err(SemaError::new(
                         "E0018",
@@ -780,11 +826,15 @@ impl Checker {
                 let mut ir_args = Vec::new();
                 for (arg, param) in args.iter().zip(&callee.params) {
                     let mut arg_hoisted = Vec::new();
-                    let ir_arg = self.check_expr(&arg.node, arg.span, Some(&param.ty), &mut arg_hoisted)?;
+                    let ir_arg =
+                        self.check_expr(&arg.node, arg.span, Some(&param.ty), &mut arg_hoisted)?;
                     if ir_arg.ty != param.ty {
                         return Err(SemaError::new(
                             "E0006",
-                            format!("argument type mismatch: expected {:?}, found {:?}", param.ty, ir_arg.ty),
+                            format!(
+                                "argument type mismatch: expected {:?}, found {:?}",
+                                param.ty, ir_arg.ty
+                            ),
                             arg.span,
                         ));
                     }
@@ -799,8 +849,7 @@ impl Checker {
                 };
 
                 // Hoist the call into a fresh temporary variable!
-                let temp_var = self.fresh_temp(ret_ty.clone());
-                let temp_name = self.var_table.get(temp_var).unwrap().name.clone();
+                let (temp_var, temp_name) = self.fresh_temp(ret_ty.clone());
                 hoisted.push(Stmt::Let {
                     var: temp_var,
                     name: temp_name,
@@ -855,7 +904,10 @@ impl Checker {
                 if ir_lhs.ty != ir_rhs.ty {
                     return Err(SemaError::new(
                         "E0006",
-                        format!("operands must have the same type, found {:?} and {:?}", ir_lhs.ty, ir_rhs.ty),
+                        format!(
+                            "operands must have the same type, found {:?} and {:?}",
+                            ir_lhs.ty, ir_rhs.ty
+                        ),
                         span,
                     ));
                 }
@@ -882,7 +934,10 @@ impl Checker {
                 if ir_lhs.ty != ir_rhs.ty {
                     return Err(SemaError::new(
                         "E0006",
-                        format!("operands must have the same type, found {:?} and {:?}", ir_lhs.ty, ir_rhs.ty),
+                        format!(
+                            "operands must have the same type, found {:?} and {:?}",
+                            ir_lhs.ty, ir_rhs.ty
+                        ),
                         span,
                     ));
                 }
@@ -916,11 +971,15 @@ impl Checker {
             | syn::BinOp::BitXor
             | syn::BinOp::Shl
             | syn::BinOp::Shr => {
-                let (ir_lhs, ir_rhs) = self.infer_binary_operands(lhs, rhs, expected_ty, hoisted)?;
+                let (ir_lhs, ir_rhs) =
+                    self.infer_binary_operands(lhs, rhs, expected_ty, hoisted)?;
                 if ir_lhs.ty != ir_rhs.ty {
                     return Err(SemaError::new(
                         "E0006",
-                        format!("operands must have the same type, found {:?} and {:?}", ir_lhs.ty, ir_rhs.ty),
+                        format!(
+                            "operands must have the same type, found {:?} and {:?}",
+                            ir_lhs.ty, ir_rhs.ty
+                        ),
                         span,
                     ));
                 }
@@ -1040,7 +1099,11 @@ impl Checker {
                 if !target_ity.contains(*val) {
                     return Err(SemaError::new(
                         "E0008",
-                        format!("integer literal `{}` does not fit type {}", val, target_ity.name()),
+                        format!(
+                            "integer literal `{}` does not fit type {}",
+                            val,
+                            target_ity.name()
+                        ),
                         span,
                     ));
                 }
@@ -1071,12 +1134,21 @@ impl Checker {
                         span,
                     )
                 })?;
-                let var_info = self.var_table.get(var_id).cloned().unwrap();
+                let var_info = self.var_table.get(var_id).cloned().ok_or_else(|| {
+                    SemaError::new(
+                        "E0004",
+                        format!("use of undeclared variable `{}` in specification", name),
+                        span,
+                    )
+                })?;
                 if let Some(expected) = expected_ty {
                     if var_info.ty != *expected {
                         return Err(SemaError::new(
                             "E0006",
-                            format!("variable `{}` has type {:?}, expected {:?}", name, var_info.ty, expected),
+                            format!(
+                                "variable `{}` has type {:?}, expected {:?}",
+                                name, var_info.ty, expected
+                            ),
                             span,
                         ));
                     }
@@ -1096,11 +1168,7 @@ impl Checker {
                     ));
                 }
                 let ret_ty = self.current_ret_ty.clone().ok_or_else(|| {
-                    SemaError::new(
-                        "E0019",
-                        "`result` cannot be used in a void function",
-                        span,
-                    )
+                    SemaError::new("E0019", "`result` cannot be used in a void function", span)
                 })?;
                 if let Some(expected) = expected_ty {
                     if &ret_ty != expected {
@@ -1255,9 +1323,12 @@ impl Checker {
 
                 let (ir_op, required_inner_ty, res_ty) = match op {
                     syn::UnOp::Neg => {
-                        let ir_inner = self.check_spec(&inner.node, inner.span, expected_ty, hoisted)?;
+                        let ir_inner =
+                            self.check_spec(&inner.node, inner.span, expected_ty, hoisted)?;
                         match ir_inner.ty {
-                            Type::Int(ity) if ity.is_signed() => (UnOp::Neg, ir_inner.ty.clone(), ir_inner.ty.clone()),
+                            Type::Int(ity) if ity.is_signed() => {
+                                (UnOp::Neg, ir_inner.ty.clone(), ir_inner.ty.clone())
+                            }
                             _ => {
                                 return Err(SemaError::new(
                                     "E0009",
@@ -1268,18 +1339,16 @@ impl Checker {
                         }
                     }
                     syn::UnOp::Not => {
-                        let ir_inner = self.check_spec(&inner.node, inner.span, Some(&Type::Bool), hoisted)?;
+                        let ir_inner =
+                            self.check_spec(&inner.node, inner.span, Some(&Type::Bool), hoisted)?;
                         if ir_inner.ty != Type::Bool {
-                            return Err(SemaError::new(
-                                "E0009",
-                                "! operator requires bool",
-                                span,
-                            ));
+                            return Err(SemaError::new("E0009", "! operator requires bool", span));
                         }
                         (UnOp::Not, Type::Bool, Type::Bool)
                     }
                     syn::UnOp::BitNot => {
-                        let ir_inner = self.check_spec(&inner.node, inner.span, expected_ty, hoisted)?;
+                        let ir_inner =
+                            self.check_spec(&inner.node, inner.span, expected_ty, hoisted)?;
                         if !matches!(ir_inner.ty, Type::Int(_)) {
                             return Err(SemaError::new(
                                 "E0009",
@@ -1291,7 +1360,8 @@ impl Checker {
                     }
                 };
 
-                let ir_inner = self.check_spec(&inner.node, inner.span, Some(&required_inner_ty), hoisted)?;
+                let ir_inner =
+                    self.check_spec(&inner.node, inner.span, Some(&required_inner_ty), hoisted)?;
                 Ok(Expr {
                     kind: ExprKind::Unary(ir_op, Box::new(ir_inner)),
                     ty: res_ty,
@@ -1336,12 +1406,8 @@ impl Checker {
                         ))
                     }
                 };
-                let ir_idx = self.check_spec(
-                    &idx.node,
-                    idx.span,
-                    Some(&Type::Int(IntTy::U64)),
-                    hoisted,
-                )?;
+                let ir_idx =
+                    self.check_spec(&idx.node, idx.span, Some(&Type::Int(IntTy::U64)), hoisted)?;
                 if !matches!(ir_idx.ty, Type::Int(_)) {
                     return Err(SemaError::new(
                         "E0018",
@@ -1393,11 +1459,15 @@ impl Checker {
                 let mut ir_args = Vec::new();
                 for (arg, param) in args.iter().zip(&callee.params) {
                     let mut arg_hoisted = Vec::new();
-                    let ir_arg = self.check_spec(&arg.node, arg.span, Some(&param.ty), &mut arg_hoisted)?;
+                    let ir_arg =
+                        self.check_spec(&arg.node, arg.span, Some(&param.ty), &mut arg_hoisted)?;
                     if ir_arg.ty != param.ty {
                         return Err(SemaError::new(
                             "E0006",
-                            format!("argument type mismatch: expected {:?}, found {:?}", param.ty, ir_arg.ty),
+                            format!(
+                                "argument type mismatch: expected {:?}, found {:?}",
+                                param.ty, ir_arg.ty
+                            ),
                             arg.span,
                         ));
                     }
@@ -1449,7 +1519,10 @@ impl Checker {
                 if ir_lhs.ty != ir_rhs.ty {
                     return Err(SemaError::new(
                         "E0006",
-                        format!("operands must have the same type, found {:?} and {:?}", ir_lhs.ty, ir_rhs.ty),
+                        format!(
+                            "operands must have the same type, found {:?} and {:?}",
+                            ir_lhs.ty, ir_rhs.ty
+                        ),
                         span,
                     ));
                 }
@@ -1476,7 +1549,10 @@ impl Checker {
                 if ir_lhs.ty != ir_rhs.ty {
                     return Err(SemaError::new(
                         "E0006",
-                        format!("operands must have the same type, found {:?} and {:?}", ir_lhs.ty, ir_rhs.ty),
+                        format!(
+                            "operands must have the same type, found {:?} and {:?}",
+                            ir_lhs.ty, ir_rhs.ty
+                        ),
                         span,
                     ));
                 }
@@ -1510,11 +1586,15 @@ impl Checker {
             | syn::BinOp::BitXor
             | syn::BinOp::Shl
             | syn::BinOp::Shr => {
-                let (ir_lhs, ir_rhs) = self.infer_spec_binary_operands(lhs, rhs, expected_ty, hoisted)?;
+                let (ir_lhs, ir_rhs) =
+                    self.infer_spec_binary_operands(lhs, rhs, expected_ty, hoisted)?;
                 if ir_lhs.ty != ir_rhs.ty {
                     return Err(SemaError::new(
                         "E0006",
-                        format!("operands must have the same type, found {:?} and {:?}", ir_lhs.ty, ir_rhs.ty),
+                        format!(
+                            "operands must have the same type, found {:?} and {:?}",
+                            ir_lhs.ty, ir_rhs.ty
+                        ),
                         span,
                     ));
                 }

@@ -31,7 +31,10 @@ fn test_end_to_end_conformance_suite() {
         }
     "#;
 
-    let program = check_source(src).expect("conformance source should check successfully");
+    let program = match check_source(src) {
+        Ok(p) => p,
+        Err(e) => panic!("conformance source should check successfully: {:?}", e),
+    };
     assert_eq!(program.functions.len(), 3);
 
     let add_guarded_fn = &program.functions[0];
@@ -52,7 +55,10 @@ fn test_end_to_end_conformance_suite() {
         assert_eq!(res, Ok(Some(Value::Int(IntTy::U8, 200))));
 
         let replay = replay_fn(add_guarded_fn, env, &program.functions);
-        assert_eq!(replay, ReplayOutcome::Success(Some(Value::Int(IntTy::U8, 200))));
+        assert_eq!(
+            replay,
+            ReplayOutcome::Success(Some(Value::Int(IntTy::U8, 200)))
+        );
     }
 
     // 2. add_unguarded(200, 100) -> Overflow
@@ -89,6 +95,9 @@ fn test_end_to_end_conformance_suite() {
         assert_eq!(res, Ok(Some(Value::Int(IntTy::I8, 5))));
 
         let replay = replay_fn(abs_fn, env, &program.functions);
-        assert_eq!(replay, ReplayOutcome::Success(Some(Value::Int(IntTy::I8, 5))));
+        assert_eq!(
+            replay,
+            ReplayOutcome::Success(Some(Value::Int(IntTy::I8, 5)))
+        );
     }
 }
