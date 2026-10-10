@@ -73,3 +73,11 @@
   - `spec/CHANGELOG.md`: Documented S0b changes.
 - **Decisions**: Preserved soundness-critical pre-approved definitions verbatim.
 - **OPEN QUESTIONS**: None for S0b.
+
+## Step S0c: M2 Rulings Codification
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `spec/v0/SPEC.md`: Codified Rulings 1, 2, 4, 8, 9 into §2.3, and Rulings 3, 5, 6, 7, 10, 13, 14 into §2.2.
+  - `spec/CHANGELOG.md`: Documented S0c changes.
+- **Decisions**: Preserved rulings verbatim per Charles's specification.
+- **OPEN QUESTIONS**: None for S0c.

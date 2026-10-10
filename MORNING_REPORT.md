@@ -10,8 +10,8 @@ None.
 - **Session Start**: Branch `overnight/build` initialized, base tag `pre-overnight` created.
 - **S0a**: DONE (implemented, tests pass, unreviewed) - restored headings and bumped version to 0.1.3-draft.
 - **S0b**: DONE (implemented, tests pass, unreviewed) - safety rules for quantifiers, old, result, absorbing errors.
-- **S0c**: In progress
-- **S0d**: Pending
+- **S0c**: DONE (implemented, tests pass, unreviewed) - M2 rulings codified into §2.2 and §2.3.
+- **S0d**: In progress
 - **S1**: Pending
 - **S2**: Pending
 - **S3**: Pending

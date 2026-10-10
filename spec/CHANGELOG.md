@@ -3,6 +3,7 @@
 ## 0.1.3-draft
 - Restored semantics and verification condition structural headings (§3, §4.2, §4.3).
 - Added formal safety rules for quantifiers, old, result, and absorbing error states (§3.1, §4.1).
+- Codified M2 semantic rulings into language restrictions (§2.2.2) and typing rules (§2.3).
 
 ## 0.1.2-draft
 - Soundness-critical semantics and verification condition clarifications (Rulings 11 and 12):

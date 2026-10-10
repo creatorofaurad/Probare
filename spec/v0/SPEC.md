@@ -35,6 +35,7 @@ params      = IDENT ":" type { "," IDENT ":" type } ;
 block       = "{" { stmt } "}" ;
 stmt        = "let" [ "mut" ] IDENT ":" type "=" expr ";"
             | lvalue "=" expr ";"
+            | IDENT "(" [ args ] ")" ";"
             | "if" expr block [ "else" block ]
             | "while" expr { "invariant" spec ";" } "decreases" expr ";" block
             | "assert" spec ";"
@@ -50,7 +51,14 @@ spec        = expr | "result" | "old(" expr ")" | spec "==>" spec
             | "exists" IDENT "in" expr ".." expr ":" spec ;
 ```
 
-Calls are allowed only to functions declared **earlier** in the file (acyclic call graph, so no recursion). Spec-only constructs (`result`, `old`, `forall`, `exists`, `==>`) may not appear in executable expressions. Quantifier bounds are integer expressions; the range `lo..hi` is half-open.
+#### 2.2.2 Restrictions and Well-Formedness
+- **Mutability and Copies**: Variables and parameters are immutable unless declared with `let mut`. Array element assignment (`a[i] = e;`) requires `a` to be a mutable variable. Arrays are values and copy on assignment and parameter passing (Ruling 3).
+- **Definite Return**: A function with a return type must definitely return on every path (a block returns if any statement in it does; `if` with `else` returns if both sides do; `while` never counts); a void function cannot return a value (Ruling 5).
+- **Scoping and Functions**: Variables are block-scoped; shadowing in nested scopes is allowed. Calls are permitted only to earlier-declared functions in the same file (acyclic call graph, no recursion). Duplicate function or parameter names are errors (Ruling 6).
+- **Specification Variables**: `result` has the return type and is an error in a void function; `result` and `old` are errors in `requires`, `invariant`, and `assert`; spec expressions in `requires`, `ensures`, `invariant`, and `assert` must be `bool`; quantifier bounds have the same integer type, the bound variable has that type, and the quantifier body is `bool` (Ruling 7).
+- **Function Calls**: A call to a void function is valid only as a statement (Ruling 10).
+- **Forbidden Call Positions**: Calls are not allowed in `while` conditions, `decreases`, `invariant`, or any spec expression (Ruling 14).
+- *Implementation Note (Ruling 13)*: A call inside the right operand of `&&` or `||` is lowered with control flow (`let t = a; if t { hoisted calls; t = e'; }` for `&&`, `if !t` for `||`); other calls hoist before the statement, left to right.
 
 ### 2.2.1 Lexical and Syntactic Details (0.1.1-draft)
 - **Comments**: `//` single-line comments only; discarded during lexing.
@@ -78,7 +86,11 @@ Calls are allowed only to functions declared **earlier** in the file (acyclic ca
 - **Nesting Depth Limit**: Expressions and statement blocks enforce a maximum nesting depth of 128. Exceeding this limit returns `SyntaxError::TooDeep`.
 
 ### 2.3 Typing
-Strict: no implicit conversions; `as` is the only conversion (§3.3). Binary operands have the same type. Comparison yields `bool`. `decreases` expression must be an unsigned type or a non-negative signed value (obligation, §4).
+- **Literals**: Unsuffixed literals take their type from context (sibling operand, assignment target, let type, parameter type, return type, cast target, quantifier-bound partner); no context is an error; a literal must fit its type; a unary minus applied directly to a literal counts as a negative literal for the fit check (Ruling 1).
+- **Unary Operators**: Unary minus needs a signed integer type; `~` needs an integer; `!` needs `bool` (Ruling 2).
+- **Casts**: `as` converts between integer types only; whether the value fits is a runtime `Overflow` error (Ruling 4).
+- **Loop Measures**: `decreases` accepts any integer type; signed measures get a non-negativity obligation in vcgen (Ruling 8).
+- **Binary Operands**: Binary operands have the same type everywhere, including shifts; ordering comparisons are integer-only; `==` and `!=` work on integers or bools; `&&` and `||` need `bool`; no array comparison (Ruling 9). Strict typing applies throughout: no implicit type conversions.
 
 ## 3. Semantics
 
