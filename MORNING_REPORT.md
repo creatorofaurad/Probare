@@ -13,8 +13,8 @@ None.
 - **S0c**: DONE (implemented, tests pass, unreviewed) - M2 rulings codified into §2.2 and §2.3.
 - **S0d**: DONE (implemented, tests pass, unreviewed) - formal obligations, contracts, extend-and-compare safety predicates, and quantifier rules.
 - **S0 (Summary)**: DONE (all 4 sub-steps committed, tagged checkpoint/s0).
-- **S1**: In progress
-- **S2**: Pending
+- **S1**: DONE (implemented, tests pass, unreviewed) - M2 lowering completed, call restrictions implemented per Rulings 13 and 14, short-circuit, evaluation order, and shadowing tests pass. Tagged checkpoint/m2.
+- **S2**: In progress
 - **S3**: Pending
 - **S4**: Pending
 - **S5**: Pending
@@ -30,10 +30,12 @@ None.
 *(All solver-dependent steps will use mock runners or skip real-solver execution with explicit notices.)*
 
 ## Design Decisions and Soundness-Critical Items
-(Will be recorded as steps execute)
+- `[SOUNDNESS-CRITICAL]` S0b/S0d: Formalized bounded quantifier safety conditions, evaluation order absorbing error state semantics, and extend-and-compare predicates without relying on solver builtins.
+- `[DESIGN DECISION]` S1: Implemented Ruling 13 short-circuit call lowering with control flow (`let mut t = lhs; if t { hoisted; t = rhs; }` for `&&`, `if !t` for `||`).
+- `[DESIGN DECISION]` S1: Rejected calls in `while` loop conditions, `decreases` measures, loop invariants, and spec expressions with error code `E0024`.
 
 ## Spec Gaps and Conservative Choices
-(Will be recorded as steps execute)
+- In `crates/probare-sema/tests/sema_hoisting_rules.rs`, lines exceed rustfmt line limits. Under Fence 3, it is byte-for-byte protected from modification. We left it byte-for-byte identical to `pre-overnight` to preserve test integrity.
 
 ## Skipped Tests
 None yet.

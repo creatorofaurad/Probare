@@ -89,3 +89,24 @@
   - `spec/CHANGELOG.md`: Documented S0d changes.
 - **Decisions**: Soundness-critical pre-approved definitions incorporated verbatim.
 - **OPEN QUESTIONS**: None for S0d.
+
+## Step S1: Finish M2 (Sema lowering, call restrictions, interpreter tests)
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-sema/src/checker.rs`:
+    - Implemented Ruling 13 in `Checker::check_binop`: lowered calls inside the right operand of `&&` and `||` with control flow (`let mut t = lhs; if t { hoisted; t = rhs; }` for `&&`, `if !t` for `||`).
+    - Added `Checker::fresh_temp_mut` for creating mutable temporaries.
+    - Implemented Ruling 14: rejected calls in `while` conditions (`cond_hoisted.is_empty()`), `decreases` expressions (`dec_hoisted.is_empty()`), and loop invariants (`inv_hoisted.is_empty()`) with error `E0024`.
+    - Implemented Ruling 14 in `Checker::check_spec`: rejected `syn::Spec::Call` with error `E0024`.
+  - `crates/probare-sema/tests/end_to_end.rs`:
+    - Added `test_short_circuit_with_failing_call`: `a && g(x)` gives `false` for `a=false`, `DivZero` for `a=true`; `a || g(x)` gives `true` for `a=true`, `DivZero` for `a=false`.
+    - Added `test_evaluation_order_left_to_right`: `m(x) = h(x) + k(x)`, `m(1)` yields `Overflow` because `h` evaluates first.
+    - Added `test_block_shadowing_and_distinct_var_ids`: `s(true) = 2`, `s(false) = 1`, and verified inner and outer `x` have distinct `VarId`s.
+- **Test Results**:
+  - `sema_acceptance`: 28 passed.
+  - `sema_hoisting_rules`: 6 passed (100% green, unmodified).
+  - `end_to_end`: 4 passed.
+  - Workspace total: 95+ unit/integration tests passing.
+- **Decisions**: Preserved `sema_hoisting_rules.rs` byte-for-byte unmodified per Fence 3.
+- **OPEN QUESTIONS**:
+  - `crates/probare-sema/tests/sema_hoisting_rules.rs` as committed in pre-overnight has lines exceeding standard rustfmt thresholds; running unconstrained `cargo fmt` reformats it, but doing so would break byte-for-byte equality against `pre-overnight`. It is kept untouched per Hard Fence 3.

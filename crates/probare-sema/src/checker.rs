@@ -89,6 +89,13 @@ impl Checker {
         (var_id, name)
     }
 
+    fn fresh_temp_mut(&mut self, ty: Type) -> (VarId, String) {
+        let name = format!("$t{}", self.temp_counter);
+        self.temp_counter += 1;
+        let var_id = self.var_table.insert(name.clone(), ty, true);
+        (var_id, name)
+    }
+
     fn lookup_var(&self, name: &str) -> Option<VarId> {
         for scope in self.scopes.iter().rev() {
             if let Some(&var_id) = scope.bindings.get(name) {
@@ -413,6 +420,13 @@ impl Checker {
             } => {
                 let mut hoisted = Vec::new();
                 let ir_cond = self.check_expr(&cond.node, cond.span, None, &mut hoisted)?;
+                if !hoisted.is_empty() {
+                    return Err(SemaError::new(
+                        "E0024",
+                        "function calls are not allowed in while loop conditions",
+                        cond.span,
+                    ));
+                }
                 if ir_cond.ty != Type::Bool {
                     return Err(SemaError::new(
                         "E0012",
@@ -427,6 +441,13 @@ impl Checker {
                 for inv in invariants {
                     let mut inv_hoisted = Vec::new();
                     let ir_inv = self.check_spec(&inv.node, inv.span, None, &mut inv_hoisted)?;
+                    if !inv_hoisted.is_empty() {
+                        return Err(SemaError::new(
+                            "E0024",
+                            "function calls are not allowed in loop invariants",
+                            inv.span,
+                        ));
+                    }
                     if ir_inv.ty != Type::Bool {
                         return Err(SemaError::new(
                             "E0020",
@@ -441,6 +462,13 @@ impl Checker {
                 let mut dec_hoisted = Vec::new();
                 let ir_dec =
                     self.check_expr(&decreases.node, decreases.span, None, &mut dec_hoisted)?;
+                if !dec_hoisted.is_empty() {
+                    return Err(SemaError::new(
+                        "E0024",
+                        "function calls are not allowed in loop decreases measure",
+                        decreases.span,
+                    ));
+                }
                 if !matches!(ir_dec.ty, Type::Int(_)) {
                     return Err(SemaError::new(
                         "E0022",
@@ -880,7 +908,9 @@ impl Checker {
         match op {
             syn::BinOp::And | syn::BinOp::Or => {
                 let ir_lhs = self.check_expr(&lhs.node, lhs.span, Some(&Type::Bool), hoisted)?;
-                let ir_rhs = self.check_expr(&rhs.node, rhs.span, Some(&Type::Bool), hoisted)?;
+                let mut rhs_hoisted = Vec::new();
+                let ir_rhs =
+                    self.check_expr(&rhs.node, rhs.span, Some(&Type::Bool), &mut rhs_hoisted)?;
                 if ir_lhs.ty != Type::Bool || ir_rhs.ty != Type::Bool {
                     return Err(SemaError::new(
                         "E0010",
@@ -888,16 +918,65 @@ impl Checker {
                         span,
                     ));
                 }
-                let ir_op = match op {
-                    syn::BinOp::And => BinOp::And,
-                    syn::BinOp::Or => BinOp::Or,
-                    _ => unreachable!(),
-                };
-                Ok(Expr {
-                    kind: ExprKind::Binary(ir_op, Box::new(ir_lhs), Box::new(ir_rhs)),
-                    ty: Type::Bool,
-                    span,
-                })
+                if !rhs_hoisted.is_empty() {
+                    let (t_var, t_name) = self.fresh_temp_mut(Type::Bool);
+                    hoisted.push(Stmt::Let {
+                        var: t_var,
+                        name: t_name,
+                        ty: Type::Bool,
+                        is_mut: true,
+                        init: ir_lhs,
+                        span: lhs.span,
+                    });
+                    let cond_expr = if op == syn::BinOp::And {
+                        Expr {
+                            kind: ExprKind::Var(t_var),
+                            ty: Type::Bool,
+                            span: lhs.span,
+                        }
+                    } else {
+                        Expr {
+                            kind: ExprKind::Unary(
+                                UnOp::Not,
+                                Box::new(Expr {
+                                    kind: ExprKind::Var(t_var),
+                                    ty: Type::Bool,
+                                    span: lhs.span,
+                                }),
+                            ),
+                            ty: Type::Bool,
+                            span: lhs.span,
+                        }
+                    };
+                    let mut then_block = rhs_hoisted;
+                    then_block.push(Stmt::Assign {
+                        lhs: LValue::Var(t_var, rhs.span),
+                        rhs: ir_rhs,
+                        span: rhs.span,
+                    });
+                    hoisted.push(Stmt::If {
+                        cond: cond_expr,
+                        then_block,
+                        else_block: Vec::new(),
+                        span,
+                    });
+                    Ok(Expr {
+                        kind: ExprKind::Var(t_var),
+                        ty: Type::Bool,
+                        span,
+                    })
+                } else {
+                    let ir_op = match op {
+                        syn::BinOp::And => BinOp::And,
+                        syn::BinOp::Or => BinOp::Or,
+                        _ => unreachable!(),
+                    };
+                    Ok(Expr {
+                        kind: ExprKind::Binary(ir_op, Box::new(ir_lhs), Box::new(ir_rhs)),
+                        ty: Type::Bool,
+                        span,
+                    })
+                }
             }
             syn::BinOp::Eq | syn::BinOp::Ne => {
                 let (ir_lhs, ir_rhs) = self.infer_binary_operands(lhs, rhs, None, hoisted)?;
@@ -1421,65 +1500,14 @@ impl Checker {
                     span,
                 })
             }
-            syn::Spec::Call(name, args) => {
-                let callee = self
-                    .checked_functions
-                    .iter()
-                    .find(|f| &f.name == name)
-                    .cloned()
-                    .ok_or_else(|| {
-                        SemaError::new(
-                            "E0015",
-                            format!("call to undeclared or recursive function `{}`", name),
-                            span,
-                        )
-                    })?;
-
-                let ret_ty = callee.ret_ty.ok_or_else(|| {
-                    SemaError::new(
-                        "E0017",
-                        format!("void function `{}` cannot be used as an expression", name),
-                        span,
-                    )
-                })?;
-
-                if args.len() != callee.params.len() {
-                    return Err(SemaError::new(
-                        "E0016",
-                        format!(
-                            "function `{}` expects {} arguments, found {}",
-                            name,
-                            callee.params.len(),
-                            args.len()
-                        ),
-                        span,
-                    ));
-                }
-
-                let mut ir_args = Vec::new();
-                for (arg, param) in args.iter().zip(&callee.params) {
-                    let mut arg_hoisted = Vec::new();
-                    let ir_arg =
-                        self.check_spec(&arg.node, arg.span, Some(&param.ty), &mut arg_hoisted)?;
-                    if ir_arg.ty != param.ty {
-                        return Err(SemaError::new(
-                            "E0006",
-                            format!(
-                                "argument type mismatch: expected {:?}, found {:?}",
-                                param.ty, ir_arg.ty
-                            ),
-                            arg.span,
-                        ));
-                    }
-                    ir_args.push(ir_arg);
-                }
-
-                Ok(Expr {
-                    kind: ExprKind::Call(name.clone(), ir_args),
-                    ty: ret_ty,
-                    span,
-                })
-            }
+            syn::Spec::Call(name, _) => Err(SemaError::new(
+                "E0024",
+                format!(
+                    "function calls are not allowed in specification expressions: `{}`",
+                    name
+                ),
+                span,
+            )),
         }
     }
 

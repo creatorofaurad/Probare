@@ -101,3 +101,142 @@ fn test_end_to_end_conformance_suite() {
         );
     }
 }
+
+#[test]
+fn test_short_circuit_with_failing_call() {
+    let src = r#"
+        fn g(x: u8) -> bool {
+            return 1 / (x - x) == 1;
+        }
+
+        fn test_and(a: bool, x: u8) -> bool {
+            return a && g(x);
+        }
+
+        fn test_or(a: bool, x: u8) -> bool {
+            return a || g(x);
+        }
+    "#;
+    let program = match check_source(src) {
+        Ok(p) => p,
+        Err(e) => panic!("source should check: {:?}", e),
+    };
+    let test_and_fn = &program.functions[1];
+    let test_or_fn = &program.functions[2];
+
+    // a && g(x) gives false for a=false
+    {
+        let mut env = Env::new();
+        env.insert("a".to_string(), Value::Bool(false));
+        env.insert("x".to_string(), Value::Int(IntTy::U8, 0));
+        let res = exec_fn(test_and_fn, env, &program.functions);
+        assert_eq!(res, Ok(Some(Value::Bool(false))));
+    }
+
+    // a && g(x) gives DivZero for a=true
+    {
+        let mut env = Env::new();
+        env.insert("a".to_string(), Value::Bool(true));
+        env.insert("x".to_string(), Value::Int(IntTy::U8, 0));
+        let res = exec_fn(test_and_fn, env, &program.functions);
+        assert_eq!(res, Err(RuntimeError::DivZero));
+    }
+
+    // a || g(x) gives true for a=true
+    {
+        let mut env = Env::new();
+        env.insert("a".to_string(), Value::Bool(true));
+        env.insert("x".to_string(), Value::Int(IntTy::U8, 0));
+        let res = exec_fn(test_or_fn, env, &program.functions);
+        assert_eq!(res, Ok(Some(Value::Bool(true))));
+    }
+
+    // a || g(x) gives DivZero for a=false
+    {
+        let mut env = Env::new();
+        env.insert("a".to_string(), Value::Bool(false));
+        env.insert("x".to_string(), Value::Int(IntTy::U8, 0));
+        let res = exec_fn(test_or_fn, env, &program.functions);
+        assert_eq!(res, Err(RuntimeError::DivZero));
+    }
+}
+
+#[test]
+fn test_evaluation_order_left_to_right() {
+    let src = r#"
+        fn h(x: u8) -> u8 {
+            return x + 255;
+        }
+
+        fn k(x: u8) -> u8 {
+            return 1 / (x - x);
+        }
+
+        fn m(x: u8) -> u8 {
+            return h(x) + k(x);
+        }
+    "#;
+    let program = match check_source(src) {
+        Ok(p) => p,
+        Err(e) => panic!("source should check: {:?}", e),
+    };
+    let m_fn = &program.functions[2];
+
+    let mut env = Env::new();
+    env.insert("x".to_string(), Value::Int(IntTy::U8, 1));
+    let res = exec_fn(m_fn, env, &program.functions);
+    // m(1) is Overflow because h evaluates first (1 + 255 overflows before k divides by zero)
+    assert_eq!(res, Err(RuntimeError::Overflow));
+}
+
+#[test]
+fn test_block_shadowing_and_distinct_var_ids() {
+    let src = r#"
+        fn s(c: bool) -> u8 {
+            let x: u8 = 1;
+            if c {
+                let x: u8 = 2;
+                return x;
+            }
+            return x;
+        }
+    "#;
+    let program = match check_source(src) {
+        Ok(p) => p,
+        Err(e) => panic!("source should check: {:?}", e),
+    };
+    let s_fn = &program.functions[0];
+
+    // s(true) = 2
+    {
+        let mut env = Env::new();
+        env.insert("c".to_string(), Value::Bool(true));
+        let res = exec_fn(s_fn, env, &program.functions);
+        assert_eq!(res, Ok(Some(Value::Int(IntTy::U8, 2))));
+    }
+
+    // s(false) = 1
+    {
+        let mut env = Env::new();
+        env.insert("c".to_string(), Value::Bool(false));
+        let res = exec_fn(s_fn, env, &program.functions);
+        assert_eq!(res, Ok(Some(Value::Int(IntTy::U8, 1))));
+    }
+
+    // Verify the two `x` variables have different VarIds
+    let outer_var = match &s_fn.body[0] {
+        probare_sema::Stmt::Let { var, .. } => *var,
+        other => panic!("expected Let stmt, got {:?}", other),
+    };
+    let inner_var = match &s_fn.body[1] {
+        probare_sema::Stmt::If { then_block, .. } => match &then_block[0] {
+            probare_sema::Stmt::Let { var, .. } => *var,
+            other => panic!("expected Let stmt in then_block, got {:?}", other),
+        },
+        other => panic!("expected If stmt, got {:?}", other),
+    };
+    assert_ne!(
+        outer_var, inner_var,
+        "the two `x` variables must have different VarIds"
+    );
+}
