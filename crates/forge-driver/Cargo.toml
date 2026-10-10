@@ -1,0 +1,16 @@
+[package]
+name = "forge-driver"
+description = "Runs external tools (why3, z3, cvc5) as pinned subprocesses with timeouts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.forge]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-core = { path = "../forge-core" }

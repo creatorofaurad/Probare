@@ -11,22 +11,22 @@ solver answers + replay -> verdict -> report -> cli
 ## Crates and trust tiers
 | Crate | Role | Trust |
 |---|---|---|
-| probare-core | spans, int types, error kinds, spec version | trusted |
-| probare-syntax | parser, AST | trusted |
-| probare-sema | type checker, typed IR | trusted |
-| probare-interp | reference interpreter and test oracle | trusted |
-| probare-vcgen | wp VC generator | trusted |
-| probare-verdict | result combiner; only creator of `Proved` | trusted |
-| probare-ir | logic IR | untrusted |
-| probare-smt | SMT-LIB emitter (cross-check) | untrusted |
-| probare-why3 | WhyML emitter, Why3 driver | untrusted |
-| probare-driver | subprocess runner | untrusted |
-| probare-report | JSON / SARIF | untrusted |
-| probare-cli | command line | untrusted |
+| forge-core | spans, int types, error kinds, spec version | trusted |
+| forge-syntax | parser, AST | trusted |
+| forge-sema | type checker, typed IR | trusted |
+| forge-interp | reference interpreter and test oracle | trusted |
+| forge-vcgen | wp VC generator | trusted |
+| forge-verdict | result combiner; only creator of `Proved` | trusted |
+| forge-ir | logic IR | untrusted |
+| forge-smt | SMT-LIB emitter (cross-check) | untrusted |
+| forge-why3 | WhyML emitter, Why3 driver | untrusted |
+| forge-driver | subprocess runner | untrusted |
+| forge-report | JSON / SARIF | untrusted |
+| forge-cli | command line | untrusted |
 
 "Untrusted" means a bug there can cause a wrong `Unknown`/`Error` or be caught
 by the cross-checks, but cannot by itself produce `Proved` (the token in
-`probare-verdict` cannot be forged).
+`forge-verdict` cannot be forged).
 
 ## Dependency rule
 Dependencies point down the pipeline only. `core` depends on nothing. A

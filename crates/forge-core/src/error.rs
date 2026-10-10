@@ -1,0 +1,50 @@
+//! Runtime error kinds of Forge-core (spec section 3.2).
+
+use core::fmt;
+
+/// The ways execution can reach an error state. Stable string codes are part
+/// of the machine-readable output format; never rename them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RuntimeError {
+    /// Arithmetic result does not fit the type, or `MIN / -1`, or a bad cast.
+    Overflow,
+    /// Division or remainder by zero.
+    DivZero,
+    /// Shift amount negative or not below the bit width.
+    ShiftRange,
+    /// Array index outside `0..N`.
+    OutOfBounds,
+    /// An `assert` evaluated to false.
+    AssertFail,
+}
+
+impl RuntimeError {
+    /// Stable machine-readable code.
+    pub const fn code(self) -> &'static str {
+        match self {
+            RuntimeError::Overflow => "overflow",
+            RuntimeError::DivZero => "div_zero",
+            RuntimeError::ShiftRange => "shift_range",
+            RuntimeError::OutOfBounds => "out_of_bounds",
+            RuntimeError::AssertFail => "assert_fail",
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_stable() {
+        assert_eq!(RuntimeError::Overflow.code(), "overflow");
+        assert_eq!(RuntimeError::OutOfBounds.to_string(), "out_of_bounds");
+    }
+}

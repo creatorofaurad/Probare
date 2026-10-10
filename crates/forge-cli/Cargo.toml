@@ -1,0 +1,30 @@
+[package]
+name = "forge-cli"
+description = "The forge command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.forge]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-core = { path = "../forge-core" }
+forge-syntax = { path = "../forge-syntax" }
+forge-sema = { path = "../forge-sema" }
+forge-interp = { path = "../forge-interp" }
+forge-ir = { path = "../forge-ir" }
+forge-vcgen = { path = "../forge-vcgen" }
+forge-smt = { path = "../forge-smt" }
+forge-why3 = { path = "../forge-why3" }
+forge-driver = { path = "../forge-driver" }
+forge-verdict = { path = "../forge-verdict" }
+forge-report = { path = "../forge-report" }
+
+[[bin]]
+name = "forge"
+path = "src/main.rs"

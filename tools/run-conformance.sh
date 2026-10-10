@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
-# Runs every conformance case through `probare check` and compares outcomes.
+# Runs every conformance case through `forge check` and compares outcomes.
 # Soundness first: a case expecting `refuted` that comes back `proved` is fatal.
 set -u
 cd "$(dirname "$0")/.."
-BIN="${PROBARE_BIN:-target/debug/probare}"
+BIN="${FORGE_BIN:-target/debug/forge}"
 fail=0; fatal=0
 for d in conformance/cases/*/; do
   expected=$(cat "$d/expected")

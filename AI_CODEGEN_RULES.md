@@ -12,7 +12,7 @@
 6. Trusted crates (see TRUST.md) get extra care: no `unwrap`, no `expect`, no
    panics on user input, no `unsafe`.
 7. Do not merge stages or add cross-crate dependencies not in ARCHITECTURE.md.
-8. Changes touching spec sections 1, 4 or 6, or `probare-verdict`, need human
+8. Changes touching spec sections 1, 4 or 6, or `forge-verdict`, need human
    review before merging.
 9. Before finishing, run: `cargo fmt --all`, `cargo clippy --workspace
    --all-targets -- -D warnings`, `cargo test --workspace`, and

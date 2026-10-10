@@ -1,0 +1,16 @@
+[package]
+name = "forge-syntax"
+description = "Forge-core lexer, parser and AST (spec section 2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.forge]
+trust = "trusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-core = { path = "../forge-core" }
