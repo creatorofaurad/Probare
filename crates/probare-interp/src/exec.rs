@@ -27,6 +27,8 @@ pub enum ReplayOutcome {
     Error(RuntimeError),
     /// Loop decreases invariant violated (did not strictly decrease or became negative).
     DecreasesViolated,
+    /// Execution exceeded maximum allowed evaluation steps (out of fuel).
+    OutOfFuel,
 }
 
 /// Executes a function body in a given environment.
@@ -88,8 +90,34 @@ pub fn exec_fn(
     Ok(res_val)
 }
 
+/// Default fuel (evaluation steps) allocated for counter-example replay.
+pub const DEFAULT_REPLAY_FUEL: usize = 10_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StepError {
+    Runtime(RuntimeError),
+    DecreasesViolated,
+    OutOfFuel,
+}
+
+impl From<RuntimeError> for StepError {
+    fn from(e: RuntimeError) -> Self {
+        StepError::Runtime(e)
+    }
+}
+
 /// Replays a function and returns explicit `ReplayOutcome` for verdict determination.
-pub fn replay_fn(func: &FnDecl, mut entry_env: Env, functions: &[FnDecl]) -> ReplayOutcome {
+pub fn replay_fn(func: &FnDecl, entry_env: Env, functions: &[FnDecl]) -> ReplayOutcome {
+    replay_fn_with_fuel(func, entry_env, functions, DEFAULT_REPLAY_FUEL)
+}
+
+/// Replays a function with explicit fuel limit on execution steps.
+pub fn replay_fn_with_fuel(
+    func: &FnDecl,
+    mut entry_env: Env,
+    functions: &[FnDecl],
+    mut fuel: usize,
+) -> ReplayOutcome {
     // 1. Sync parameter names to VarIds if passed by name
     for param in &func.params {
         if entry_env.get_var(param.var).is_none() {
@@ -124,12 +152,15 @@ pub fn replay_fn(func: &FnDecl, mut entry_env: Env, functions: &[FnDecl]) -> Rep
         }
     }
 
-    // 3. Execute statements
-    let (res_val, final_env) = match exec_block(&func.body, entry_env, &old_env, functions) {
-        Ok(ExecOutcome::Returned(v, e)) => (v, e),
-        Ok(ExecOutcome::Next(e)) => (None, e),
-        Err(err) => return ReplayOutcome::Error(err),
-    };
+    // 3. Execute statements with fuel
+    let (res_val, final_env) =
+        match exec_block_fueled(&func.body, entry_env, &old_env, functions, &mut fuel) {
+            Ok(ExecOutcome::Returned(v, e)) => (v, e),
+            Ok(ExecOutcome::Next(e)) => (None, e),
+            Err(StepError::Runtime(err)) => return ReplayOutcome::Error(err),
+            Err(StepError::DecreasesViolated) => return ReplayOutcome::DecreasesViolated,
+            Err(StepError::OutOfFuel) => return ReplayOutcome::OutOfFuel,
+        };
 
     // 4. Verify ensures
     for ens in &func.ensures {
@@ -151,14 +182,35 @@ pub fn replay_fn(func: &FnDecl, mut entry_env: Env, functions: &[FnDecl]) -> Rep
     ReplayOutcome::Success(res_val)
 }
 
-/// Executes a sequence of statements.
+/// Executes a sequence of statements without explicit fuel limit.
 pub fn exec_block(
+    stmts: &[Stmt],
+    env: Env,
+    old_env: &Env,
+    functions: &[FnDecl],
+) -> Result<ExecOutcome, RuntimeError> {
+    let mut fuel = usize::MAX;
+    match exec_block_fueled(stmts, env, old_env, functions, &mut fuel) {
+        Ok(outcome) => Ok(outcome),
+        Err(StepError::Runtime(e)) => Err(e),
+        Err(StepError::DecreasesViolated) => Err(RuntimeError::AssertFail),
+        Err(StepError::OutOfFuel) => Err(RuntimeError::AssertFail),
+    }
+}
+
+fn exec_block_fueled(
     stmts: &[Stmt],
     mut env: Env,
     old_env: &Env,
     functions: &[FnDecl],
-) -> Result<ExecOutcome, RuntimeError> {
+    fuel: &mut usize,
+) -> Result<ExecOutcome, StepError> {
     for stmt in stmts {
+        if *fuel == 0 {
+            return Err(StepError::OutOfFuel);
+        }
+        *fuel -= 1;
+
         match stmt {
             Stmt::Let {
                 var,
@@ -190,26 +242,28 @@ pub fn exec_block(
                         if env.get_var(*var_id).is_some() {
                             env.insert_var(*var_id, val);
                         } else {
-                            return Err(RuntimeError::AssertFail);
+                            return Err(StepError::Runtime(RuntimeError::AssertFail));
                         }
                     }
                     LValue::Index(var_id, idx_expr, _) => {
                         let idx_val = eval_expr(idx_expr, &mut ctx)?;
                         let (_, idx) = idx_val.as_int()?;
                         if idx < 0 {
-                            return Err(RuntimeError::OutOfBounds);
+                            return Err(StepError::Runtime(RuntimeError::OutOfBounds));
                         }
-                        let arr_ref = env.get_var_mut(*var_id).ok_or(RuntimeError::AssertFail)?;
+                        let arr_ref = env
+                            .get_var_mut(*var_id)
+                            .ok_or(StepError::Runtime(RuntimeError::AssertFail))?;
                         match arr_ref {
                             Value::Array(ref mut elems) => {
                                 let uidx = idx as usize;
                                 if uidx < elems.len() {
                                     elems[uidx] = val;
                                 } else {
-                                    return Err(RuntimeError::OutOfBounds);
+                                    return Err(StepError::Runtime(RuntimeError::OutOfBounds));
                                 }
                             }
-                            _ => return Err(RuntimeError::OutOfBounds),
+                            _ => return Err(StepError::Runtime(RuntimeError::OutOfBounds)),
                         }
                     }
                 }
@@ -228,12 +282,12 @@ pub fn exec_block(
                 };
                 let c = eval_expr(cond, &mut ctx)?.as_bool()?;
                 if c {
-                    match exec_block(then_block, env, old_env, functions)? {
+                    match exec_block_fueled(then_block, env, old_env, functions, fuel)? {
                         ExecOutcome::Returned(v, e) => return Ok(ExecOutcome::Returned(v, e)),
                         ExecOutcome::Next(e) => env = e,
                     }
                 } else {
-                    match exec_block(else_block, env, old_env, functions)? {
+                    match exec_block_fueled(else_block, env, old_env, functions, fuel)? {
                         ExecOutcome::Returned(v, e) => return Ok(ExecOutcome::Returned(v, e)),
                         ExecOutcome::Next(e) => env = e,
                     }
@@ -255,11 +309,16 @@ pub fn exec_block(
                         functions,
                     };
                     if !eval_expr(inv, &mut ctx)?.as_bool()? {
-                        return Err(RuntimeError::AssertFail);
+                        return Err(StepError::Runtime(RuntimeError::AssertFail));
                     }
                 }
 
                 loop {
+                    if *fuel == 0 {
+                        return Err(StepError::OutOfFuel);
+                    }
+                    *fuel -= 1;
+
                     let mut ctx = EvalContext {
                         env: &env,
                         old_env: Some(old_env),
@@ -275,11 +334,11 @@ pub fn exec_block(
                     let dec_val_before = eval_expr(decreases, &mut ctx)?;
                     let (_, dec_num_before) = dec_val_before.as_int()?;
                     if dec_num_before < 0 {
-                        return Err(RuntimeError::AssertFail);
+                        return Err(StepError::DecreasesViolated);
                     }
 
                     // Execute body
-                    match exec_block(body, env, old_env, functions)? {
+                    match exec_block_fueled(body, env, old_env, functions, fuel)? {
                         ExecOutcome::Returned(v, e) => return Ok(ExecOutcome::Returned(v, e)),
                         ExecOutcome::Next(e) => env = e,
                     }
@@ -293,7 +352,7 @@ pub fn exec_block(
                             functions,
                         };
                         if !eval_expr(inv, &mut ctx)?.as_bool()? {
-                            return Err(RuntimeError::AssertFail);
+                            return Err(StepError::Runtime(RuntimeError::AssertFail));
                         }
                     }
 
@@ -307,7 +366,7 @@ pub fn exec_block(
                     let dec_val_after = eval_expr(decreases, &mut post_ctx)?;
                     let (_, dec_num_after) = dec_val_after.as_int()?;
                     if dec_num_after < 0 || dec_num_after >= dec_num_before {
-                        return Err(RuntimeError::AssertFail);
+                        return Err(StepError::DecreasesViolated);
                     }
                 }
             }
@@ -320,7 +379,7 @@ pub fn exec_block(
                 };
                 let passed = eval_expr(cond, &mut ctx)?.as_bool()?;
                 if !passed {
-                    return Err(RuntimeError::AssertFail);
+                    return Err(StepError::Runtime(RuntimeError::AssertFail));
                 }
             }
             Stmt::Return { val, .. } => {
@@ -348,7 +407,7 @@ pub fn exec_block(
                 let callee = functions
                     .iter()
                     .find(|f| &f.name == name)
-                    .ok_or(RuntimeError::AssertFail)?
+                    .ok_or(StepError::Runtime(RuntimeError::AssertFail))?
                     .clone();
                 let mut evaluated_args = Vec::with_capacity(args.len());
                 for arg in args {

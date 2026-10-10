@@ -10,5 +10,8 @@ pub mod exec;
 pub mod value;
 
 pub use eval::{eval_expr, Env, EvalContext};
-pub use exec::{exec_block, exec_fn, replay_fn, ExecOutcome, ReplayOutcome};
+pub use exec::{
+    exec_block, exec_fn, replay_fn, replay_fn_with_fuel, ExecOutcome, ReplayOutcome,
+    DEFAULT_REPLAY_FUEL,
+};
 pub use value::Value;

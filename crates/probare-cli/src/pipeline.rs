@@ -1,0 +1,334 @@
+//! End-to-end formal verification pipeline (spec section 6).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use probare_driver::{is_available, run_solver, Model, ModelValue, SolverAnswer, SolverConfig};
+use probare_interp::{replay_fn_with_fuel, Env, ReplayOutcome, Value, DEFAULT_REPLAY_FUEL};
+use probare_sema::{FnDecl, Program, Type};
+use probare_vcgen::{generate_vc, Obligation};
+use probare_verdict::{combine, Evidence, Outcome, ReplayResult};
+
+/// Errors encountered during the verification pipeline execution.
+#[derive(Debug)]
+pub enum PipelineError {
+    /// Syntax error parsing the input source.
+    Syntax(probare_syntax::SyntaxError),
+    /// Semantic analysis error.
+    Sema(probare_sema::SemaError),
+    /// Verification condition generation error.
+    Vc(probare_vcgen::VcError),
+    /// SMT-LIB 2 emission or validation error.
+    Smt(probare_smt::ValidationError),
+}
+
+impl std::fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax(e) => write!(f, "syntax error: {e:?}"),
+            Self::Sema(e) => write!(f, "semantic error: {e}"),
+            Self::Vc(e) => write!(f, "vcgen error: {e}"),
+            Self::Smt(e) => write!(f, "smt error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
+impl From<probare_syntax::SyntaxError> for PipelineError {
+    fn from(e: probare_syntax::SyntaxError) -> Self {
+        Self::Syntax(e)
+    }
+}
+
+impl From<probare_sema::SemaError> for PipelineError {
+    fn from(e: probare_sema::SemaError) -> Self {
+        Self::Sema(e)
+    }
+}
+
+impl From<probare_vcgen::VcError> for PipelineError {
+    fn from(e: probare_vcgen::VcError) -> Self {
+        Self::Vc(e)
+    }
+}
+
+impl From<probare_smt::ValidationError> for PipelineError {
+    fn from(e: probare_smt::ValidationError) -> Self {
+        Self::Smt(e)
+    }
+}
+
+/// Mock solver runner closure returning answers for Z3 and cvc5.
+pub type MockRunner = Arc<dyn Fn(&str, &Obligation) -> (SolverAnswer, SolverAnswer) + Send + Sync>;
+
+/// Solver backend strategy used by the pipeline.
+#[derive(Clone)]
+pub enum SolverBackend {
+    /// Spawns external solver subprocesses (Z3 and cvc5).
+    Subprocess {
+        /// Timeout per obligation per solver.
+        timeout: Duration,
+    },
+    /// Mock runner for tests and reproducible verification.
+    Mock(MockRunner),
+}
+
+impl std::fmt::Debug for SolverBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Subprocess { timeout } => f
+                .debug_struct("Subprocess")
+                .field("timeout", timeout)
+                .finish(),
+            Self::Mock(_) => write!(f, "Mock(..)"),
+        }
+    }
+}
+
+/// Pipeline configuration parameters.
+#[derive(Clone, Debug)]
+pub struct PipelineConfig {
+    /// Solver backend.
+    pub backend: SolverBackend,
+    /// Maximum steps for model replay in the reference interpreter.
+    pub replay_fuel: usize,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            backend: SolverBackend::Subprocess {
+                timeout: Duration::from_secs(5),
+            },
+            replay_fuel: DEFAULT_REPLAY_FUEL,
+        }
+    }
+}
+
+/// Verification outcome and evidence for an individual obligation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObligationResult {
+    /// The verification obligation.
+    pub obligation: Obligation,
+    /// What Z3 answered.
+    pub z3_answer: probare_verdict::SolverAnswer,
+    /// What cvc5 answered.
+    pub cvc5_answer: probare_verdict::SolverAnswer,
+    /// Interpreter model replay result.
+    pub replay_result: ReplayResult,
+    /// Combined final verdict outcome.
+    pub outcome: Outcome,
+    /// Extracted model if available.
+    pub model: Option<Model>,
+    /// Emitted SMT-LIB 2 query.
+    pub smt_query: String,
+}
+
+/// Verification results for a single function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionResult {
+    /// Function name.
+    pub name: String,
+    /// Results for each verification obligation.
+    pub obligations: Vec<ObligationResult>,
+    /// Aggregate outcome for this function.
+    pub outcome: Outcome,
+}
+
+/// End-to-end verification report for a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerificationReport {
+    /// Results for all verified functions.
+    pub functions: Vec<FunctionResult>,
+    /// Overall program outcome.
+    pub outcome: Outcome,
+}
+
+/// Converts a driver solver answer into the trusted verdict solver answer.
+pub fn driver_to_verdict_answer(ans: &SolverAnswer) -> probare_verdict::SolverAnswer {
+    match ans {
+        SolverAnswer::Unsat => probare_verdict::SolverAnswer::Unsat,
+        SolverAnswer::Sat(_) => probare_verdict::SolverAnswer::Sat,
+        SolverAnswer::Unknown => probare_verdict::SolverAnswer::Unknown,
+        SolverAnswer::Timeout => probare_verdict::SolverAnswer::Timeout,
+        SolverAnswer::Crash => probare_verdict::SolverAnswer::Crash,
+        SolverAnswer::Malformed => probare_verdict::SolverAnswer::Malformed,
+    }
+}
+
+/// Converts a model value from SMT output into an interpreter value.
+pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value> {
+    match (val, ty) {
+        (ModelValue::Bool(b), Type::Bool) => Some(Value::Bool(*b)),
+        (ModelValue::BitVec { width: _, value }, Type::Int(ity)) => {
+            let mut v = *value;
+            let bit_width = ity.bits() as u32;
+            if ity.is_signed() {
+                let limit = 1i128 << (bit_width - 1);
+                if v >= limit {
+                    v -= 1i128 << bit_width;
+                }
+            }
+            Value::new_int(*ity, v).ok()
+        }
+        _ => None,
+    }
+}
+
+fn combine_outcomes(acc: Option<Outcome>, next: &Outcome) -> Outcome {
+    match (acc, next) {
+        (None, out) => out.clone(),
+        (Some(Outcome::Refuted), _) | (_, Outcome::Refuted) => Outcome::Refuted,
+        (Some(Outcome::Error(e)), _) => Outcome::Error(e),
+        (_, Outcome::Error(e)) => Outcome::Error(*e),
+        (Some(Outcome::Unknown(u)), _) => Outcome::Unknown(u),
+        (_, Outcome::Unknown(u)) => Outcome::Unknown(*u),
+        (Some(Outcome::Proved(_)), Outcome::Proved(tok)) => Outcome::Proved(tok.clone()),
+        (Some(prev), _) => prev,
+    }
+}
+
+/// Verifies a complete source string end-to-end.
+pub fn verify_source(
+    source: &str,
+    config: &PipelineConfig,
+) -> Result<VerificationReport, PipelineError> {
+    let parsed = probare_syntax::parse(source)?;
+    let typed_program = probare_sema::check_program(&parsed)?;
+    verify_program(&typed_program, config)
+}
+
+/// Verifies a typed sema program end-to-end.
+pub fn verify_program(
+    program: &Program,
+    config: &PipelineConfig,
+) -> Result<VerificationReport, PipelineError> {
+    let mut func_results = Vec::new();
+    let mut overall_outcome = None;
+
+    for func in &program.functions {
+        let fn_res = verify_function(func, &program.functions, config)?;
+        overall_outcome = Some(combine_outcomes(overall_outcome.take(), &fn_res.outcome));
+        func_results.push(fn_res);
+    }
+
+    let default_proved_evidence = Evidence {
+        z3: probare_verdict::SolverAnswer::Unsat,
+        cvc5: probare_verdict::SolverAnswer::Unsat,
+        replay: ReplayResult::NotAttempted,
+    };
+    let outcome = overall_outcome.unwrap_or_else(|| combine(&default_proved_evidence));
+
+    Ok(VerificationReport {
+        functions: func_results,
+        outcome,
+    })
+}
+
+/// Verifies a single function's obligations.
+pub fn verify_function(
+    func: &FnDecl,
+    all_funcs: &[FnDecl],
+    config: &PipelineConfig,
+) -> Result<FunctionResult, PipelineError> {
+    let obligations = generate_vc(func, all_funcs)?;
+    let mut ob_results = Vec::new();
+    let mut fn_outcome = None;
+
+    for obligation in obligations {
+        let smt_query = probare_smt::emit_query(&obligation.hypotheses, &obligation.goal);
+        probare_smt::validate_smtlib(&smt_query)?;
+
+        let (z3_ans, cvc5_ans) = match &config.backend {
+            SolverBackend::Subprocess { timeout } => {
+                let z3_cfg = SolverConfig::z3(*timeout);
+                let cvc5_cfg = SolverConfig::cvc5(*timeout);
+
+                let z3_res = if is_available("z3") {
+                    run_solver(&z3_cfg, &smt_query).unwrap_or(SolverAnswer::Crash)
+                } else {
+                    SolverAnswer::Unknown
+                };
+
+                let cvc5_res = if is_available("cvc5") {
+                    run_solver(&cvc5_cfg, &smt_query).unwrap_or(SolverAnswer::Crash)
+                } else {
+                    SolverAnswer::Unknown
+                };
+
+                (z3_res, cvc5_res)
+            }
+            SolverBackend::Mock(mock_fn) => mock_fn(&smt_query, &obligation),
+        };
+
+        let z3_verdict = driver_to_verdict_answer(&z3_ans);
+        let cvc5_verdict = driver_to_verdict_answer(&cvc5_ans);
+
+        // Model extraction: check either solver for a counter-model
+        let candidate_model = match (&z3_ans, &cvc5_ans) {
+            (SolverAnswer::Sat(m), _) => Some(m.clone()),
+            (_, SolverAnswer::Sat(m)) => Some(m.clone()),
+            _ => None,
+        };
+
+        // Model replay in the reference interpreter
+        let replay_result = if let Some(ref model) = candidate_model {
+            let mut entry_env = Env::new();
+            for param in &func.params {
+                if let Some(mval) = model.get(&param.name) {
+                    if let Some(val) = model_value_to_interp_value(mval, &param.ty) {
+                        entry_env.insert_var(param.var, val.clone());
+                        entry_env.insert(param.name.clone(), val);
+                    }
+                }
+            }
+
+            let replay_outcome =
+                replay_fn_with_fuel(func, entry_env, all_funcs, config.replay_fuel);
+
+            match replay_outcome {
+                ReplayOutcome::PreconditionViolated
+                | ReplayOutcome::Success(_)
+                | ReplayOutcome::OutOfFuel => ReplayResult::NotReproduced,
+                ReplayOutcome::Error(_)
+                | ReplayOutcome::PostconditionViolated
+                | ReplayOutcome::DecreasesViolated => ReplayResult::ConfirmedViolation,
+            }
+        } else {
+            ReplayResult::NotAttempted
+        };
+
+        let evidence = Evidence {
+            z3: z3_verdict,
+            cvc5: cvc5_verdict,
+            replay: replay_result,
+        };
+
+        let outcome = combine(&evidence);
+        fn_outcome = Some(combine_outcomes(fn_outcome.take(), &outcome));
+
+        ob_results.push(ObligationResult {
+            obligation,
+            z3_answer: z3_verdict,
+            cvc5_answer: cvc5_verdict,
+            replay_result,
+            outcome,
+            model: candidate_model,
+            smt_query,
+        });
+    }
+
+    let default_evidence = Evidence {
+        z3: probare_verdict::SolverAnswer::Unsat,
+        cvc5: probare_verdict::SolverAnswer::Unsat,
+        replay: ReplayResult::NotAttempted,
+    };
+    let outcome = fn_outcome.unwrap_or_else(|| combine(&default_evidence));
+
+    Ok(FunctionResult {
+        name: func.name.clone(),
+        obligations: ob_results,
+        outcome,
+    })
+}

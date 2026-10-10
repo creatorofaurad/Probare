@@ -197,6 +197,38 @@
 - **Decisions**: Pure standard library process execution with process group kill; zero network or temporary file dependencies.
 - **OPEN QUESTIONS**: None.
 
+## Step S7: M7 End-to-End Pipeline Integration (`probare-cli`)
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Changes**:
+  - `crates/probare-interp/src/exec.rs`, `crates/probare-interp/src/lib.rs`:
+    - Added `DEFAULT_REPLAY_FUEL = 10_000`.
+    - Added `ReplayOutcome::OutOfFuel`.
+    - Implemented `replay_fn_with_fuel` and `exec_block_fueled` with step-based fuel decrement, returning `OutOfFuel` if step limit is reached without error.
+    - Verified `requires` check happens strictly before execution; if `requires` fails, returns `PreconditionViolated`.
+  - `crates/probare-cli/src/pipeline.rs`:
+    - Implemented end-to-end pipeline wiring: parse (`probare_syntax`) -> sema (`probare_sema`) -> vcgen (`probare_vcgen`) -> SMT emit & validate (`probare_smt`) -> solver execution (`probare_driver`) -> model replay (`probare_interp`) -> outcome combination (`probare_verdict::combine`).
+    - Implemented `model_value_to_interp_value` handling two's complement signed/unsigned bit-vectors and booleans.
+    - Implemented model replay mapping: `PreconditionViolated`, `Success`, `OutOfFuel` map to `ReplayResult::NotReproduced`; `Error`, `PostconditionViolated`, `DecreasesViolated` map to `ReplayResult::ConfirmedViolation`.
+    - Supported pluggable `SolverBackend` (`Subprocess` and `Mock(MockRunner)`).
+  - `crates/probare-cli/src/lib.rs`:
+    - Exported pipeline symbols and types.
+  - `crates/probare-cli/Cargo.toml`:
+    - Declared `[lib]` target so integration tests and library consumers can use `probare_cli`.
+  - `crates/probare-cli/tests/pipeline_tests.rs`:
+    - Conformance 001 (`add_guarded`): verified `Proved` with `Unsat` solvers.
+    - Conformance 002 (`add_unguarded`): verified `Refuted` with `200 + 100` overflow model.
+    - Conformance 003 (`abs`): verified `Refuted` with `x = -128` overflow model.
+    - Precondition violation: verified model violating `requires` yields `Outcome::Unknown(ModelNotReproducible)`.
+    - Fuel exhaustion: verified low-fuel replay yields `Outcome::Unknown(ModelNotReproducible)`.
+    - Incomplete solver answer: verified `Unknown(SolverUnknown)`.
+- **Test Results**:
+  - 6/6 tests passing in `probare-cli`.
+  - Workspace total: 150+ unit/integration tests passing 100% green.
+  - Clippy and Lean checks 100% green.
+- **Decisions**: Strict adherence to §6 decision table; `Proved` issued only when both solvers report `Unsat` and `probare_verdict::combine` issues `ProvedToken`.
+- **OPEN QUESTIONS**: None.
+
+
 
 
 

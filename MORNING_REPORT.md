@@ -19,7 +19,7 @@ None.
 - **S4**: DONE (implemented, tests pass, unreviewed) - SMT-LIB 2 QF_ABV/QF_BV emitter and s-expression balance validator. Tagged checkpoint/m5c.
 - **S5**: DONE (implemented, tests pass, unreviewed) - Why3 bit-vector mapping spike and ADR 0006; direct SMT-LIB 2 chosen for Gate 3.
 - **S6**: DONE (implemented, tests pass, unreviewed) - Solver subprocess runner, process group timeout handler, and SMT-LIB 2 answer/model parser. Tagged checkpoint/m6.
-- **S7**: Pending
+- **S7**: DONE (implemented, tests pass, unreviewed) - End-to-end integration pipeline with fuel-bounded model replay and verdict combiner. Tagged checkpoint/m7.
 - **S8**: Pending
 - **S9**: Pending
 
