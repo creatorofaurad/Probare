@@ -40,7 +40,11 @@ fn deep_parentheses() {
 #[test]
 fn deep_blocks() {
     on_small_stack(|| {
-        let src = format!("fn f() {{ {}{} }}", "{".repeat(200_000), "}".repeat(200_000));
+        let src = format!(
+            "fn f() {{ {}{} }}",
+            "{".repeat(200_000),
+            "}".repeat(200_000)
+        );
         assert!(too_deep(&src));
     });
 }
@@ -141,7 +145,18 @@ fn old_and_result_do_not_parse_in_executable_code() {
 
 #[test]
 fn garbage_never_panics() {
-    for src in ["", "fn", "fn f(", "fn f() {", "\u{0}", "é", "0x", "1u99", "/*", "fn f() ==> {}"] {
+    for src in [
+        "",
+        "fn",
+        "fn f(",
+        "fn f() {",
+        "\u{0}",
+        "é",
+        "0x",
+        "1u99",
+        "/*",
+        "fn f() ==> {}",
+    ] {
         let _ = parse(src);
     }
 }
