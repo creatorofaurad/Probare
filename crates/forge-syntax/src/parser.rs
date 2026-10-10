@@ -90,7 +90,7 @@ fn get_binop_info(kind: &TokenKind) -> Option<(BinOp, u8, u8, bool)> {
 
 fn get_specop_info(kind: &TokenKind) -> Option<(Option<BinOp>, u8, u8, bool)> {
     match kind {
-        TokenKind::FatArrow => Some((None, 1, 2, false)), // Implies
+        TokenKind::FatArrow => Some((None, 2, 1, false)), // Implies
         TokenKind::PipePipe => Some((Some(BinOp::Or), 2, 3, false)),
         TokenKind::AmpAmp => Some((Some(BinOp::And), 4, 5, false)),
         TokenKind::EqEq => Some((Some(BinOp::Eq), 6, 7, true)),

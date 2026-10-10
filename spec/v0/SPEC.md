@@ -54,24 +54,28 @@ Calls are allowed only to functions declared **earlier** in the file (acyclic ca
 
 ### 2.2.1 Lexical and Syntactic Details (0.1.1-draft)
 - **Comments**: `//` single-line comments only; discarded during lexing.
-- **Integer Literals**: Decimal digits or `0x` followed by hex digits. May be suffixed with a fixed-width integer type name (e.g. `200u8`, `5i32`, `0xFFu64`). Unsuffixed integer literals are assigned a concrete integer type during semantic type checking.
+- **Integer Literals**: Decimal digits or `0x` followed by hex digits (either upper or lower case). Underscores (`_`) are not allowed. May be optionally suffixed with a fixed-width integer type name (e.g., `200u8`, `5i32`, `0xFFu64`, `0x1a`). Unsuffixed integer literals are assigned a concrete type during type checking.
 - **Boolean Literals**: `true` and `false`.
 - **Identifiers**: ASCII regex `[A-Za-z_][A-Za-z0-9_]*`.
-- **Reserved Keywords**: Grammar keywords (`fn`, `requires`, `ensures`, `let`, `mut`, `if`, `else`, `while`, `invariant`, `decreases`, `assert`, `return`, `as`, `bool`, `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`), literals (`true`, `false`), and spec keywords (`result`, `old`, `forall`, `exists`, `in`).
-- **Operator Precedence & Associativity**: Standard Rust precedence rules:
-  1. Postfix: indexing `e[i]`, function call `f(...)`, cast `e as T` (highest).
-  2. Unary: `-`, `!`, `~`.
-  3. Multiplicative: `*`, `/`, `%` (left-associative).
-  4. Additive: `+`, `-` (left-associative).
-  5. Shift: `<<`, `>>` (left-associative).
-  6. Bitwise AND: `&` (left-associative).
-  7. Bitwise XOR: `^` (left-associative).
-  8. Bitwise OR: `|` (left-associative).
-  9. Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=` (non-associative).
-  10. Logical AND: `&&` (left-associative).
-  11. Logical OR: `||` (left-associative).
-  12. Spec implication: `==>` (lowest precedence, right-associative, spec expressions only).
-- **Nesting Depth Limit**: Expressions and statement blocks enforce a maximum nesting depth of 256. Exceeding this limit returns `SyntaxError::TooDeep`.
+- **Reserved Words**: The full list of reserved words is:
+  `assert`, `as`, `bool`, `decreases`, `else`, `ensures`, `exists`, `false`, `fn`, `forall`, `i16`, `i32`, `i64`, `i8`, `if`, `in`, `invariant`, `let`, `mut`, `old`, `requires`, `result`, `return`, `true`, `u16`, `u32`, `u64`, `u8`, `while`.
+- **Operator Precedence & Associativity**: 
+  From highest to lowest precedence. Operators in the same row have the same precedence.
+  | Precedence | Operators | Associativity | Notes |
+  | --- | --- | --- | --- |
+  | 1 | `[ ]`, `( )`, `as` | Left | Postfix array indexing, function calls, casts |
+  | 2 | `-`, `!`, `~` | Right | Unary minus, logical NOT, bitwise NOT |
+  | 3 | `*`, `/`, `%` | Left | Multiplicative |
+  | 4 | `+`, `-` | Left | Additive |
+  | 5 | `<<`, `>>` | Left | Shift |
+  | 6 | `&` | Left | Bitwise AND |
+  | 7 | `^` | Left | Bitwise XOR |
+  | 8 | `|` | Left | Bitwise OR |
+  | 9 | `==`, `!=`, `<`, `<=`, `>`, `>=` | None | Comparison (non-associative, `a < b < c` is a syntax error) |
+  | 10 | `&&` | Left | Logical AND |
+  | 11 | `||` | Left | Logical OR |
+  | 12 | `==>` | Right | Spec implication (lowest, right-associative, only in spec exprs) |
+- **Nesting Depth Limit**: Expressions and statement blocks enforce a maximum nesting depth of 128. Exceeding this limit returns `SyntaxError::TooDeep`.
 
 ### 2.3 Typing
 Strict: no implicit conversions; `as` is the only conversion (§3.3). Binary operands have the same type. Comparison yields `bool`. `decreases` expression must be an unsigned type or a non-negative signed value (obligation, §4).

@@ -329,3 +329,59 @@ fn test_hand_picked_errors_span_exactness() {
         );
     }
 }
+
+fn extract_expr(src: &str) -> Result<Expr, SyntaxError> {
+    let p = parse(src)?;
+    if let Stmt::Let { init, .. } = &p.fns[0].body[0].node {
+        Ok(init.node.clone())
+    } else {
+        panic!("expected let statement")
+    }
+}
+
+fn extract_spec(src: &str) -> Result<Spec, SyntaxError> {
+    let p = parse(src)?;
+    Ok(p.fns[0].requires[0].node.clone())
+}
+
+#[test]
+fn test_precedence_and_associativity() {
+    // a & b == c  =>  (a & b) == c
+    let e1 = extract_expr("fn f() { let x: bool = a & b == c; }").unwrap();
+    assert!(matches!(
+        e1,
+        Expr::BinOp(BinOp::Eq, left, _) if matches!(left.node, Expr::BinOp(BinOp::BitAnd, _, _))
+    ));
+
+    // a && b || c  =>  (a && b) || c
+    let e2 = extract_expr("fn f() { let x: bool = a && b || c; }").unwrap();
+    assert!(matches!(
+        e2,
+        Expr::BinOp(BinOp::Or, left, _) if matches!(left.node, Expr::BinOp(BinOp::And, _, _))
+    ));
+
+    // a << 1 + 2  =>  a << (1 + 2)
+    let e3 = extract_expr("fn f() { let x: bool = a << 1 + 2; }").unwrap();
+    assert!(matches!(
+        e3,
+        Expr::BinOp(BinOp::Shl, _, right) if matches!(right.node, Expr::BinOp(BinOp::Add, _, _))
+    ));
+
+    // a < b < c  =>  SyntaxError
+    let e4 = extract_expr("fn f() { let x: bool = a < b < c; }");
+    assert!(e4.is_err());
+
+    // x ==> y ==> z  =>  x ==> (y ==> z)
+    let s1 = extract_spec("fn f()\nrequires x ==> y ==> z;\n{}").unwrap();
+    assert!(matches!(
+        s1,
+        Spec::Implies(_, right) if matches!(right.node, Spec::Implies(_, _))
+    ));
+
+    // forall i in 0..n: a[i] > 0 ==> b  =>  forall i in 0..n: (a[i] > 0 ==> b)
+    let s2 = extract_spec("fn f()\nrequires forall i in 0..n: a[i] > 0 ==> b;\n{}").unwrap();
+    assert!(matches!(
+        s2,
+        Spec::ForAll { body, .. } if matches!(body.node, Spec::Implies(_, _))
+    ));
+}
