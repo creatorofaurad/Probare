@@ -171,6 +171,27 @@ fn print_stmt(stmt: &Stmt, lvl: usize, out: &mut String) {
             }
             out.push_str(";\n");
         }
+        Stmt::Call(name, args) => {
+            indent(lvl, out);
+            out.push_str(name);
+            out.push('(');
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                print_expr(&arg.node, out);
+            }
+            out.push_str(");\n");
+        }
+        Stmt::Block(stmts) => {
+            indent(lvl, out);
+            out.push_str("{\n");
+            for s in stmts {
+                print_stmt(&s.node, lvl + 1, out);
+            }
+            indent(lvl, out);
+            out.push_str("}\n");
+        }
     }
 }
 

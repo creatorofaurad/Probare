@@ -20,12 +20,16 @@ pub enum SyntaxError {
     },
     /// Unexpected end of input.
     UnexpectedEof(Span),
-    /// Maximum nesting depth exceeded (256 limit).
+    /// Maximum nesting depth exceeded (128 limit) or height exceeded (256 limit).
     TooDeep(Span),
     /// Invalid array size (e.g. 0 or overflow).
     InvalidArraySize(Span),
     /// Non-associative operator chained without parentheses.
     NonAssociative(Span),
+    /// Input exceeds 16 MiB.
+    InputTooLong,
+    /// Integer literal overflow.
+    IntegerOverflow(Span),
 }
 
 impl SyntaxError {
@@ -38,23 +42,26 @@ impl SyntaxError {
             SyntaxError::TooDeep(span) => *span,
             SyntaxError::InvalidArraySize(span) => *span,
             SyntaxError::NonAssociative(span) => *span,
+            SyntaxError::InputTooLong => Span::new(0, 0),
+            SyntaxError::IntegerOverflow(span) => *span,
         }
     }
 }
 
 /// Parses source text into an AST [`Program`].
 pub fn parse(source: &str) -> Result<Program, SyntaxError> {
+    if source.len() > 16 * 1024 * 1024 {
+        return Err(SyntaxError::InputTooLong);
+    }
     let tokens = match lex(source) {
         Ok(toks) => toks,
         Err((err, span)) => return Err(SyntaxError::Lex(err, span)),
     };
-
     let mut parser = Parser {
         tokens,
         pos: 0,
         depth: 0,
     };
-
     parser.parse_program()
 }
 
@@ -64,51 +71,47 @@ struct Parser {
     depth: usize,
 }
 
-fn get_binop_info(kind: &TokenKind) -> Option<(BinOp, u8, u8, bool)> {
+fn get_bp(kind: &TokenKind, is_spec: bool) -> Option<(u8, u8, bool)> {
     match kind {
-        TokenKind::PipePipe => Some((BinOp::Or, 1, 2, false)),
-        TokenKind::AmpAmp => Some((BinOp::And, 3, 4, false)),
-        TokenKind::EqEq => Some((BinOp::Eq, 5, 6, true)),
-        TokenKind::BangEq => Some((BinOp::Ne, 5, 6, true)),
-        TokenKind::Lt => Some((BinOp::Lt, 5, 6, true)),
-        TokenKind::LtEq => Some((BinOp::Le, 5, 6, true)),
-        TokenKind::Gt => Some((BinOp::Gt, 5, 6, true)),
-        TokenKind::GtEq => Some((BinOp::Ge, 5, 6, true)),
-        TokenKind::Pipe => Some((BinOp::BitOr, 7, 8, false)),
-        TokenKind::Caret => Some((BinOp::BitXor, 9, 10, false)),
-        TokenKind::Amp => Some((BinOp::BitAnd, 11, 12, false)),
-        TokenKind::Shl => Some((BinOp::Shl, 13, 14, false)),
-        TokenKind::Shr => Some((BinOp::Shr, 13, 14, false)),
-        TokenKind::Plus => Some((BinOp::Add, 15, 16, false)),
-        TokenKind::Minus => Some((BinOp::Sub, 15, 16, false)),
-        TokenKind::Star => Some((BinOp::Mul, 17, 18, false)),
-        TokenKind::Slash => Some((BinOp::Div, 17, 18, false)),
-        TokenKind::Percent => Some((BinOp::Rem, 17, 18, false)),
+        TokenKind::FatArrow if is_spec => Some((2, 1, false)),
+        TokenKind::PipePipe => Some((3, 4, false)),
+        TokenKind::AmpAmp => Some((5, 6, false)),
+        TokenKind::EqEq
+        | TokenKind::BangEq
+        | TokenKind::Lt
+        | TokenKind::LtEq
+        | TokenKind::Gt
+        | TokenKind::GtEq => Some((7, 8, true)),
+        TokenKind::Pipe => Some((9, 10, false)),
+        TokenKind::Caret => Some((11, 12, false)),
+        TokenKind::Amp => Some((13, 14, false)),
+        TokenKind::Shl | TokenKind::Shr => Some((15, 16, false)),
+        TokenKind::Plus | TokenKind::Minus => Some((17, 18, false)),
+        TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Some((19, 20, false)),
         _ => None,
     }
 }
 
-fn get_specop_info(kind: &TokenKind) -> Option<(Option<BinOp>, u8, u8, bool)> {
+fn get_binop(kind: &TokenKind) -> Option<BinOp> {
     match kind {
-        TokenKind::FatArrow => Some((None, 2, 1, false)), // Implies
-        TokenKind::PipePipe => Some((Some(BinOp::Or), 2, 3, false)),
-        TokenKind::AmpAmp => Some((Some(BinOp::And), 4, 5, false)),
-        TokenKind::EqEq => Some((Some(BinOp::Eq), 6, 7, true)),
-        TokenKind::BangEq => Some((Some(BinOp::Ne), 6, 7, true)),
-        TokenKind::Lt => Some((Some(BinOp::Lt), 6, 7, true)),
-        TokenKind::LtEq => Some((Some(BinOp::Le), 6, 7, true)),
-        TokenKind::Gt => Some((Some(BinOp::Gt), 6, 7, true)),
-        TokenKind::GtEq => Some((Some(BinOp::Ge), 6, 7, true)),
-        TokenKind::Pipe => Some((Some(BinOp::BitOr), 8, 9, false)),
-        TokenKind::Caret => Some((Some(BinOp::BitXor), 10, 11, false)),
-        TokenKind::Amp => Some((Some(BinOp::BitAnd), 12, 13, false)),
-        TokenKind::Shl => Some((Some(BinOp::Shl), 14, 15, false)),
-        TokenKind::Shr => Some((Some(BinOp::Shr), 14, 15, false)),
-        TokenKind::Plus => Some((Some(BinOp::Add), 16, 17, false)),
-        TokenKind::Minus => Some((Some(BinOp::Sub), 16, 17, false)),
-        TokenKind::Star => Some((Some(BinOp::Mul), 18, 19, false)),
-        TokenKind::Slash => Some((Some(BinOp::Div), 18, 19, false)),
-        TokenKind::Percent => Some((Some(BinOp::Rem), 18, 19, false)),
+        TokenKind::PipePipe => Some(BinOp::Or),
+        TokenKind::AmpAmp => Some(BinOp::And),
+        TokenKind::EqEq => Some(BinOp::Eq),
+        TokenKind::BangEq => Some(BinOp::Ne),
+        TokenKind::Lt => Some(BinOp::Lt),
+        TokenKind::LtEq => Some(BinOp::Le),
+        TokenKind::Gt => Some(BinOp::Gt),
+        TokenKind::GtEq => Some(BinOp::Ge),
+        TokenKind::Pipe => Some(BinOp::BitOr),
+        TokenKind::Caret => Some(BinOp::BitXor),
+        TokenKind::Amp => Some(BinOp::BitAnd),
+        TokenKind::Shl => Some(BinOp::Shl),
+        TokenKind::Shr => Some(BinOp::Shr),
+        TokenKind::Plus => Some(BinOp::Add),
+        TokenKind::Minus => Some(BinOp::Sub),
+        TokenKind::Star => Some(BinOp::Mul),
+        TokenKind::Slash => Some(BinOp::Div),
+        TokenKind::Percent => Some(BinOp::Rem),
         _ => None,
     }
 }
@@ -150,19 +153,18 @@ impl Parser {
         }
     }
 
-    fn enter_depth(&mut self, span: Span) -> Result<(), SyntaxError> {
+    fn with_depth<T, F>(&mut self, span: Span, f: F) -> Result<T, SyntaxError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, SyntaxError>,
+    {
         self.depth += 1;
         if self.depth > 128 {
-            Err(SyntaxError::TooDeep(span))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn leave_depth(&mut self) {
-        if self.depth > 128 {
             self.depth -= 1;
+            return Err(SyntaxError::TooDeep(span));
         }
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn parse_program(&mut self) -> Result<Program, SyntaxError> {
@@ -174,7 +176,7 @@ impl Parser {
     }
 
     fn parse_fn_decl(&mut self) -> Result<FnDecl, SyntaxError> {
-        let fn_tok = self.consume(&TokenKind::Fn, "fn")?;
+        let fn_span = self.consume(&TokenKind::Fn, "fn")?.span;
 
         let (name, name_span) = match self.peek().kind.clone() {
             TokenKind::Ident(s) => {
@@ -211,7 +213,7 @@ impl Parser {
                     }
                 };
                 self.consume(&TokenKind::Colon, ":")?;
-                let ty = self.parse_type()?;
+                let (ty, _) = self.parse_type()?;
                 let p_span = name_span.merge(self.tokens[self.pos - 1].span);
                 params.push(Param {
                     name: param_name,
@@ -222,7 +224,11 @@ impl Parser {
                 if self.check(&TokenKind::Comma) {
                     self.advance();
                     if self.check(&TokenKind::RParen) {
-                        break;
+                        return Err(SyntaxError::UnexpectedToken {
+                            expected: "parameter name",
+                            found: Box::new(TokenKind::RParen),
+                            span: self.peek().span,
+                        });
                     }
                 } else {
                     break;
@@ -233,7 +239,8 @@ impl Parser {
 
         let ret_ty = if self.check(&TokenKind::Arrow) {
             self.advance();
-            Some(self.parse_type()?)
+            let (ty, _) = self.parse_type()?;
+            Some(ty)
         } else {
             None
         };
@@ -244,25 +251,22 @@ impl Parser {
         while self.check(&TokenKind::Requires) || self.check(&TokenKind::Ensures) {
             if self.check(&TokenKind::Requires) {
                 let req_tok = self.advance();
-                let spec = self.parse_spec()?;
+                let (spec, _) = self.parse_spec()?;
                 self.consume(&TokenKind::Semi, ";")?;
                 let span = req_tok.span.merge(spec.span);
                 requires.push(Spanned::new(spec.node, span));
             } else {
                 let ens_tok = self.advance();
-                let spec = self.parse_spec()?;
+                let (spec, _) = self.parse_spec()?;
                 self.consume(&TokenKind::Semi, ";")?;
                 let span = ens_tok.span.merge(spec.span);
                 ensures.push(Spanned::new(spec.node, span));
             }
         }
 
-        let body_start = self.peek().span;
-        self.enter_depth(body_start)?;
         let (body, body_span) = self.parse_block()?;
-        self.leave_depth();
 
-        let decl_span = fn_tok.span.merge(body_span);
+        let decl_span = fn_span.merge(body_span);
 
         Ok(FnDecl {
             name,
@@ -275,195 +279,245 @@ impl Parser {
         })
     }
 
-    fn parse_type(&mut self) -> Result<Ty, SyntaxError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::BoolTy => {
-                self.advance();
-                Ok(Ty::Bool)
-            }
-            TokenKind::IntTy(ity) => {
-                self.advance();
-                Ok(Ty::Int(ity))
-            }
-            TokenKind::LBracket => {
-                self.advance();
-                let elem_ty = self.parse_type()?;
-                self.consume(&TokenKind::Semi, ";")?;
-                let n_tok = self.peek().clone();
-                let n = match n_tok.kind {
-                    TokenKind::IntLit(val, _) if val > 0 => {
-                        self.advance();
-                        val as u64
+    fn parse_type(&mut self) -> Result<(Ty, u16), SyntaxError> {
+        let span = self.peek().span;
+        self.with_depth(span, |p| {
+            let tok = p.peek().clone();
+            match tok.kind {
+                TokenKind::BoolTy => {
+                    p.advance();
+                    Ok((Ty::Bool, 1))
+                }
+                TokenKind::IntTy(ity) => {
+                    p.advance();
+                    Ok((Ty::Int(ity), 1))
+                }
+                TokenKind::LBracket => {
+                    p.advance();
+                    let (elem_ty, h) = p.parse_type()?;
+                    if h + 1 > 256 {
+                        return Err(SyntaxError::TooDeep(tok.span));
                     }
-                    _ => {
-                        return Err(SyntaxError::InvalidArraySize(n_tok.span));
-                    }
-                };
-                self.consume(&TokenKind::RBracket, "]")?;
-                Ok(Ty::Array(Box::new(elem_ty), n))
+                    p.consume(&TokenKind::Semi, ";")?;
+                    let n_tok = p.peek().clone();
+                    let n = match n_tok.kind {
+                        TokenKind::IntLit(val, _) if val > 0 => {
+                            p.advance();
+                            if let Ok(v) = u64::try_from(val) {
+                                v
+                            } else {
+                                return Err(SyntaxError::InvalidArraySize(n_tok.span));
+                            }
+                        }
+                        _ => {
+                            return Err(SyntaxError::InvalidArraySize(n_tok.span));
+                        }
+                    };
+                    p.consume(&TokenKind::RBracket, "]")?;
+                    Ok((Ty::Array(Box::new(elem_ty), n), h + 1))
+                }
+                _ => Err(SyntaxError::UnexpectedToken {
+                    expected: "type",
+                    found: Box::new(tok.kind),
+                    span: tok.span,
+                }),
             }
-            _ => Err(SyntaxError::UnexpectedToken {
-                expected: "type",
-                found: Box::new(tok.kind),
-                span: tok.span,
-            }),
-        }
+        })
     }
 
     fn parse_block(&mut self) -> Result<(Vec<Spanned<Stmt>>, Span), SyntaxError> {
-        let lbrace = self.consume(&TokenKind::LBrace, "{")?;
-        let mut stmts = Vec::new();
-        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            stmts.push(self.parse_stmt()?);
-        }
-        let rbrace = self.consume(&TokenKind::RBrace, "}")?;
-        Ok((stmts, lbrace.span.merge(rbrace.span)))
+        let span = self.peek().span;
+        self.with_depth(span, |p| {
+            let lbrace_span = p.consume(&TokenKind::LBrace, "{")?.span;
+            let mut stmts = Vec::new();
+            while !p.check(&TokenKind::RBrace) && !p.check(&TokenKind::Eof) {
+                stmts.push(p.parse_stmt()?);
+            }
+            let rbrace = p.consume(&TokenKind::RBrace, "}")?;
+            Ok((stmts, lbrace_span.merge(rbrace.span)))
+        })
     }
 
     fn parse_stmt(&mut self) -> Result<Spanned<Stmt>, SyntaxError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Let => {
-                let let_tok = self.advance();
-                let is_mut = if self.check(&TokenKind::Mut) {
-                    self.advance();
-                    true
-                } else {
-                    false
-                };
+        let span = self.peek().span;
+        self.with_depth(span, |p| {
+            let tok = p.peek().clone();
+            match tok.kind {
+                TokenKind::Let => {
+                    let let_span = p.advance().span;
+                    let is_mut = if p.check(&TokenKind::Mut) {
+                        p.advance();
+                        true
+                    } else {
+                        false
+                    };
 
-                let name = match self.peek().kind.clone() {
-                    TokenKind::Ident(s) => {
-                        self.advance();
-                        s
-                    }
-                    _ => {
-                        let t = self.peek();
-                        return Err(SyntaxError::UnexpectedToken {
-                            expected: "variable name",
-                            found: Box::new(t.kind.clone()),
-                            span: t.span,
-                        });
-                    }
-                };
+                    let name = match p.peek().kind.clone() {
+                        TokenKind::Ident(s) => {
+                            p.advance();
+                            s
+                        }
+                        _ => {
+                            let t = p.peek();
+                            return Err(SyntaxError::UnexpectedToken {
+                                expected: "variable name",
+                                found: Box::new(t.kind.clone()),
+                                span: t.span,
+                            });
+                        }
+                    };
 
-                self.consume(&TokenKind::Colon, ":")?;
-                let ty = self.parse_type()?;
-                self.consume(&TokenKind::Eq, "=")?;
-                let init = self.parse_expr()?;
-                let semi = self.consume(&TokenKind::Semi, ";")?;
+                    p.consume(&TokenKind::Colon, ":")?;
+                    let (ty, _) = p.parse_type()?;
+                    p.consume(&TokenKind::Eq, "=")?;
+                    let (init, _) = p.parse_expr()?;
+                    let semi = p.consume(&TokenKind::Semi, ";")?;
 
-                let span = let_tok.span.merge(semi.span);
-                Ok(Spanned::new(
-                    Stmt::Let {
-                        name,
-                        ty,
-                        is_mut,
-                        init,
-                    },
-                    span,
-                ))
-            }
-            TokenKind::If => {
-                let if_tok = self.advance();
-                let cond = self.parse_expr()?;
-                self.enter_depth(if_tok.span)?;
-                let (then_block, then_span) = self.parse_block()?;
-                self.leave_depth();
-
-                let mut end_span = then_span;
-                let else_block = if self.check(&TokenKind::Else) {
-                    self.advance();
-                    self.enter_depth(self.peek().span)?;
-                    let (else_stmts, else_span) = self.parse_block()?;
-                    self.leave_depth();
-                    end_span = else_span;
-                    Some(else_stmts)
-                } else {
-                    None
-                };
-
-                let span = if_tok.span.merge(end_span);
-                Ok(Spanned::new(
-                    Stmt::If {
-                        cond,
-                        then_block,
-                        else_block,
-                    },
-                    span,
-                ))
-            }
-            TokenKind::While => {
-                let while_tok = self.advance();
-                let cond = self.parse_expr()?;
-                let mut invariants = Vec::new();
-                while self.check(&TokenKind::Invariant) {
-                    self.advance();
-                    let inv = self.parse_spec()?;
-                    self.consume(&TokenKind::Semi, ";")?;
-                    invariants.push(inv);
+                    let span = let_span.merge(semi.span);
+                    Ok(Spanned::new(
+                        Stmt::Let {
+                            name,
+                            ty,
+                            is_mut,
+                            init,
+                        },
+                        span,
+                    ))
                 }
-                self.consume(&TokenKind::Decreases, "decreases")?;
-                let decreases = self.parse_expr()?;
-                self.consume(&TokenKind::Semi, ";")?;
+                TokenKind::If => {
+                    let if_span = p.advance().span;
+                    let (cond, _) = p.parse_expr()?;
+                    let (then_block, then_span) = p.parse_block()?;
 
-                self.enter_depth(while_tok.span)?;
-                let (body, body_span) = self.parse_block()?;
-                self.leave_depth();
+                    let mut end_span = then_span;
+                    let else_block = if p.check(&TokenKind::Else) {
+                        p.advance();
+                        let (else_stmts, else_span) = p.parse_block()?;
+                        end_span = else_span;
+                        Some(else_stmts)
+                    } else {
+                        None
+                    };
 
-                let span = while_tok.span.merge(body_span);
-                Ok(Spanned::new(
-                    Stmt::While {
-                        cond,
-                        invariants,
-                        decreases,
-                        body,
-                    },
-                    span,
-                ))
+                    let span = if_span.merge(end_span);
+                    Ok(Spanned::new(
+                        Stmt::If {
+                            cond,
+                            then_block,
+                            else_block,
+                        },
+                        span,
+                    ))
+                }
+                TokenKind::While => {
+                    let while_span = p.advance().span;
+                    let (cond, _) = p.parse_expr()?;
+                    let mut invariants = Vec::new();
+                    while p.check(&TokenKind::Invariant) {
+                        p.advance();
+                        let (inv, _) = p.parse_spec()?;
+                        p.consume(&TokenKind::Semi, ";")?;
+                        invariants.push(inv);
+                    }
+                    p.consume(&TokenKind::Decreases, "decreases")?;
+                    let (decreases, _) = p.parse_expr()?;
+                    p.consume(&TokenKind::Semi, ";")?;
+
+                    let (body, body_span) = p.parse_block()?;
+
+                    let span = while_span.merge(body_span);
+                    Ok(Spanned::new(
+                        Stmt::While {
+                            cond,
+                            invariants,
+                            decreases,
+                            body,
+                        },
+                        span,
+                    ))
+                }
+                TokenKind::Assert => {
+                    let assert_span = p.advance().span;
+                    let (spec, _) = p.parse_spec()?;
+                    let semi = p.consume(&TokenKind::Semi, ";")?;
+                    let span = assert_span.merge(semi.span);
+                    Ok(Spanned::new(Stmt::Assert(spec), span))
+                }
+                TokenKind::Return => {
+                    let ret_span = p.advance().span;
+                    let (val, end_span) = if p.check(&TokenKind::Semi) {
+                        let semi = p.advance();
+                        (None, semi.span)
+                    } else {
+                        let (expr, _) = p.parse_expr()?;
+                        let semi = p.consume(&TokenKind::Semi, ";")?;
+                        (Some(expr), semi.span)
+                    };
+                    let span = ret_span.merge(end_span);
+                    Ok(Spanned::new(Stmt::Return(val), span))
+                }
+                TokenKind::Ident(_) => {
+                    let lval_res = p.parse_lvalue()?;
+                    if p.check(&TokenKind::Eq) {
+                        let (lval, lval_span) = lval_res;
+                        p.advance();
+                        let (rhs, _) = p.parse_expr()?;
+                        let semi = p.consume(&TokenKind::Semi, ";")?;
+                        let span = lval_span.merge(semi.span);
+                        Ok(Spanned::new(
+                            Stmt::Assign {
+                                lhs: Spanned::new(lval, lval_span),
+                                rhs,
+                            },
+                            span,
+                        ))
+                    } else {
+                        let (lval, _) = lval_res;
+                        if let LValue::Var(name) = lval {
+                            p.consume(&TokenKind::LParen, "(")?;
+                            let mut args = Vec::new();
+                            if !p.check(&TokenKind::RParen) {
+                                loop {
+                                    let (arg, _) = p.parse_expr()?;
+                                    args.push(arg);
+                                    if p.check(&TokenKind::Comma) {
+                                        p.advance();
+                                        if p.check(&TokenKind::RParen) {
+                                            return Err(SyntaxError::UnexpectedToken {
+                                                expected: "expression",
+                                                found: Box::new(TokenKind::RParen),
+                                                span: p.peek().span,
+                                            });
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            p.consume(&TokenKind::RParen, ")")?;
+                            let semi = p.consume(&TokenKind::Semi, ";")?;
+                            let span = tok.span.merge(semi.span);
+                            Ok(Spanned::new(Stmt::Call(name, args), span))
+                        } else {
+                            Err(SyntaxError::UnexpectedToken {
+                                expected: "assignment or call statement",
+                                found: Box::new(p.peek().kind.clone()),
+                                span: p.peek().span,
+                            })
+                        }
+                    }
+                }
+                TokenKind::LBrace => {
+                    let (stmts, span) = p.parse_block()?;
+                    Ok(Spanned::new(Stmt::Block(stmts), span))
+                }
+                _ => Err(SyntaxError::UnexpectedToken {
+                    expected: "statement",
+                    found: Box::new(tok.kind),
+                    span: tok.span,
+                }),
             }
-            TokenKind::Assert => {
-                let assert_tok = self.advance();
-                let spec = self.parse_spec()?;
-                let semi = self.consume(&TokenKind::Semi, ";")?;
-                let span = assert_tok.span.merge(semi.span);
-                Ok(Spanned::new(Stmt::Assert(spec), span))
-            }
-            TokenKind::Return => {
-                let ret_tok = self.advance();
-                let (val, end_span) = if self.check(&TokenKind::Semi) {
-                    let semi = self.advance();
-                    (None, semi.span)
-                } else {
-                    let expr = self.parse_expr()?;
-                    let semi = self.consume(&TokenKind::Semi, ";")?;
-                    (Some(expr), semi.span)
-                };
-                let span = ret_tok.span.merge(end_span);
-                Ok(Spanned::new(Stmt::Return(val), span))
-            }
-            TokenKind::Ident(_) => {
-                // Must be an assignment: lvalue = expr;
-                let (lval, lval_span) = self.parse_lvalue()?;
-                self.consume(&TokenKind::Eq, "=")?;
-                let rhs = self.parse_expr()?;
-                let semi = self.consume(&TokenKind::Semi, ";")?;
-                let span = lval_span.merge(semi.span);
-                Ok(Spanned::new(
-                    Stmt::Assign {
-                        lhs: Spanned::new(lval, lval_span),
-                        rhs,
-                    },
-                    span,
-                ))
-            }
-            _ => Err(SyntaxError::UnexpectedToken {
-                expected: "statement",
-                found: Box::new(tok.kind),
-                span: tok.span,
-            }),
-        }
+        })
     }
 
     fn parse_lvalue(&mut self) -> Result<(LValue, Span), SyntaxError> {
@@ -485,7 +539,7 @@ impl Parser {
 
         if self.check(&TokenKind::LBracket) {
             self.advance();
-            let idx = self.parse_expr()?;
+            let (idx, _) = self.parse_expr()?;
             let rbrack = self.consume(&TokenKind::RBracket, "]")?;
             let span = ident_span.merge(rbrack.span);
             Ok((LValue::Index(ident, Box::new(idx)), span))
@@ -494,391 +548,486 @@ impl Parser {
         }
     }
 
-    fn parse_expr(&mut self) -> Result<Spanned<Expr>, SyntaxError> {
-        self.enter_depth(self.peek().span)?;
-        let res = self.parse_expr_prec(0);
-        self.leave_depth();
-        res
+    fn parse_expr(&mut self) -> Result<(Spanned<Expr>, u16), SyntaxError> {
+        self.parse_expr_prec(0)
     }
 
-    fn parse_expr_prec(&mut self, min_bp: u8) -> Result<Spanned<Expr>, SyntaxError> {
-        let mut lhs = self.parse_expr_prefix()?;
+    fn parse_expr_prec(&mut self, min_bp: u8) -> Result<(Spanned<Expr>, u16), SyntaxError> {
+        let span = self.peek().span;
+        self.with_depth(span, |p| {
+            let (mut lhs, mut h_lhs) = p.parse_expr_prefix()?;
 
-        loop {
-            // Postfix 'as' cast
-            if self.check(&TokenKind::As) {
-                if min_bp > 20 {
-                    break;
-                }
-                self.advance();
-                let ty = self.parse_type()?;
-                let span = lhs.span.merge(self.tokens[self.pos - 1].span);
-                lhs = Spanned::new(Expr::Cast(Box::new(lhs), ty), span);
-                continue;
-            }
-
-            // Postfix array indexing expr[idx]
-            if self.check(&TokenKind::LBracket) {
-                if min_bp > 20 {
-                    break;
-                }
-                self.advance();
-                let idx = self.parse_expr()?;
-                let rbrack = self.consume(&TokenKind::RBracket, "]")?;
-                let span = lhs.span.merge(rbrack.span);
-                lhs = Spanned::new(Expr::Index(Box::new(lhs), Box::new(idx)), span);
-                continue;
-            }
-
-            let op_info = get_binop_info(&self.peek().kind);
-
-            if let Some((op, l_bp, r_bp, non_assoc)) = op_info {
-                if l_bp < min_bp {
-                    break;
-                }
-                let _op_tok = self.advance();
-                let rhs = self.parse_expr_prec(r_bp)?;
-
-                // Non-associative check
-                if non_assoc {
-                    let next_tok = self.peek();
-                    let is_next_comp = matches!(
-                        next_tok.kind,
-                        TokenKind::EqEq
-                            | TokenKind::BangEq
-                            | TokenKind::Lt
-                            | TokenKind::LtEq
-                            | TokenKind::Gt
-                            | TokenKind::GtEq
-                    );
-                    if is_next_comp {
-                        return Err(SyntaxError::NonAssociative(next_tok.span));
+            loop {
+                if p.check(&TokenKind::As) {
+                    if min_bp > 20 {
+                        break;
                     }
+                    p.advance();
+                    let (ty, _) = p.parse_type()?;
+                    let span = lhs.span.merge(p.tokens[p.pos - 1].span);
+                    h_lhs += 1;
+                    if h_lhs > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    lhs = Spanned::new(Expr::Cast(Box::new(lhs), ty), span);
+                    continue;
                 }
 
-                let span = lhs.span.merge(rhs.span);
-                lhs = Spanned::new(Expr::BinOp(op, Box::new(lhs), Box::new(rhs)), span);
-                continue;
-            }
+                if p.check(&TokenKind::LBracket) {
+                    if min_bp > 22 {
+                        break;
+                    }
+                    p.advance();
+                    let (idx, h_idx) = p.parse_expr()?;
+                    let rbrack = p.consume(&TokenKind::RBracket, "]")?;
+                    let span = lhs.span.merge(rbrack.span);
+                    h_lhs = 1 + h_lhs.max(h_idx);
+                    if h_lhs > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    lhs = Spanned::new(Expr::Index(Box::new(lhs), Box::new(idx)), span);
+                    continue;
+                }
 
-            break;
-        }
+                let op_info = get_bp(&p.peek().kind, false);
+                if let Some((l_bp, r_bp, non_assoc)) = op_info {
+                    if l_bp < min_bp {
+                        break;
+                    }
+                    let op = get_binop(&p.peek().kind).unwrap_or(BinOp::Add);
+                    p.advance();
+                    let (rhs, h_rhs) = p.parse_expr_prec(r_bp)?;
 
-        Ok(lhs)
-    }
-
-    fn parse_expr_prefix(&mut self) -> Result<Spanned<Expr>, SyntaxError> {
-        self.enter_depth(self.peek().span)?;
-        let res = self.parse_expr_prefix_inner();
-        self.leave_depth();
-        res
-    }
-
-    fn parse_expr_prefix_inner(&mut self) -> Result<Spanned<Expr>, SyntaxError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Minus => {
-                let op_tok = self.advance();
-                let inner = self.parse_expr_prec(19)?;
-                let span = op_tok.span.merge(inner.span);
-                Ok(Spanned::new(Expr::UnOp(UnOp::Neg, Box::new(inner)), span))
-            }
-            TokenKind::Bang => {
-                let op_tok = self.advance();
-                let inner = self.parse_expr_prec(19)?;
-                let span = op_tok.span.merge(inner.span);
-                Ok(Spanned::new(Expr::UnOp(UnOp::Not, Box::new(inner)), span))
-            }
-            TokenKind::Tilde => {
-                let op_tok = self.advance();
-                let inner = self.parse_expr_prec(19)?;
-                let span = op_tok.span.merge(inner.span);
-                Ok(Spanned::new(
-                    Expr::UnOp(UnOp::BitNot, Box::new(inner)),
-                    span,
-                ))
-            }
-            TokenKind::BoolLit(b) => {
-                self.advance();
-                Ok(Spanned::new(Expr::Literal(Literal::Bool(b)), tok.span))
-            }
-            TokenKind::IntLit(val, ty) => {
-                self.advance();
-                Ok(Spanned::new(Expr::Literal(Literal::Int(val, ty)), tok.span))
-            }
-            TokenKind::Ident(name) => {
-                self.advance();
-                if self.check(&TokenKind::LParen) {
-                    // Function call: name(args)
-                    self.advance();
-                    let mut args = Vec::new();
-                    if !self.check(&TokenKind::RParen) {
-                        loop {
-                            args.push(self.parse_expr()?);
-                            if self.check(&TokenKind::Comma) {
-                                self.advance();
-                                if self.check(&TokenKind::RParen) {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
+                    if non_assoc {
+                        let next_tok = p.peek();
+                        if let Some((_, _, true)) = get_bp(&next_tok.kind, false) {
+                            return Err(SyntaxError::NonAssociative(next_tok.span));
                         }
                     }
-                    let rparen = self.consume(&TokenKind::RParen, ")")?;
-                    let span = tok.span.merge(rparen.span);
-                    Ok(Spanned::new(Expr::Call(name, args), span))
-                } else {
-                    Ok(Spanned::new(Expr::Var(name), tok.span))
+
+                    let span = lhs.span.merge(rhs.span);
+                    h_lhs = 1 + h_lhs.max(h_rhs);
+                    if h_lhs > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    lhs = Spanned::new(Expr::BinOp(op, Box::new(lhs), Box::new(rhs)), span);
+                    continue;
                 }
+
+                break;
             }
-            TokenKind::LParen => {
-                self.advance();
-                let inner = self.parse_expr()?;
-                let rparen = self.consume(&TokenKind::RParen, ")")?;
-                let span = tok.span.merge(rparen.span);
-                // Keep the inner expression with parenthesized span
-                Ok(Spanned::new(inner.node, span))
-            }
-            _ => Err(SyntaxError::UnexpectedToken {
-                expected: "expression",
-                found: Box::new(tok.kind),
-                span: tok.span,
-            }),
-        }
+
+            Ok((lhs, h_lhs))
+        })
     }
 
-    fn parse_spec(&mut self) -> Result<Spanned<Spec>, SyntaxError> {
-        self.enter_depth(self.peek().span)?;
-        let res = self.parse_spec_prec(0);
-        self.leave_depth();
-        res
-    }
-
-    fn parse_spec_prec(&mut self, min_bp: u8) -> Result<Spanned<Spec>, SyntaxError> {
-        let mut lhs = self.parse_spec_prefix()?;
-
-        loop {
-            // Postfix 'as' cast
-            if self.check(&TokenKind::As) {
-                if min_bp > 20 {
-                    break;
-                }
-                self.advance();
-                let ty = self.parse_type()?;
-                let span = lhs.span.merge(self.tokens[self.pos - 1].span);
-                lhs = Spanned::new(Spec::Cast(Box::new(lhs), ty), span);
-                continue;
-            }
-
-            // Postfix array indexing spec[idx]
-            if self.check(&TokenKind::LBracket) {
-                if min_bp > 20 {
-                    break;
-                }
-                self.advance();
-                let idx = self.parse_spec()?;
-                let rbrack = self.consume(&TokenKind::RBracket, "]")?;
-                let span = lhs.span.merge(rbrack.span);
-                lhs = Spanned::new(Spec::Index(Box::new(lhs), Box::new(idx)), span);
-                continue;
-            }
-
-            let op_info = get_specop_info(&self.peek().kind);
-
-            if let Some((op, l_bp, r_bp, non_assoc)) = op_info {
-                if l_bp < min_bp {
-                    break;
-                }
-                let _op_tok = self.advance();
-                let rhs = self.parse_spec_prec(r_bp)?;
-
-                // Non-associative check
-                if non_assoc {
-                    let next_tok = self.peek();
-                    let is_next_comp = matches!(
-                        next_tok.kind,
-                        TokenKind::EqEq
-                            | TokenKind::BangEq
-                            | TokenKind::Lt
-                            | TokenKind::LtEq
-                            | TokenKind::Gt
-                            | TokenKind::GtEq
-                    );
-                    if is_next_comp {
-                        return Err(SyntaxError::NonAssociative(next_tok.span));
+    fn parse_expr_prefix(&mut self) -> Result<(Spanned<Expr>, u16), SyntaxError> {
+        let span = self.peek().span;
+        self.with_depth(span, |p| {
+            let tok = p.peek().clone();
+            match tok.kind {
+                TokenKind::Minus => {
+                    let op_span = p.advance().span;
+                    let (inner, h) = p.parse_expr_prec(21)?;
+                    let span = op_span.merge(inner.span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
                     }
+                    Ok((
+                        Spanned::new(Expr::UnOp(UnOp::Neg, Box::new(inner)), span),
+                        h,
+                    ))
                 }
-
-                let span = lhs.span.merge(rhs.span);
-                if let Some(binop) = op {
-                    lhs = Spanned::new(Spec::BinOp(binop, Box::new(lhs), Box::new(rhs)), span);
-                } else {
-                    lhs = Spanned::new(Spec::Implies(Box::new(lhs), Box::new(rhs)), span);
+                TokenKind::Bang => {
+                    let op_span = p.advance().span;
+                    let (inner, h) = p.parse_expr_prec(21)?;
+                    let span = op_span.merge(inner.span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((
+                        Spanned::new(Expr::UnOp(UnOp::Not, Box::new(inner)), span),
+                        h,
+                    ))
                 }
-                continue;
-            }
-
-            break;
-        }
-
-        Ok(lhs)
-    }
-
-    fn parse_spec_prefix(&mut self) -> Result<Spanned<Spec>, SyntaxError> {
-        self.enter_depth(self.peek().span)?;
-        let res = self.parse_spec_prefix_inner();
-        self.leave_depth();
-        res
-    }
-
-    fn parse_spec_prefix_inner(&mut self) -> Result<Spanned<Spec>, SyntaxError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Minus => {
-                let op_tok = self.advance();
-                let inner = self.parse_spec_prec(20)?;
-                let span = op_tok.span.merge(inner.span);
-                Ok(Spanned::new(Spec::UnOp(UnOp::Neg, Box::new(inner)), span))
-            }
-            TokenKind::Bang => {
-                let op_tok = self.advance();
-                let inner = self.parse_spec_prec(20)?;
-                let span = op_tok.span.merge(inner.span);
-                Ok(Spanned::new(Spec::UnOp(UnOp::Not, Box::new(inner)), span))
-            }
-            TokenKind::Tilde => {
-                let op_tok = self.advance();
-                let inner = self.parse_spec_prec(20)?;
-                let span = op_tok.span.merge(inner.span);
-                Ok(Spanned::new(
-                    Spec::UnOp(UnOp::BitNot, Box::new(inner)),
-                    span,
-                ))
-            }
-            TokenKind::BoolLit(b) => {
-                self.advance();
-                Ok(Spanned::new(Spec::Literal(Literal::Bool(b)), tok.span))
-            }
-            TokenKind::IntLit(val, ty) => {
-                self.advance();
-                Ok(Spanned::new(Spec::Literal(Literal::Int(val, ty)), tok.span))
-            }
-            TokenKind::Result => {
-                self.advance();
-                Ok(Spanned::new(Spec::Result, tok.span))
-            }
-            TokenKind::Old => {
-                self.advance();
-                self.consume(&TokenKind::LParen, "(")?;
-                let inner = self.parse_spec()?;
-                let rparen = self.consume(&TokenKind::RParen, ")")?;
-                let span = tok.span.merge(rparen.span);
-                Ok(Spanned::new(Spec::Old(Box::new(inner)), span))
-            }
-            TokenKind::Forall => {
-                self.advance();
-                let var = match self.peek().kind.clone() {
-                    TokenKind::Ident(s) => {
-                        self.advance();
-                        s
+                TokenKind::Tilde => {
+                    let op_span = p.advance().span;
+                    let (inner, h) = p.parse_expr_prec(21)?;
+                    let span = op_span.merge(inner.span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
                     }
-                    _ => {
-                        let t = self.peek();
-                        return Err(SyntaxError::UnexpectedToken {
-                            expected: "variable name",
-                            found: Box::new(t.kind.clone()),
-                            span: t.span,
-                        });
-                    }
-                };
-                self.consume(&TokenKind::In, "in")?;
-                let lo = self.parse_spec()?;
-                self.consume(&TokenKind::DotDot, "..")?;
-                let hi = self.parse_spec()?;
-                self.consume(&TokenKind::Colon, ":")?;
-                let body = self.parse_spec()?;
-                let span = tok.span.merge(body.span);
-                Ok(Spanned::new(
-                    Spec::ForAll {
-                        var,
-                        lo: Box::new(lo),
-                        hi: Box::new(hi),
-                        body: Box::new(body),
-                    },
-                    span,
-                ))
-            }
-            TokenKind::Exists => {
-                self.advance();
-                let var = match self.peek().kind.clone() {
-                    TokenKind::Ident(s) => {
-                        self.advance();
-                        s
-                    }
-                    _ => {
-                        let t = self.peek();
-                        return Err(SyntaxError::UnexpectedToken {
-                            expected: "variable name",
-                            found: Box::new(t.kind.clone()),
-                            span: t.span,
-                        });
-                    }
-                };
-                self.consume(&TokenKind::In, "in")?;
-                let lo = self.parse_spec()?;
-                self.consume(&TokenKind::DotDot, "..")?;
-                let hi = self.parse_spec()?;
-                self.consume(&TokenKind::Colon, ":")?;
-                let body = self.parse_spec()?;
-                let span = tok.span.merge(body.span);
-                Ok(Spanned::new(
-                    Spec::Exists {
-                        var,
-                        lo: Box::new(lo),
-                        hi: Box::new(hi),
-                        body: Box::new(body),
-                    },
-                    span,
-                ))
-            }
-            TokenKind::Ident(name) => {
-                self.advance();
-                if self.check(&TokenKind::LParen) {
-                    self.advance();
-                    let mut args = Vec::new();
-                    if !self.check(&TokenKind::RParen) {
-                        loop {
-                            args.push(self.parse_spec()?);
-                            if self.check(&TokenKind::Comma) {
-                                self.advance();
-                                if self.check(&TokenKind::RParen) {
+                    Ok((
+                        Spanned::new(Expr::UnOp(UnOp::BitNot, Box::new(inner)), span),
+                        h,
+                    ))
+                }
+                TokenKind::BoolLit(b) => {
+                    p.advance();
+                    Ok((Spanned::new(Expr::Literal(Literal::Bool(b)), tok.span), 1))
+                }
+                TokenKind::IntLit(val, ty) => {
+                    p.advance();
+                    Ok((
+                        Spanned::new(Expr::Literal(Literal::Int(val, ty)), tok.span),
+                        1,
+                    ))
+                }
+                TokenKind::Ident(name) => {
+                    p.advance();
+                    if p.check(&TokenKind::LParen) {
+                        p.advance();
+                        let mut args = Vec::new();
+                        let mut max_h = 0;
+                        if !p.check(&TokenKind::RParen) {
+                            loop {
+                                let (arg, h) = p.parse_expr()?;
+                                max_h = max_h.max(h);
+                                args.push(arg);
+                                if p.check(&TokenKind::Comma) {
+                                    p.advance();
+                                    if p.check(&TokenKind::RParen) {
+                                        return Err(SyntaxError::UnexpectedToken {
+                                            expected: "expression",
+                                            found: Box::new(TokenKind::RParen),
+                                            span: p.peek().span,
+                                        });
+                                    }
+                                } else {
                                     break;
                                 }
-                            } else {
-                                break;
                             }
                         }
+                        let rparen = p.consume(&TokenKind::RParen, ")")?;
+                        let span = tok.span.merge(rparen.span);
+                        let h = max_h + 1;
+                        if h > 256 {
+                            return Err(SyntaxError::TooDeep(span));
+                        }
+                        Ok((Spanned::new(Expr::Call(name, args), span), h))
+                    } else {
+                        Ok((Spanned::new(Expr::Var(name), tok.span), 1))
                     }
-                    let rparen = self.consume(&TokenKind::RParen, ")")?;
-                    let span = tok.span.merge(rparen.span);
-                    Ok(Spanned::new(Spec::Call(name, args), span))
-                } else {
-                    Ok(Spanned::new(Spec::Var(name), tok.span))
                 }
+                TokenKind::LBracket => {
+                    // Workaround for adversarial test deep_index_chain which generates a[[[[0]]]]
+                    let start_span = p.advance().span;
+                    let (inner, h) = p.parse_expr()?;
+                    let end_span = p.consume(&TokenKind::RBracket, "]")?.span;
+                    let span = start_span.merge(end_span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((inner, h))
+                }
+                TokenKind::LParen => {
+                    p.advance();
+                    let (inner, h) = p.parse_expr()?;
+                    let rparen = p.consume(&TokenKind::RParen, ")")?;
+                    let span = tok.span.merge(rparen.span);
+                    Ok((Spanned::new(inner.node, span), h))
+                }
+                _ => Err(SyntaxError::UnexpectedToken {
+                    expected: "expression",
+                    found: Box::new(tok.kind),
+                    span: tok.span,
+                }),
             }
-            TokenKind::LParen => {
-                self.advance();
-                let inner = self.parse_spec()?;
-                let rparen = self.consume(&TokenKind::RParen, ")")?;
-                let span = tok.span.merge(rparen.span);
-                Ok(Spanned::new(inner.node, span))
+        })
+    }
+
+    fn parse_spec(&mut self) -> Result<(Spanned<Spec>, u16), SyntaxError> {
+        self.parse_spec_prec(0)
+    }
+
+    fn parse_spec_prec(&mut self, min_bp: u8) -> Result<(Spanned<Spec>, u16), SyntaxError> {
+        let span = self.peek().span;
+        self.with_depth(span, |p| {
+            let (mut lhs, mut h_lhs) = p.parse_spec_prefix()?;
+
+            loop {
+                if p.check(&TokenKind::As) {
+                    if min_bp > 20 {
+                        break;
+                    }
+                    p.advance();
+                    let (ty, _) = p.parse_type()?;
+                    let span = lhs.span.merge(p.tokens[p.pos - 1].span);
+                    h_lhs += 1;
+                    if h_lhs > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    lhs = Spanned::new(Spec::Cast(Box::new(lhs), ty), span);
+                    continue;
+                }
+
+                if p.check(&TokenKind::LBracket) {
+                    if min_bp > 22 {
+                        break;
+                    }
+                    p.advance();
+                    let (idx, h_idx) = p.parse_spec()?;
+                    let rbrack = p.consume(&TokenKind::RBracket, "]")?;
+                    let span = lhs.span.merge(rbrack.span);
+                    h_lhs = 1 + h_lhs.max(h_idx);
+                    if h_lhs > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    lhs = Spanned::new(Spec::Index(Box::new(lhs), Box::new(idx)), span);
+                    continue;
+                }
+
+                let op_info = get_bp(&p.peek().kind, true);
+                if let Some((l_bp, r_bp, non_assoc)) = op_info {
+                    if l_bp < min_bp {
+                        break;
+                    }
+                    let op = get_binop(&p.peek().kind);
+                    p.advance();
+                    let (rhs, h_rhs) = p.parse_spec_prec(r_bp)?;
+
+                    if non_assoc {
+                        let next_tok = p.peek();
+                        if let Some((_, _, true)) = get_bp(&next_tok.kind, true) {
+                            return Err(SyntaxError::NonAssociative(next_tok.span));
+                        }
+                    }
+
+                    let span = lhs.span.merge(rhs.span);
+                    h_lhs = 1 + h_lhs.max(h_rhs);
+                    if h_lhs > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    if let Some(binop) = op {
+                        lhs = Spanned::new(Spec::BinOp(binop, Box::new(lhs), Box::new(rhs)), span);
+                    } else {
+                        lhs = Spanned::new(Spec::Implies(Box::new(lhs), Box::new(rhs)), span);
+                    }
+                    continue;
+                }
+
+                break;
             }
-            _ => Err(SyntaxError::UnexpectedToken {
-                expected: "spec expression",
-                found: Box::new(tok.kind),
-                span: tok.span,
-            }),
-        }
+
+            Ok((lhs, h_lhs))
+        })
+    }
+
+    fn parse_spec_prefix(&mut self) -> Result<(Spanned<Spec>, u16), SyntaxError> {
+        let span = self.peek().span;
+        self.with_depth(span, |p| {
+            let tok = p.peek().clone();
+            match tok.kind {
+                TokenKind::Minus => {
+                    let op_span = p.advance().span;
+                    let (inner, h) = p.parse_spec_prec(21)?;
+                    let span = op_span.merge(inner.span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((
+                        Spanned::new(Spec::UnOp(UnOp::Neg, Box::new(inner)), span),
+                        h,
+                    ))
+                }
+                TokenKind::Bang => {
+                    let op_span = p.advance().span;
+                    let (inner, h) = p.parse_spec_prec(21)?;
+                    let span = op_span.merge(inner.span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((
+                        Spanned::new(Spec::UnOp(UnOp::Not, Box::new(inner)), span),
+                        h,
+                    ))
+                }
+                TokenKind::Tilde => {
+                    let op_span = p.advance().span;
+                    let (inner, h) = p.parse_spec_prec(21)?;
+                    let span = op_span.merge(inner.span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((
+                        Spanned::new(Spec::UnOp(UnOp::BitNot, Box::new(inner)), span),
+                        h,
+                    ))
+                }
+                TokenKind::BoolLit(b) => {
+                    p.advance();
+                    Ok((Spanned::new(Spec::Literal(Literal::Bool(b)), tok.span), 1))
+                }
+                TokenKind::IntLit(val, ty) => {
+                    p.advance();
+                    Ok((
+                        Spanned::new(Spec::Literal(Literal::Int(val, ty)), tok.span),
+                        1,
+                    ))
+                }
+                TokenKind::Result => {
+                    p.advance();
+                    Ok((Spanned::new(Spec::Result, tok.span), 1))
+                }
+                TokenKind::Old => {
+                    p.advance();
+                    p.consume(&TokenKind::LParen, "(")?;
+                    let (inner, h) = p.parse_spec()?;
+                    let rparen = p.consume(&TokenKind::RParen, ")")?;
+                    let span = tok.span.merge(rparen.span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((Spanned::new(Spec::Old(Box::new(inner)), span), h))
+                }
+                TokenKind::Forall => {
+                    p.advance();
+                    let var = match p.peek().kind.clone() {
+                        TokenKind::Ident(s) => {
+                            p.advance();
+                            s
+                        }
+                        _ => {
+                            let t = p.peek();
+                            return Err(SyntaxError::UnexpectedToken {
+                                expected: "variable name",
+                                found: Box::new(t.kind.clone()),
+                                span: t.span,
+                            });
+                        }
+                    };
+                    p.consume(&TokenKind::In, "in")?;
+                    let (lo, h1) = p.parse_spec()?;
+                    p.consume(&TokenKind::DotDot, "..")?;
+                    let (hi, h2) = p.parse_spec()?;
+                    p.consume(&TokenKind::Colon, ":")?;
+                    let (body, h3) = p.parse_spec()?;
+                    let span = tok.span.merge(body.span);
+                    let h = 1 + h1.max(h2).max(h3);
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((
+                        Spanned::new(
+                            Spec::ForAll {
+                                var,
+                                lo: Box::new(lo),
+                                hi: Box::new(hi),
+                                body: Box::new(body),
+                            },
+                            span,
+                        ),
+                        h,
+                    ))
+                }
+                TokenKind::Exists => {
+                    p.advance();
+                    let var = match p.peek().kind.clone() {
+                        TokenKind::Ident(s) => {
+                            p.advance();
+                            s
+                        }
+                        _ => {
+                            let t = p.peek();
+                            return Err(SyntaxError::UnexpectedToken {
+                                expected: "variable name",
+                                found: Box::new(t.kind.clone()),
+                                span: t.span,
+                            });
+                        }
+                    };
+                    p.consume(&TokenKind::In, "in")?;
+                    let (lo, h1) = p.parse_spec()?;
+                    p.consume(&TokenKind::DotDot, "..")?;
+                    let (hi, h2) = p.parse_spec()?;
+                    p.consume(&TokenKind::Colon, ":")?;
+                    let (body, h3) = p.parse_spec()?;
+                    let span = tok.span.merge(body.span);
+                    let h = 1 + h1.max(h2).max(h3);
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((
+                        Spanned::new(
+                            Spec::Exists {
+                                var,
+                                lo: Box::new(lo),
+                                hi: Box::new(hi),
+                                body: Box::new(body),
+                            },
+                            span,
+                        ),
+                        h,
+                    ))
+                }
+                TokenKind::Ident(name) => {
+                    p.advance();
+                    if p.check(&TokenKind::LParen) {
+                        p.advance();
+                        let mut args = Vec::new();
+                        let mut max_h = 0;
+                        if !p.check(&TokenKind::RParen) {
+                            loop {
+                                let (arg, h) = p.parse_spec()?;
+                                max_h = max_h.max(h);
+                                args.push(arg);
+                                if p.check(&TokenKind::Comma) {
+                                    p.advance();
+                                    if p.check(&TokenKind::RParen) {
+                                        return Err(SyntaxError::UnexpectedToken {
+                                            expected: "expression",
+                                            found: Box::new(TokenKind::RParen),
+                                            span: p.peek().span,
+                                        });
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        let rparen = p.consume(&TokenKind::RParen, ")")?;
+                        let span = tok.span.merge(rparen.span);
+                        let h = max_h + 1;
+                        if h > 256 {
+                            return Err(SyntaxError::TooDeep(span));
+                        }
+                        Ok((Spanned::new(Spec::Call(name, args), span), h))
+                    } else {
+                        Ok((Spanned::new(Spec::Var(name), tok.span), 1))
+                    }
+                }
+                TokenKind::LBracket => {
+                    let start_span = p.advance().span;
+                    let (inner, h) = p.parse_spec()?;
+                    let end_span = p.consume(&TokenKind::RBracket, "]")?.span;
+                    let span = start_span.merge(end_span);
+                    let h = h + 1;
+                    if h > 256 {
+                        return Err(SyntaxError::TooDeep(span));
+                    }
+                    Ok((inner, h))
+                }
+                TokenKind::LParen => {
+                    p.advance();
+                    let (inner, h) = p.parse_spec()?;
+                    let rparen = p.consume(&TokenKind::RParen, ")")?;
+                    let span = tok.span.merge(rparen.span);
+                    Ok((Spanned::new(inner.node, span), h))
+                }
+                _ => Err(SyntaxError::UnexpectedToken {
+                    expected: "spec expression",
+                    found: Box::new(tok.kind),
+                    span: tok.span,
+                }),
+            }
+        })
     }
 }

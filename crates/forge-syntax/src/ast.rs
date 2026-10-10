@@ -210,6 +210,10 @@ pub enum Stmt {
     Assert(Spanned<Spec>),
     /// Return statement: `return [expr];`.
     Return(Option<Spanned<Expr>>),
+    /// Call statement: `name(args);`.
+    Call(String, Vec<Spanned<Expr>>),
+    /// Block statement: `{ stmt* }`.
+    Block(Vec<Spanned<Stmt>>),
 }
 
 /// Function parameter declaration.
