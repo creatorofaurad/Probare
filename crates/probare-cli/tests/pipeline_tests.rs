@@ -210,3 +210,165 @@ fn loop_counter(n: u8) -> u8 {
         report.outcome
     );
 }
+
+#[test]
+fn test_replay_decreases_violation_yields_not_reproduced_and_unknown() {
+    // Loop where decreases expression increases instead of strictly decreasing
+    let source = r#"
+fn bad_decreases(n: u8) -> u8 {
+    let mut i: u8 = 0u8;
+    while i < 10u8
+        decreases i;
+    {
+        i = i + 1u8;
+    }
+    return i;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        model.insert("n".to_string(), ModelValue::BitVec { width: 8, value: 0 });
+        (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    // Finding 1 / Task 2a: DecreasesViolated MUST map to NotReproduced (never ConfirmedViolation / Refuted)
+    assert_eq!(
+        report.outcome,
+        Outcome::Unknown(UnknownReason::ModelNotReproducible),
+        "expected Unknown(ModelNotReproducible) on decreases violation, got {:?}",
+        report.outcome
+    );
+    for f in &report.functions {
+        for ob in &f.obligations {
+            if ob.outcome == Outcome::Unknown(UnknownReason::ModelNotReproducible) {
+                assert_eq!(
+                    ob.replay_result,
+                    probare_verdict::ReplayResult::NotReproduced
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_replay_missing_parameter_skips_replay_as_not_attempted() {
+    let source = r#"
+fn binary_add(a: u8, b: u8) -> u8 {
+    return a + b;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        // Bind 'a' only; 'b' is missing
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    // Task 2b: missing parameter -> ReplayResult::NotAttempted -> Outcome::Unknown
+    assert_eq!(
+        report.outcome,
+        Outcome::Unknown(UnknownReason::ModelNotReproducible),
+        "expected Unknown when parameter missing from model, got {:?}",
+        report.outcome
+    );
+    for f in &report.functions {
+        for ob in &f.obligations {
+            assert_eq!(
+                ob.replay_result,
+                probare_verdict::ReplayResult::NotAttempted
+            );
+        }
+    }
+}
+
+#[test]
+fn test_replay_wrong_parameter_width_skips_replay_as_not_attempted() {
+    let source = r#"
+fn unary_fn(a: u8) -> u8 {
+    return a;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        // Type is u8, but model provides width 32
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 32,
+                value: 5,
+            },
+        );
+        (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::Unknown(UnknownReason::ModelNotReproducible)
+    );
+    for f in &report.functions {
+        for ob in &f.obligations {
+            assert_eq!(
+                ob.replay_result,
+                probare_verdict::ReplayResult::NotAttempted
+            );
+        }
+    }
+}
+
+#[test]
+fn test_replay_empty_sat_model_skips_replay_as_not_attempted() {
+    let source = r#"
+fn simple_ret() -> u8 {
+    return 10u8;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let empty_model = Model::default();
+        (
+            SolverAnswer::Sat(empty_model.clone()),
+            SolverAnswer::Sat(empty_model),
+        )
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    // Task 2c: empty sat model must not become a usable model: treat as NotAttempted
+    assert_eq!(
+        report.outcome,
+        Outcome::Unknown(UnknownReason::ModelNotReproducible),
+        "expected Unknown when model is empty, got {:?}",
+        report.outcome
+    );
+    for f in &report.functions {
+        for ob in &f.obligations {
+            assert_eq!(
+                ob.replay_result,
+                probare_verdict::ReplayResult::NotAttempted
+            );
+        }
+    }
+}

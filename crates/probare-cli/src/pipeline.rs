@@ -162,9 +162,12 @@ pub fn driver_to_verdict_answer(ans: &SolverAnswer) -> probare_verdict::SolverAn
 pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value> {
     match (val, ty) {
         (ModelValue::Bool(b), Type::Bool) => Some(Value::Bool(*b)),
-        (ModelValue::BitVec { width: _, value }, Type::Int(ity)) => {
-            let mut v = *value;
+        (ModelValue::BitVec { width, value }, Type::Int(ity)) => {
             let bit_width = ity.bits() as u32;
+            if *width != bit_width {
+                return None;
+            }
+            let mut v = *value;
             if ity.is_signed() {
                 let limit = 1i128 << (bit_width - 1);
                 if v >= limit {
@@ -267,26 +270,41 @@ pub fn verify_function(
 
         // Model replay in the reference interpreter
         let replay_result = if let Some(ref model) = candidate_model {
-            let mut entry_env = Env::new();
-            for param in &func.params {
-                if let Some(mval) = model.get(&param.name) {
-                    if let Some(val) = model_value_to_interp_value(mval, &param.ty) {
+            // An empty sat model must not become a usable model: treat as NotAttempted.
+            if model.bindings.is_empty() {
+                ReplayResult::NotAttempted
+            } else {
+                let mut entry_env = Env::new();
+                let mut all_bound = true;
+                for param in &func.params {
+                    let bound_val = model
+                        .get(&param.name)
+                        .and_then(|mval| model_value_to_interp_value(mval, &param.ty));
+                    if let Some(val) = bound_val {
                         entry_env.insert_var(param.var, val.clone());
                         entry_env.insert(param.name.clone(), val);
+                    } else {
+                        all_bound = false;
+                        break;
                     }
                 }
-            }
 
-            let replay_outcome =
-                replay_fn_with_fuel(func, entry_env, all_funcs, config.replay_fuel);
+                if !all_bound {
+                    ReplayResult::NotAttempted
+                } else {
+                    let replay_outcome =
+                        replay_fn_with_fuel(func, entry_env, all_funcs, config.replay_fuel);
 
-            match replay_outcome {
-                ReplayOutcome::PreconditionViolated
-                | ReplayOutcome::Success(_)
-                | ReplayOutcome::OutOfFuel => ReplayResult::NotReproduced,
-                ReplayOutcome::Error(_)
-                | ReplayOutcome::PostconditionViolated
-                | ReplayOutcome::DecreasesViolated => ReplayResult::ConfirmedViolation,
+                    match replay_outcome {
+                        ReplayOutcome::PreconditionViolated
+                        | ReplayOutcome::Success(_)
+                        | ReplayOutcome::OutOfFuel
+                        | ReplayOutcome::DecreasesViolated => ReplayResult::NotReproduced,
+                        ReplayOutcome::Error(_) | ReplayOutcome::PostconditionViolated => {
+                            ReplayResult::ConfirmedViolation
+                        }
+                    }
+                }
             }
         } else {
             ReplayResult::NotAttempted
