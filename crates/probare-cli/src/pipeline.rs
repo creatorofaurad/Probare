@@ -8,7 +8,7 @@ use probare_interp::{replay_fn_with_fuel, Env, ReplayOutcome, Value, DEFAULT_REP
 use probare_report::{FunctionData, ObligationData, ReportData, REPORT_SCHEMA_VERSION};
 use probare_sema::{FnDecl, Program, Type};
 use probare_vcgen::{generate_vc, Obligation};
-use probare_verdict::{combine, Evidence, Outcome, ReplayResult};
+use probare_verdict::{aggregate, combine, Evidence, Outcome, ReplayResult};
 
 /// Errors encountered during the verification pipeline execution.
 #[derive(Debug)]
@@ -187,19 +187,6 @@ pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value>
     }
 }
 
-fn combine_outcomes(acc: Option<Outcome>, next: &Outcome) -> Outcome {
-    match (acc, next) {
-        (None, out) => out.clone(),
-        (Some(Outcome::Refuted), _) | (_, Outcome::Refuted) => Outcome::Refuted,
-        (Some(Outcome::Error(e)), _) => Outcome::Error(e),
-        (_, Outcome::Error(e)) => Outcome::Error(*e),
-        (Some(Outcome::Unknown(u)), _) => Outcome::Unknown(u),
-        (_, Outcome::Unknown(u)) => Outcome::Unknown(*u),
-        (Some(Outcome::Proved(_)), Outcome::Proved(tok)) => Outcome::Proved(tok.clone()),
-        (Some(prev), _) => prev,
-    }
-}
-
 /// Verifies a complete source string end-to-end.
 pub fn verify_source(
     source: &str,
@@ -216,17 +203,15 @@ pub fn verify_program(
     config: &PipelineConfig,
 ) -> Result<VerificationReport, PipelineError> {
     let mut func_results = Vec::new();
-    let mut overall_outcome = None;
+    let mut fn_outcomes = Vec::new();
 
     for func in &program.functions {
         let fn_res = verify_function(func, &program.functions, config)?;
-        overall_outcome = Some(combine_outcomes(overall_outcome.take(), &fn_res.outcome));
+        fn_outcomes.push(fn_res.outcome.clone());
         func_results.push(fn_res);
     }
 
-    let outcome = overall_outcome.unwrap_or(Outcome::Unknown(
-        probare_verdict::UnknownReason::SolverUnknown,
-    ));
+    let outcome = aggregate(&fn_outcomes);
 
     Ok(VerificationReport {
         functions: func_results,
@@ -242,7 +227,7 @@ pub fn verify_function(
 ) -> Result<FunctionResult, PipelineError> {
     let obligations = generate_vc(func, all_funcs)?;
     let mut ob_results = Vec::new();
-    let mut fn_outcome = None;
+    let mut ob_outcomes = Vec::new();
 
     for obligation in obligations {
         let smt_query = probare_smt::emit_query(&obligation.hypotheses, &obligation.goal);
@@ -314,7 +299,7 @@ pub fn verify_function(
         };
 
         let outcome = combine(&evidence);
-        fn_outcome = Some(combine_outcomes(fn_outcome.take(), &outcome));
+        ob_outcomes.push(outcome.clone());
 
         ob_results.push(ObligationResult {
             obligation,
@@ -327,9 +312,7 @@ pub fn verify_function(
         });
     }
 
-    let outcome = fn_outcome.unwrap_or(Outcome::Unknown(
-        probare_verdict::UnknownReason::SolverUnknown,
-    ));
+    let outcome = aggregate(&ob_outcomes);
 
     Ok(FunctionResult {
         name: func.name.clone(),

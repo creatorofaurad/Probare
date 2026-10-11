@@ -88,6 +88,8 @@ pub enum UnknownReason {
     SolverCrash,
     /// A solver answered `unknown`.
     SolverUnknown,
+    /// No verification obligations were generated or checked.
+    NoObligations,
 }
 
 /// Why the outcome is `Error`. These indicate a bug somewhere, not a verdict.
@@ -174,6 +176,41 @@ pub fn combine(e: &Evidence) -> Outcome {
         }
     }
     Outcome::Unknown(UnknownReason::SolverUnknown)
+}
+
+/// Aggregates a sequence of obligation or function outcomes into a summary outcome.
+///
+/// Precedence rule:
+/// 1. Any `Refuted` -> `Refuted`
+/// 2. Else any `Error` -> first `Error`
+/// 3. Else any `Unknown` -> first `Unknown`
+/// 4. Else if empty -> `Unknown(UnknownReason::NoObligations)`
+/// 5. Else if all are `Proved` -> `Proved`
+/// 6. Else -> `Unknown(UnknownReason::SolverUnknown)`
+pub fn aggregate(outcomes: &[Outcome]) -> Outcome {
+    if outcomes.is_empty() {
+        return Outcome::Unknown(UnknownReason::NoObligations);
+    }
+    for o in outcomes {
+        if matches!(o, Outcome::Refuted) {
+            return Outcome::Refuted;
+        }
+    }
+    for o in outcomes {
+        if let Outcome::Error(e) = o {
+            return Outcome::Error(*e);
+        }
+    }
+    for o in outcomes {
+        if let Outcome::Unknown(u) = o {
+            return Outcome::Unknown(*u);
+        }
+    }
+    if outcomes.iter().all(|o| o.is_proved()) {
+        Outcome::Proved(ProvedToken { _private: () })
+    } else {
+        Outcome::Unknown(UnknownReason::SolverUnknown)
+    }
 }
 
 #[cfg(test)]
@@ -276,5 +313,124 @@ mod tests {
             Outcome::Unknown(UnknownReason::SolverTimeout).code(),
             "unknown"
         );
+        assert_eq!(
+            Outcome::Unknown(UnknownReason::NoObligations).code(),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn test_aggregate_empty_returns_no_obligations() {
+        assert_eq!(
+            aggregate(&[]),
+            Outcome::Unknown(UnknownReason::NoObligations)
+        );
+    }
+
+    #[test]
+    fn test_aggregate_singletons() {
+        let proved = Outcome::Proved(ProvedToken { _private: () });
+        assert_eq!(aggregate(&[proved.clone()]), proved);
+        assert_eq!(aggregate(&[Outcome::Refuted]), Outcome::Refuted);
+        assert_eq!(
+            aggregate(&[Outcome::Unknown(UnknownReason::SolverTimeout)]),
+            Outcome::Unknown(UnknownReason::SolverTimeout)
+        );
+        assert_eq!(
+            aggregate(&[Outcome::Error(ErrorReason::SolverDisagreement)]),
+            Outcome::Error(ErrorReason::SolverDisagreement)
+        );
+    }
+
+    #[test]
+    fn test_aggregate_pairwise_4x4_matrix() {
+        let proved = Outcome::Proved(ProvedToken { _private: () });
+        let refuted = Outcome::Refuted;
+        let unk = Outcome::Unknown(UnknownReason::SolverUnknown);
+        let err = Outcome::Error(ErrorReason::SolverDisagreement);
+
+        let cases: [Outcome; 4] = [proved.clone(), refuted.clone(), unk.clone(), err.clone()];
+
+        for a in &cases {
+            for b in &cases {
+                let res = aggregate(&[a.clone(), b.clone()]);
+                if *a == refuted || *b == refuted {
+                    assert_eq!(res, refuted, "pair ({a:?}, {b:?}) should be Refuted");
+                } else if *a == err || *b == err {
+                    assert_eq!(res, err, "pair ({a:?}, {b:?}) should be Error");
+                } else if *a == unk || *b == unk {
+                    assert_eq!(res, unk, "pair ({a:?}, {b:?}) should be Unknown");
+                } else {
+                    assert_eq!(res, proved, "pair ({a:?}, {b:?}) should be Proved");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_aggregate_order_and_dominance() {
+        let proved = Outcome::Proved(ProvedToken { _private: () });
+        let refuted = Outcome::Refuted;
+        let unk = Outcome::Unknown(UnknownReason::SolverTimeout);
+        let err = Outcome::Error(ErrorReason::MalformedSolverOutput);
+
+        // Refuted dominates everywhere
+        assert_eq!(
+            aggregate(&[refuted.clone(), proved.clone(), err.clone()]),
+            refuted
+        );
+        assert_eq!(
+            aggregate(&[proved.clone(), err.clone(), refuted.clone()]),
+            refuted
+        );
+        assert_eq!(
+            aggregate(&[err.clone(), refuted.clone(), unk.clone()]),
+            refuted
+        );
+
+        // Error dominates Unknown and Proved
+        assert_eq!(aggregate(&[unk.clone(), err.clone(), proved.clone()]), err);
+        assert_eq!(aggregate(&[proved.clone(), err.clone(), unk.clone()]), err);
+
+        // Unknown dominates Proved
+        assert_eq!(
+            aggregate(&[proved.clone(), proved.clone(), unk.clone()]),
+            unk
+        );
+        assert_eq!(
+            aggregate(&[unk.clone(), proved.clone(), proved.clone()]),
+            unk
+        );
+
+        // First reason preservation
+        let unk1 = Outcome::Unknown(UnknownReason::SolverTimeout);
+        let unk2 = Outcome::Unknown(UnknownReason::SolverCrash);
+        assert_eq!(aggregate(&[unk1.clone(), unk2.clone()]), unk1);
+        assert_eq!(aggregate(&[unk2.clone(), unk1.clone()]), unk2);
+
+        let err1 = Outcome::Error(ErrorReason::SolverDisagreement);
+        let err2 = Outcome::Error(ErrorReason::MalformedSolverOutput);
+        assert_eq!(aggregate(&[err1.clone(), err2.clone()]), err1);
+        assert_eq!(aggregate(&[err2.clone(), err1.clone()]), err2);
+    }
+
+    #[test]
+    fn test_aggregate_proved_iff_all_proved() {
+        let proved = Outcome::Proved(ProvedToken { _private: () });
+        let others = [
+            Outcome::Refuted,
+            Outcome::Unknown(UnknownReason::SolverUnknown),
+            Outcome::Unknown(UnknownReason::SolverTimeout),
+            Outcome::Error(ErrorReason::SolverDisagreement),
+        ];
+
+        // All proved produces Proved
+        assert!(aggregate(&[proved.clone(), proved.clone(), proved.clone()]).is_proved());
+
+        // Any non-proved element prevents Proved
+        for other in &others {
+            let list = vec![proved.clone(), other.clone(), proved.clone()];
+            assert!(!aggregate(&list).is_proved());
+        }
     }
 }
