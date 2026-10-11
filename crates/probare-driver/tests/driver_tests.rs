@@ -183,6 +183,10 @@ fn test_mock_runner_malformed() {
 #[test]
 fn test_real_z3_if_installed() {
     if !is_available("z3") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/stderr") {
+            let _ = writeln!(f, "SKIPPED: z3 not installed");
+        }
         println!("SKIPPED: z3 not installed");
         return;
     }
@@ -195,6 +199,10 @@ fn test_real_z3_if_installed() {
 #[test]
 fn test_real_cvc5_if_installed() {
     if !is_available("cvc5") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/stderr") {
+            let _ = writeln!(f, "SKIPPED: cvc5 not installed");
+        }
         println!("SKIPPED: cvc5 not installed");
         return;
     }

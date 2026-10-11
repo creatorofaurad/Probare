@@ -692,7 +692,11 @@ ensures (result[0] == arr[0] && result[1] == arr[1]) || (result[0] == arr[1] && 
 #[test]
 fn test_gate3_showcase_golden_cases_all_prove() {
     if !probare_driver::is_available("z3") || !probare_driver::is_available("cvc5") {
-        println!("SKIPPED: z3 and cvc5 not installed; results are vacuous without real solvers");
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/stderr") {
+            let _ = writeln!(f, "SKIPPED: z3 and cvc5 not installed; Gate 3 showcase results are vacuous without real solvers");
+        }
+        println!("SKIPPED: z3 and cvc5 not installed; Gate 3 showcase results are vacuous without real solvers");
         return;
     }
     assert_proved("checked_add", GOLDEN_CHECKED_ADD);
