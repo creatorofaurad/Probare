@@ -12,7 +12,7 @@ pub mod runner;
 pub use manifest::{get_solver_version_info, is_version_approved, APPROVED_SOLVER_VERSIONS};
 pub use model::{parse_model, Model, ModelParseError, ModelValue};
 pub use parse::{parse_answer, SolverAnswer};
-pub use runner::{is_available, run_solver, SolverConfig, SolverKind};
+pub use runner::{is_available, run_solver, SolverConfig, SolverKind, MAX_OUTPUT_BYTES};
 
 /// External programs Probare shells out to.
 pub const REQUIRED_TOOLS: [&str; 3] = ["why3", "z3", "cvc5"];

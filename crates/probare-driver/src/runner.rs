@@ -1,12 +1,46 @@
 //! Solver subprocess runner with process group timeouts.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::parse::{parse_answer, SolverAnswer};
+
+/// Maximum combined stdout + stderr bytes permitted before terminating process as Crash (16 MiB).
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn spawn_capped_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    total_bytes: Arc<AtomicUsize>,
+    cap_exceeded: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if cap_exceeded.load(Ordering::SeqCst) {
+                break;
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let prev = total_bytes.fetch_add(n, Ordering::SeqCst);
+                    if prev.saturating_add(n) > MAX_OUTPUT_BYTES {
+                        cap_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buffer
+    })
+}
 
 /// Identifies supported solver backends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,41 +159,67 @@ pub fn run_solver(config: &SolverConfig, smt_script: &str) -> Result<SolverAnswe
         });
     }
 
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let output = child.wait_with_output();
-        let _ = tx.send(output);
-    });
+    let total_bytes = Arc::new(AtomicUsize::new(0));
+    let cap_exceeded = Arc::new(AtomicBool::new(false));
 
-    match rx.recv_timeout(config.timeout) {
-        Ok(Ok(output)) => {
-            let _ = worker.join();
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let exit_code = output.status.code();
-            Ok(parse_answer(&stdout, &stderr, exit_code, false))
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_capped_reader(s, Arc::clone(&total_bytes), Arc::clone(&cap_exceeded)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| spawn_capped_reader(s, Arc::clone(&total_bytes), Arc::clone(&cap_exceeded)));
+
+    let start = Instant::now();
+    let poll_interval = Duration::from_millis(5);
+
+    let (exit_status, timed_out) = loop {
+        if cap_exceeded.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break (None, false);
         }
-        Ok(Err(_io_err)) => {
-            let _ = worker.join();
-            Ok(SolverAnswer::Crash)
-        }
-        Err(RecvTimeoutError::Timeout) => {
-            #[cfg(unix)]
-            {
-                let _ = Command::new("/usr/bin/kill")
-                    .args(["-s", "KILL", &format!("-{}", pid)])
-                    .status();
-                let _ = Command::new("/usr/bin/kill")
-                    .args(["-s", "KILL", &format!("{}", pid)])
-                    .status();
+
+        match child.try_wait()? {
+            Some(status) => {
+                break (Some(status), false);
             }
-            let _ = worker.join();
-            Ok(SolverAnswer::Timeout)
+            None => {
+                if start.elapsed() >= config.timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break (None, true);
+                }
+                let remaining = config.timeout.saturating_sub(start.elapsed());
+                std::thread::sleep(poll_interval.min(remaining));
+            }
         }
-        Err(RecvTimeoutError::Disconnected) => {
-            let _ = worker.join();
-            Ok(SolverAnswer::Crash)
-        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+
+    if cap_exceeded.load(Ordering::SeqCst) {
+        return Ok(SolverAnswer::Crash);
     }
+
+    if timed_out {
+        return Ok(SolverAnswer::Timeout);
+    }
+
+    let status = match exit_status {
+        Some(s) => s,
+        None => return Ok(SolverAnswer::Crash),
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    let exit_code = status.code();
+    Ok(parse_answer(&stdout, &stderr, exit_code, false))
 }
+

@@ -321,3 +321,28 @@ fn test_parse_unknown_shape_array_maps_to_malformed() {
     assert_eq!(answer, SolverAnswer::Malformed);
 }
 
+#[test]
+fn test_mock_runner_output_cap_exceeded_returns_crash() {
+    // Process that outputs more than 16 MiB (17 MB from /dev/zero)
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(5),
+        vec!["-c".to_string(), "head -c 17000000 /dev/zero".to_string()],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(result, SolverAnswer::Crash);
+}
+
+#[test]
+fn test_mock_runner_endless_output_returns_crash() {
+    // Endless stream from /dev/zero terminated upon exceeding 16 MiB cap
+    let config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(5),
+        vec!["-c".to_string(), "cat /dev/zero".to_string()],
+    );
+    let result = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(result, SolverAnswer::Crash);
+}
+
+
