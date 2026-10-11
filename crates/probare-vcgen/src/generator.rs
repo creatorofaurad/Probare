@@ -743,4 +743,3 @@ pub fn generate_vc(func: &FnDecl, functions: &[FnDecl]) -> Result<Vec<Obligation
 
     Ok(obligations)
 }
-

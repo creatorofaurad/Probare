@@ -390,7 +390,10 @@ fn noop() {}
     assert!(report.outcome.is_proved());
     assert_eq!(report.functions.len(), 1);
     assert_eq!(report.functions[0].obligations.len(), 1);
-    assert_eq!(report.functions[0].obligations[0].obligation.label, "safety:entry");
+    assert_eq!(
+        report.functions[0].obligations[0].obligation.label,
+        "safety:entry"
+    );
     assert!(!report.functions[0].vacuous);
 
     let data = probare_cli::report_to_data(&report);
@@ -419,7 +422,10 @@ fn vacuous_fn(x: u8) -> u8
 
     let report = require_ok(verify_source(source, &config));
     assert_eq!(report.functions.len(), 1);
-    assert!(report.functions[0].vacuous, "expected vacuous == true for requires false");
+    assert!(
+        report.functions[0].vacuous,
+        "expected vacuous == true for requires false"
+    );
 
     let data = probare_cli::report_to_data(&report);
     assert!(data.vacuous, "expected report-level vacuous == true");
@@ -447,11 +453,13 @@ fn contradictory(x: u8) -> u8
 
     let report = require_ok(verify_source(source, &config));
     assert_eq!(report.functions.len(), 1);
-    assert!(report.functions[0].vacuous, "expected vacuous == true when solver finds requires unsat");
+    assert!(
+        report.functions[0].vacuous,
+        "expected vacuous == true when solver finds requires unsat"
+    );
 
     let data = probare_cli::report_to_data(&report);
     assert!(data.vacuous, "expected report-level vacuous == true");
     let json = probare_report::emit_json(&data);
     assert!(json.contains("\"vacuous\": true"));
 }
-

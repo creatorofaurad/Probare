@@ -294,7 +294,11 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
                             }
                         };
 
-                        if let ModelValue::MapArray { default, mut stores } = base_val {
+                        if let ModelValue::MapArray {
+                            default,
+                            mut stores,
+                        } = base_val
+                        {
                             stores.insert(idx, val);
                             return Ok(ModelValue::MapArray { default, stores });
                         } else {
@@ -328,7 +332,6 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
             Err(ModelParseError::InvalidValue(format!("{sexpr:?}")))
         }
     }
-
 }
 
 /// Parses an SMT-LIB 2 `(get-value ...)` output response into a [`Model`].

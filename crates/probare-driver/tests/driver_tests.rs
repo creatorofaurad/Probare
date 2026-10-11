@@ -262,7 +262,13 @@ fn test_parse_verbatim_array_model_single_store() {
             Some(ModelValue::MapArray { default, stores }) => {
                 assert_eq!(**default, ModelValue::BitVec { width: 8, value: 0 });
                 assert_eq!(stores.len(), 1);
-                assert_eq!(stores.get(&1), Some(&ModelValue::BitVec { width: 8, value: 42 }));
+                assert_eq!(
+                    stores.get(&1),
+                    Some(&ModelValue::BitVec {
+                        width: 8,
+                        value: 42
+                    })
+                );
             }
             other => panic!("expected MapArray, got {other:?}"),
         },
@@ -283,8 +289,20 @@ fn test_parse_verbatim_array_model_multilevel_stores() {
             Some(ModelValue::MapArray { default, stores }) => {
                 assert_eq!(**default, ModelValue::BitVec { width: 8, value: 0 });
                 assert_eq!(stores.len(), 2);
-                assert_eq!(stores.get(&1), Some(&ModelValue::BitVec { width: 8, value: 42 }));
-                assert_eq!(stores.get(&2), Some(&ModelValue::BitVec { width: 8, value: 99 }));
+                assert_eq!(
+                    stores.get(&1),
+                    Some(&ModelValue::BitVec {
+                        width: 8,
+                        value: 42
+                    })
+                );
+                assert_eq!(
+                    stores.get(&2),
+                    Some(&ModelValue::BitVec {
+                        width: 8,
+                        value: 99
+                    })
+                );
             }
             other => panic!("expected MapArray, got {other:?}"),
         },
@@ -295,12 +313,23 @@ fn test_parse_verbatim_array_model_multilevel_stores() {
 #[test]
 fn test_parse_unsat_strict() {
     // Pure unsat is Unsat
-    assert_eq!(parse_answer("unsat\n", "", Some(0), false), SolverAnswer::Unsat);
-    assert_eq!(parse_answer("; comment\nunsat\n", "", Some(0), false), SolverAnswer::Unsat);
+    assert_eq!(
+        parse_answer("unsat\n", "", Some(0), false),
+        SolverAnswer::Unsat
+    );
+    assert_eq!(
+        parse_answer("; comment\nunsat\n", "", Some(0), false),
+        SolverAnswer::Unsat
+    );
 
     // Unsat followed by error or any trailing output is Malformed
     assert_eq!(
-        parse_answer("unsat\n(error \"model is not available\")\n", "", Some(0), false),
+        parse_answer(
+            "unsat\n(error \"model is not available\")\n",
+            "",
+            Some(0),
+            false
+        ),
         SolverAnswer::Malformed
     );
     assert_eq!(
@@ -344,5 +373,3 @@ fn test_mock_runner_endless_output_returns_crash() {
     let result = require_ok(run_solver(&config, "(check-sat)"));
     assert_eq!(result, SolverAnswer::Crash);
 }
-
-

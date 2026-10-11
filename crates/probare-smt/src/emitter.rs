@@ -382,4 +382,3 @@ pub fn emit_query(hypotheses: &[Formula], goal: &Formula) -> String {
 
     out
 }
-

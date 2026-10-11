@@ -109,7 +109,6 @@ fn test_query_emission_and_validation() {
     }
 }
 
-
 #[test]
 fn test_validator_detects_malformed_sexpr() {
     // Unbalanced parentheses
