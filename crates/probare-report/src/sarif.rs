@@ -13,7 +13,7 @@ pub fn emit_sarif(report: &ReportData, artifact_uri: &str) -> String {
     out.push_str("    {\n");
     out.push_str("      \"tool\": {\n");
     out.push_str("        \"driver\": {\n");
-    out.push_str("          \"name\": \"forge\",\n");
+    out.push_str("          \"name\": \"probare\",\n");
     out.push_str(&format!(
         "          \"version\": \"{}\",\n",
         escape_json(&report.spec_version)

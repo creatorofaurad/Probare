@@ -1,12 +1,12 @@
 [package]
 name = "probare-cli"
-description = "The forge command-line tool"
+description = "The probare command-line tool"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[package.metadata.forge]
+[package.metadata.probare]
 trust = "untrusted"
 
 [lints]
@@ -30,9 +30,5 @@ name = "probare_cli"
 path = "src/lib.rs"
 
 [[bin]]
-name = "forge"
-path = "src/main.rs"
-
-[[bin]]
 name = "probare"
-path = "src/bin/probare.rs"
+path = "src/main.rs"

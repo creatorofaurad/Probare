@@ -691,6 +691,10 @@ ensures (result[0] == arr[0] && result[1] == arr[1]) || (result[0] == arr[1] && 
 
 #[test]
 fn test_gate3_showcase_golden_cases_all_prove() {
+    if !probare_driver::is_available("z3") || !probare_driver::is_available("cvc5") {
+        println!("SKIPPED: z3 and cvc5 not installed; results are vacuous without real solvers");
+        return;
+    }
     assert_proved("checked_add", GOLDEN_CHECKED_ADD);
     assert_proved("checked_mul", GOLDEN_CHECKED_MUL);
     assert_proved("abs", GOLDEN_ABS);

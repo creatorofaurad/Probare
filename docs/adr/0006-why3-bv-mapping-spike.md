@@ -1,5 +1,5 @@
-# ADR 0006: Direct SMT-LIB 2 for Gate 3, Why3 Path Pending Spike
-- Status: accepted
+# ADR 0006: Why3 Bit-Vector Mapping Spike Still Pending
+- Status: pending spike
 - Context: ADR 0003 accepted shipping the Why3 path with SMT-LIB as a test cross-check,
   noting an open spike on signed/unsigned bit-vector mapping. The spike analysis in
   `docs/spikes/why3-bv-mapping.md` identified that Why3's standard `bv` theories treat

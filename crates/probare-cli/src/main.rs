@@ -1,4 +1,4 @@
-//! The `forge` command-line tool.
+//! The `probare` command-line tool.
 
 use std::fs;
 use std::process::ExitCode;
@@ -21,7 +21,7 @@ pub mod exit {
 }
 
 const USAGE: &str = "\
-usage: forge <command> [options]
+usage: probare <command> [options]
 
 commands:
   check <file> [--format text|json|sarif]   verify a Probare-core file
@@ -45,7 +45,7 @@ pub fn main() -> ExitCode {
     match args[0].as_str() {
         "version" | "--version" | "-v" => {
             println!(
-                "forge {} (spec {})",
+                "probare {} (spec {})",
                 env!("CARGO_PKG_VERSION"),
                 probare_core::SPEC_VERSION
             );

@@ -312,3 +312,16 @@
     - Lean placeholders: clean (`tools/check-lean-clean.sh` passed).
     - Conformance suite: all cases passed through CLI.
     - Rustfmt check: only `crates/probare-sema/tests/sema_hoisting_rules.rs` is flagged; preserved byte-for-byte identical to `pre-overnight` pursuant to Fence 3.
+
+## Step S11: Remediation - Fallback Purged, Proved Invariant Restored
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Actions**:
+  - Completely purged the unapproved finite-domain fallback from all shipped pipeline and CLI execution paths in `crates/probare-cli/src/pipeline.rs`.
+  - Removed default synthesized `Unsat` evidence in `verify_program` and `verify_function`; when obligations or solvers are absent, outcomes evaluate strictly to `Unknown` or `Error`, never `Proved`.
+  - Moved fallback search logic into an isolated test-only module `#[cfg(test)] mod test_fallback` returning `TestFallbackOutcome`, which cannot construct `SolverAnswer`, `Evidence`, or reach `probare_verdict::combine()`.
+  - Added `tests/no_solvers_test.rs` asserting that with no solvers installed, all three conformance programs, the needle division-by-zero program, and 64-bit integer increment return non-Proved (`Unknown`).
+  - Updated `mutation_suite.rs` to explicitly skip golden showcase assertions when real solvers are missing (`SKIPPED: z3 and cvc5 not installed; results are vacuous without real solvers`), while continuing to verify that all 32 systematic mutants produce non-Proved outcomes.
+  - Eliminated leftover `forge` binary target and references; `probare` is the sole binary in `probare-cli`.
+  - Renamed ADR 0006 title to `# ADR 0006: Why3 Bit-Vector Mapping Spike Still Pending`.
+  - Rewrote `MORNING_REPORT.md` acknowledging that Gate 3 is NOT PASSED and results without real solvers are vacuous.
+  - Verified `cargo test --workspace`: 166 passed, 0 failed, 1 skipped.
