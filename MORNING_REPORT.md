@@ -45,8 +45,11 @@ Without real `z3` and `cvc5` solvers installed on the host system, Gate 3 cannot
 *(All solver-dependent steps skip real-solver execution with explicit notices.)*
 
 ## Test Suite Count
-- **Total Passing Tests**: 166 passed; 0 failed; 0 ignored; 0 filtered out.
-- **Skipped Integration Tests**: 1 skipped (`test_gate3_showcase_golden_cases_all_prove` in `mutation_suite.rs` with `SKIPPED: z3 and cvc5 not installed; results are vacuous without real solvers`).
+- **Total Passing Tests**: 167 passed; 0 failed; 0 ignored; 0 filtered out.
+- **Skipped Tests**: 3 skipped:
+  1. `test_gate3_showcase_golden_cases_all_prove` in `mutation_suite.rs` (`SKIPPED: z3 and cvc5 not installed; Gate 3 showcase results are vacuous without real solvers`)
+  2. `test_real_z3_if_installed` in `driver_tests.rs` (`SKIPPED: z3 not installed`)
+  3. `test_real_cvc5_if_installed` in `driver_tests.rs` (`SKIPPED: cvc5 not installed`)
 
 ## Design Decisions and Critical Items
 - `[CRITICAL]` Proved Invariant Restored: Removed all synthetic `Unsat` generation and default evidence creation. `combine()` receives only real solver answers from subprocess executions or explicit mock fixtures.
