@@ -34,7 +34,8 @@ enum OutputFormat {
     Sarif,
 }
 
-fn main() -> ExitCode {
+/// Main entrypoint for the command-line application.
+pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("{USAGE}");
