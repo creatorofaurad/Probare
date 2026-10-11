@@ -211,3 +211,20 @@ fn test_real_cvc5_if_installed() {
     let result = require_ok(run_solver(&config, script));
     assert_eq!(result, SolverAnswer::Sat(probare_driver::Model::default()));
 }
+
+#[test]
+fn test_manifest_empty_refuses_unknown_versions() {
+    assert_eq!(probare_driver::APPROVED_SOLVER_VERSIONS.len(), 0);
+    assert!(!probare_driver::is_version_approved(
+        "z3",
+        "Z3 version 4.12.2"
+    ));
+    assert!(!probare_driver::is_version_approved("cvc5", "cvc5 1.0.5"));
+}
+
+#[test]
+fn test_solver_with_unapproved_version_returns_unknown() {
+    let config = SolverConfig::z3(Duration::from_secs(1));
+    let ans = require_ok(run_solver(&config, "(check-sat)"));
+    assert_eq!(ans, SolverAnswer::Unknown);
+}

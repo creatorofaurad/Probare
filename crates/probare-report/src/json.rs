@@ -48,6 +48,24 @@ pub fn emit_json(report: &ReportData) -> String {
         out.push_str("  \"reason\": null,\n");
     }
 
+    out.push_str("  \"solvers\": [\n");
+    for (i, s) in report.solvers.iter().enumerate() {
+        out.push_str("    {\n");
+        out.push_str(&format!("      \"name\": \"{}\",\n", escape_json(&s.name)));
+        if let Some(ref v) = s.version {
+            out.push_str(&format!("      \"version\": \"{}\",\n", escape_json(v)));
+        } else {
+            out.push_str("      \"version\": null,\n");
+        }
+        out.push_str(&format!("      \"approved\": {}\n", s.approved));
+        out.push_str("    }");
+        if i + 1 < report.solvers.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ],\n");
+
     out.push_str("  \"functions\": [\n");
     for (i, func) in report.functions.iter().enumerate() {
         emit_function(&mut out, func, "    ");

@@ -1,0 +1,68 @@
+//! Manifest of known-good, approved solver versions.
+//! Solvers not matching this list are refused.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+
+/// Known-good list of approved solver versions as (solver_name, version_substring).
+/// Currently empty: Charles will add approved versions himself.
+pub const APPROVED_SOLVER_VERSIONS: &[(&str, &str)] = &[];
+
+/// Checks if a given solver and version string matches the approved manifest.
+pub fn is_version_approved(solver_name: &str, version_output: &str) -> bool {
+    for (name, ver) in APPROVED_SOLVER_VERSIONS {
+        if *name == solver_name && version_output.contains(ver) {
+            return true;
+        }
+    }
+    false
+}
+
+type CachedVersionInfo = (Option<String>, bool);
+type VersionCacheMap = HashMap<String, CachedVersionInfo>;
+
+static VERSION_CACHE: Mutex<Option<VersionCacheMap>> = Mutex::new(None);
+
+/// Queries `<tool> --version` once per process, checking it against the manifest.
+pub fn get_solver_version_info(tool_path: &Path) -> (Option<String>, bool) {
+    let key = tool_path.to_string_lossy().to_string();
+    let mut guard = VERSION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+
+    if let Some(cached) = map.get(&key) {
+        return cached.clone();
+    }
+
+    let tool_name = tool_path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| key.clone());
+
+    let res = Command::new(tool_path).arg("--version").output();
+    let info = match res {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let ver_line = if !stdout.is_empty() {
+                stdout.lines().next().unwrap_or("").to_string()
+            } else if !stderr.is_empty() {
+                stderr.lines().next().unwrap_or("").to_string()
+            } else {
+                String::new()
+            };
+
+            if ver_line.is_empty() {
+                (None, false)
+            } else {
+                let approved = is_version_approved(&tool_name, &ver_line);
+                (Some(ver_line), approved)
+            }
+        }
+        Err(_) => (None, false),
+    };
+
+    map.insert(key, info.clone());
+    info
+}

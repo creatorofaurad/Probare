@@ -412,11 +412,29 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
         _ => None,
     };
 
+    let (z3_ver, z3_app) = probare_driver::get_solver_version_info(std::path::Path::new("z3"));
+    let (cvc5_ver, cvc5_app) =
+        probare_driver::get_solver_version_info(std::path::Path::new("cvc5"));
+
+    let solvers = vec![
+        probare_report::SolverReportInfo {
+            name: "z3".to_string(),
+            version: z3_ver,
+            approved: z3_app,
+        },
+        probare_report::SolverReportInfo {
+            name: "cvc5".to_string(),
+            version: cvc5_ver,
+            approved: cvc5_app,
+        },
+    ];
+
     ReportData {
         spec_version: probare_core::SPEC_VERSION.to_string(),
         schema_version: REPORT_SCHEMA_VERSION.to_string(),
         outcome: report.outcome.code().to_string(),
         reason: top_reason,
+        solvers,
         functions: func_data,
     }
 }

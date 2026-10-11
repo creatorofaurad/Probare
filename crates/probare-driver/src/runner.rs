@@ -72,6 +72,16 @@ pub fn is_available(tool_name: &str) -> bool {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(tool_name);
             if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = candidate.metadata() {
+                        if meta.permissions().mode() & 0o111 != 0 {
+                            return true;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
                 return true;
             }
         }
@@ -83,6 +93,13 @@ pub fn is_available(tool_name: &str) -> bool {
 ///
 /// On timeout, the child's process group is killed to ensure no orphaned processes remain.
 pub fn run_solver(config: &SolverConfig, smt_script: &str) -> Result<SolverAnswer, std::io::Error> {
+    if matches!(config.kind, SolverKind::Z3 | SolverKind::Cvc5) {
+        let (_ver, approved) = crate::manifest::get_solver_version_info(&config.binary_path);
+        if !approved {
+            return Ok(SolverAnswer::Unknown);
+        }
+    }
+
     let mut cmd = Command::new(&config.binary_path);
     cmd.args(&config.extra_args);
     cmd.stdin(Stdio::piped());

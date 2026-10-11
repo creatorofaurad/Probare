@@ -14,6 +14,17 @@ pub use sarif::emit_sarif;
 /// Version of the JSON report schema.
 pub const REPORT_SCHEMA_VERSION: &str = "1";
 
+/// Recorded solver information for the report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolverReportInfo {
+    /// Solver binary name.
+    pub name: String,
+    /// Detected solver version string, if available.
+    pub version: Option<String>,
+    /// Whether the solver version is in the approved manifest.
+    pub approved: bool,
+}
+
 /// Top-level report data for serialization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportData {
@@ -25,6 +36,8 @@ pub struct ReportData {
     pub outcome: String,
     /// Optional failure reason if not Proved.
     pub reason: Option<String>,
+    /// Solvers inspected and their manifest approval status.
+    pub solvers: Vec<SolverReportInfo>,
     /// Function-level verification results.
     pub functions: Vec<FunctionData>,
 }

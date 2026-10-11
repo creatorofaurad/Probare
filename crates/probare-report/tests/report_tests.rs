@@ -11,6 +11,11 @@ fn test_json_emission_and_schema_version() {
         schema_version: REPORT_SCHEMA_VERSION.to_string(),
         outcome: "refuted".to_string(),
         reason: Some("model_not_reproducible".to_string()),
+        solvers: vec![probare_report::SolverReportInfo {
+            name: "z3".to_string(),
+            version: Some("Z3 4.12.2".to_string()),
+            approved: false,
+        }],
         functions: vec![FunctionData {
             name: "add_unguarded".to_string(),
             outcome: "refuted".to_string(),
@@ -46,6 +51,7 @@ fn test_sarif_emission_maps_non_proved_spans() {
         schema_version: REPORT_SCHEMA_VERSION.to_string(),
         outcome: "refuted".to_string(),
         reason: None,
+        solvers: vec![],
         functions: vec![FunctionData {
             name: "abs".to_string(),
             outcome: "refuted".to_string(),
