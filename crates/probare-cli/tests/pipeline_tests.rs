@@ -5,6 +5,8 @@ use std::sync::Arc;
 use probare_cli::{verify_source, Model, ModelValue, PipelineConfig, SolverAnswer, SolverBackend};
 use probare_verdict::{Outcome, UnknownReason};
 
+mod support;
+
 const CASE_001_ADD_GUARDED: &str = r#"
 fn add_guarded(a: u8, b: u8) -> u8
     requires a <= 120;
