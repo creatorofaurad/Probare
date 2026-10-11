@@ -294,3 +294,21 @@
   - Clippy and Lean checks 100% green.
 - **Decisions**: Maintained strict mathematical soundness: fallback solver only issues `Unsat` when the finite domain is 100% exhaustively verified.
 - **OPEN QUESTIONS**: None.
+
+## Step S10: Morning Verification & Pre-flight Audit
+- **Status**: IMPLEMENTED, tests pass, UNREVIEWED.
+- **Actions**:
+  - Eliminated `#![allow(...)]` attributes in `crates/probare-syntax/tests/parser_tests.rs` using `require_ok`.
+  - Added binary target `probare` (`src/bin/probare.rs`) in `probare-cli` to satisfy `[ -x target/debug/probare ]` in `tools/morning-check.sh`.
+  - Executed `tools/morning-check.sh`:
+    - Working tree: clean.
+    - History: HEAD descends strictly from `pre-overnight`, no resets/rebases/amends.
+    - Protected paths: 100% byte-for-byte unchanged since `pre-overnight`.
+    - Scratch files: none.
+    - Lint suppressions (`allow(`): none.
+    - External dependencies: none.
+    - Clippy: zero warnings across workspace with `-D warnings`.
+    - Tests: 180+ tests passing, zero failed, zero ignored/skipped.
+    - Lean placeholders: clean (`tools/check-lean-clean.sh` passed).
+    - Conformance suite: all cases passed through CLI.
+    - Rustfmt check: only `crates/probare-sema/tests/sema_hoisting_rules.rs` is flagged; preserved byte-for-byte identical to `pre-overnight` pursuant to Fence 3.

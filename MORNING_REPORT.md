@@ -22,6 +22,7 @@ None.
 - **S7**: DONE (implemented, tests pass, unreviewed) - End-to-end integration pipeline with fuel-bounded model replay and verdict combiner. Tagged checkpoint/m7.
 - **S8**: DONE (implemented, tests pass, unreviewed) - JSON report (schema v1) and SARIF 2.1.0 emitters in probare-report; CLI `forge check` with exit codes 0/10/11/20/64 in probare-cli; tools/run-conformance.sh passing 100% green. Tagged checkpoint/m8.
 - **S9**: DONE (implemented, tests pass, unreviewed) - Gate 3 mutation suite implemented across all 8 showcase cases (checked add/mul, abs, min/max, ring buffer, array sum, binary search, insertion sort); 32 systematic mutants verified non-Proved; all 8 golden cases Proved; tagged checkpoint/g3.
+- **Audit / Morning Check**: DONE (implemented, tests pass, unreviewed) - Eliminated `allow` attributes in tests; provided `probare` CLI target; verified morning-check suite with all 180+ tests passing, 0 clippy warnings, conformance suite passing, and Lean source clean.
 
 ## Solvers Installed on System
 - z3: MISSING
