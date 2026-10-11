@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use probare_driver::{is_available, run_solver, Model, ModelValue, SolverAnswer, SolverConfig};
 use probare_interp::{replay_fn_with_fuel, Env, ReplayOutcome, Value, DEFAULT_REPLAY_FUEL};
+use probare_ir::Formula;
 use probare_report::{FunctionData, ObligationData, ReportData, REPORT_SCHEMA_VERSION};
 use probare_sema::{FnDecl, Program, Type};
-use probare_vcgen::{generate_vc, Obligation};
+use probare_vcgen::{compute_pre_f, generate_vc, Obligation, ObligationId};
 use probare_verdict::{aggregate, combine, Evidence, Outcome, ReplayResult};
 
 /// Errors encountered during the verification pipeline execution.
@@ -131,6 +132,8 @@ pub struct ObligationResult {
 pub struct FunctionResult {
     /// Function name.
     pub name: String,
+    /// Whether preconditions were vacuous (unsatisfiable).
+    pub vacuous: bool,
     /// Results for each verification obligation.
     pub obligations: Vec<ObligationResult>,
     /// Aggregate outcome for this function.
@@ -238,6 +241,49 @@ pub fn verify_function(
     config: &PipelineConfig,
 ) -> Result<FunctionResult, PipelineError> {
     let obligations = generate_vc(func, all_funcs)?;
+    let pre_f = compute_pre_f(func);
+    let mut is_vacuous = pre_f.iter().any(|f| matches!(f, Formula::False));
+
+    if !is_vacuous && !pre_f.is_empty() {
+        let vac_query = probare_smt::emit_query(&pre_f, &Formula::False);
+        if probare_smt::validate_smtlib(&vac_query).is_ok() {
+            let (z3_vac, cvc5_vac) = match &config.backend {
+                SolverBackend::Subprocess { timeout } => {
+                    let z3_cfg = SolverConfig::z3(*timeout);
+                    let cvc5_cfg = SolverConfig::cvc5(*timeout);
+
+                    let z3_res = if is_available("z3") {
+                        run_solver(&z3_cfg, &vac_query).unwrap_or(SolverAnswer::Crash)
+                    } else {
+                        SolverAnswer::Unknown
+                    };
+
+                    let cvc5_res = if is_available("cvc5") {
+                        run_solver(&cvc5_cfg, &vac_query).unwrap_or(SolverAnswer::Crash)
+                    } else {
+                        SolverAnswer::Unknown
+                    };
+
+                    (z3_res, cvc5_res)
+                }
+                SolverBackend::Mock(mock_fn) => {
+                    let vac_obligation = Obligation {
+                        id: ObligationId(0),
+                        label: "vacuity:pre".into(),
+                        span: func.span,
+                        hypotheses: pre_f.clone(),
+                        goal: Formula::False,
+                    };
+                    mock_fn(&vac_query, &vac_obligation)
+                }
+            };
+
+            if matches!(z3_vac, SolverAnswer::Unsat) || matches!(cvc5_vac, SolverAnswer::Unsat) {
+                is_vacuous = true;
+            }
+        }
+    }
+
     let mut ob_results = Vec::new();
     let mut ob_outcomes = Vec::new();
 
@@ -370,6 +416,7 @@ pub fn verify_function(
 
     Ok(FunctionResult {
         name: func.name.clone(),
+        vacuous: is_vacuous,
         obligations: ob_results,
         outcome,
     })
@@ -463,9 +510,12 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
         func_data.push(FunctionData {
             name: f.name.clone(),
             outcome: f.outcome.code().to_string(),
+            vacuous: f.vacuous,
             obligations: ob_data,
         });
     }
+
+    let any_vacuous = report.functions.iter().any(|f| f.vacuous);
 
     let top_reason = match &report.outcome {
         Outcome::Unknown(r) => Some(format!("{r:?}")),
@@ -495,6 +545,7 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
         schema_version: REPORT_SCHEMA_VERSION.to_string(),
         outcome: report.outcome.code().to_string(),
         reason: top_reason,
+        vacuous: any_vacuous,
         solvers,
         functions: func_data,
     }

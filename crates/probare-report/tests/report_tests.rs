@@ -11,6 +11,7 @@ fn test_json_emission_and_schema_version() {
         schema_version: REPORT_SCHEMA_VERSION.to_string(),
         outcome: "refuted".to_string(),
         reason: Some("model_not_reproducible".to_string()),
+        vacuous: false,
         solvers: vec![probare_report::SolverReportInfo {
             name: "z3".to_string(),
             version: Some("Z3 4.12.2".to_string()),
@@ -19,6 +20,7 @@ fn test_json_emission_and_schema_version() {
         functions: vec![FunctionData {
             name: "add_unguarded".to_string(),
             outcome: "refuted".to_string(),
+            vacuous: false,
             obligations: vec![ObligationData {
                 id: 1,
                 label: "wp:return:overflow".to_string(),
@@ -40,6 +42,7 @@ fn test_json_emission_and_schema_version() {
     assert!(json.contains("\"spec_version\": \"0.1.3-draft\""));
     assert!(json.contains("\"outcome\": \"refuted\""));
     assert!(json.contains("\"reason\": \"model_not_reproducible\""));
+    assert!(json.contains("\"vacuous\": false"));
     assert!(json.contains("\"solver_text\": \"(check-sat)\""));
     assert!(json.contains("\"a\": 200"));
 }
@@ -51,10 +54,12 @@ fn test_sarif_emission_maps_non_proved_spans() {
         schema_version: REPORT_SCHEMA_VERSION.to_string(),
         outcome: "refuted".to_string(),
         reason: None,
+        vacuous: false,
         solvers: vec![],
         functions: vec![FunctionData {
             name: "abs".to_string(),
             outcome: "refuted".to_string(),
+            vacuous: false,
             obligations: vec![
                 ObligationData {
                     id: 1,

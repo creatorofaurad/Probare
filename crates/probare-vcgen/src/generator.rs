@@ -731,5 +731,16 @@ pub fn generate_vc(func: &FnDecl, functions: &[FnDecl]) -> Result<Vec<Obligation
         obl_id += 1;
     }
 
+    if obligations.is_empty() {
+        obligations.push(Obligation {
+            id: ObligationId(1),
+            label: "safety:entry".into(),
+            span: func.span,
+            hypotheses: pre_f,
+            goal: Formula::True,
+        });
+    }
+
     Ok(obligations)
 }
+

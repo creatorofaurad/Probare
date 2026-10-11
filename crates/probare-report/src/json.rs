@@ -47,6 +47,7 @@ pub fn emit_json(report: &ReportData) -> String {
     } else {
         out.push_str("  \"reason\": null,\n");
     }
+    out.push_str(&format!("  \"vacuous\": {},\n", report.vacuous));
 
     out.push_str("  \"solvers\": [\n");
     for (i, s) in report.solvers.iter().enumerate() {
@@ -90,6 +91,7 @@ fn emit_function(out: &mut String, func: &FunctionData, indent: &str) {
         "{indent}  \"outcome\": \"{}\",\n",
         escape_json(&func.outcome)
     ));
+    out.push_str(&format!("{indent}  \"vacuous\": {},\n", func.vacuous));
     out.push_str(&format!("{indent}  \"obligations\": [\n"));
 
     for (j, ob) in func.obligations.iter().enumerate() {

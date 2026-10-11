@@ -149,9 +149,11 @@ fn run_check(args: &[String]) -> ExitCode {
             println!("{}", probare_report::emit_sarif(&report_data, &path_str));
         }
         OutputFormat::Text => {
-            println!("{}: {}", report.outcome.code(), path_str);
+            let vac_flag = if report_data.vacuous { " [vacuous]" } else { "" };
+            println!("{}: {}{}", report.outcome.code(), path_str, vac_flag);
             for f in &report.functions {
-                println!("  function {}: {}", f.name, f.outcome.code());
+                let f_vac = if f.vacuous { " [vacuous]" } else { "" };
+                println!("  function {}: {}{}", f.name, f.outcome.code(), f_vac);
                 for ob in &f.obligations {
                     if !ob.outcome.is_proved() {
                         println!(

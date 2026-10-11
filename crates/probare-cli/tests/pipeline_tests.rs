@@ -372,3 +372,86 @@ fn simple_ret() -> u8 {
         }
     }
 }
+
+#[test]
+fn test_empty_function_emits_at_least_one_obligation() {
+    let source = r#"
+fn noop() {}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        (SolverAnswer::Unsat, SolverAnswer::Unsat)
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert!(report.outcome.is_proved());
+    assert_eq!(report.functions.len(), 1);
+    assert_eq!(report.functions[0].obligations.len(), 1);
+    assert_eq!(report.functions[0].obligations[0].obligation.label, "safety:entry");
+    assert!(!report.functions[0].vacuous);
+
+    let data = probare_cli::report_to_data(&report);
+    let json = probare_report::emit_json(&data);
+    assert!(json.contains("\"vacuous\": false"));
+    assert!(json.contains("\"label\": \"safety:entry\""));
+}
+
+#[test]
+fn test_vacuous_function_with_false_requires_flags_vacuous() {
+    let source = r#"
+fn vacuous_fn(x: u8) -> u8
+    requires false;
+    ensures result == 0u8;
+{
+    return 1u8;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        (SolverAnswer::Unsat, SolverAnswer::Unsat)
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(report.functions.len(), 1);
+    assert!(report.functions[0].vacuous, "expected vacuous == true for requires false");
+
+    let data = probare_cli::report_to_data(&report);
+    assert!(data.vacuous, "expected report-level vacuous == true");
+    let json = probare_report::emit_json(&data);
+    assert!(json.contains("\"vacuous\": true"));
+}
+
+#[test]
+fn test_vacuous_function_with_contradictory_requires_flags_vacuous_via_solver() {
+    let source = r#"
+fn contradictory(x: u8) -> u8
+    requires x > 10u8;
+    requires x < 5u8;
+{
+    return x;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        (SolverAnswer::Unsat, SolverAnswer::Unsat)
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(report.functions.len(), 1);
+    assert!(report.functions[0].vacuous, "expected vacuous == true when solver finds requires unsat");
+
+    let data = probare_cli::report_to_data(&report);
+    assert!(data.vacuous, "expected report-level vacuous == true");
+    let json = probare_report::emit_json(&data);
+    assert!(json.contains("\"vacuous\": true"));
+}
+

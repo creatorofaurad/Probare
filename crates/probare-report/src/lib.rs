@@ -36,6 +36,8 @@ pub struct ReportData {
     pub outcome: String,
     /// Optional failure reason if not Proved.
     pub reason: Option<String>,
+    /// Whether any function precondition was vacuous (unsatisfiable).
+    pub vacuous: bool,
     /// Solvers inspected and their manifest approval status.
     pub solvers: Vec<SolverReportInfo>,
     /// Function-level verification results.
@@ -49,6 +51,8 @@ pub struct FunctionData {
     pub name: String,
     /// Outcome of verifying this function.
     pub outcome: String,
+    /// Whether preconditions were vacuous (unsatisfiable).
+    pub vacuous: bool,
     /// List of verification obligations.
     pub obligations: Vec<ObligationData>,
 }
