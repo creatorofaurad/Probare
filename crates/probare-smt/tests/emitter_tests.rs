@@ -2,8 +2,8 @@
 
 use probare_ir::{safe_add, Formula, Sort, Term};
 use probare_smt::{
-    detect_logic, emit_query, emit_sort, emit_term, format_symbol, is_simple_symbol,
-    validate_smtlib,
+    detect_logic, emit_get_value, emit_query, emit_sort, emit_term, format_symbol,
+    is_simple_symbol, validate_smtlib,
 };
 
 #[test]
@@ -89,7 +89,8 @@ fn test_query_emission_and_validation() {
     let hyp2 = Formula::BvULe(Box::new(b.clone()), Box::new(Term::bv_lit(100, 8)));
     let goal = safe_add(a, b, false, 8);
 
-    let script = emit_query(&[hyp1, hyp2], &goal);
+    let script = emit_query(&[hyp1.clone(), hyp2.clone()], &goal);
+    let get_val = emit_get_value(&[hyp1, hyp2], &goal);
 
     assert!(script.starts_with("(set-logic QF_BV)\n"));
     assert!(script.contains("(declare-const a (_ BitVec 8))\n"));
@@ -98,12 +99,16 @@ fn test_query_emission_and_validation() {
     assert!(script.contains("(assert (bvule b (_ bv100 8)))\n"));
     assert!(script.contains("(assert (not "));
     assert!(script.contains("(check-sat)\n"));
-    assert!(script.contains("(get-value (a b))\n"));
+    assert_eq!(get_val, Some("(get-value (a b))\n".to_string()));
 
-    // Syntax validation: parentheses balance, legal s-expressions
     let valid_res = validate_smtlib(&script);
     assert_eq!(valid_res, Ok(()));
+    if let Some(val) = get_val {
+        let full_script = format!("{script}{val}");
+        assert_eq!(validate_smtlib(&full_script), Ok(()));
+    }
 }
+
 
 #[test]
 fn test_validator_detects_malformed_sexpr() {

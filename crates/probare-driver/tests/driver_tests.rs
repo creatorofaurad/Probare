@@ -228,3 +228,96 @@ fn test_solver_with_unapproved_version_returns_unknown() {
     let ans = require_ok(run_solver(&config, "(check-sat)"));
     assert_eq!(ans, SolverAnswer::Unknown);
 }
+
+#[test]
+fn test_parse_verbatim_array_model_const() {
+    let stdout = r#"sat
+(
+  (arr ((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00))
+)
+"#;
+    let answer = parse_answer(stdout, "", Some(0), false);
+    match answer {
+        SolverAnswer::Sat(model) => match model.get("arr") {
+            Some(ModelValue::MapArray { default, stores }) => {
+                assert_eq!(**default, ModelValue::BitVec { width: 8, value: 0 });
+                assert!(stores.is_empty());
+            }
+            other => panic!("expected MapArray, got {other:?}"),
+        },
+        other => panic!("expected Sat, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_parse_verbatim_array_model_single_store() {
+    let stdout = r#"sat
+(
+  (arr (store ((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00) (_ bv1 64) (_ bv42 8)))
+)
+"#;
+    let answer = parse_answer(stdout, "", Some(0), false);
+    match answer {
+        SolverAnswer::Sat(model) => match model.get("arr") {
+            Some(ModelValue::MapArray { default, stores }) => {
+                assert_eq!(**default, ModelValue::BitVec { width: 8, value: 0 });
+                assert_eq!(stores.len(), 1);
+                assert_eq!(stores.get(&1), Some(&ModelValue::BitVec { width: 8, value: 42 }));
+            }
+            other => panic!("expected MapArray, got {other:?}"),
+        },
+        other => panic!("expected Sat, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_parse_verbatim_array_model_multilevel_stores() {
+    let stdout = r#"sat
+(
+  (arr (store (store ((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00) (_ bv1 64) (_ bv42 8)) (_ bv2 64) (_ bv99 8)))
+)
+"#;
+    let answer = parse_answer(stdout, "", Some(0), false);
+    match answer {
+        SolverAnswer::Sat(model) => match model.get("arr") {
+            Some(ModelValue::MapArray { default, stores }) => {
+                assert_eq!(**default, ModelValue::BitVec { width: 8, value: 0 });
+                assert_eq!(stores.len(), 2);
+                assert_eq!(stores.get(&1), Some(&ModelValue::BitVec { width: 8, value: 42 }));
+                assert_eq!(stores.get(&2), Some(&ModelValue::BitVec { width: 8, value: 99 }));
+            }
+            other => panic!("expected MapArray, got {other:?}"),
+        },
+        other => panic!("expected Sat, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_parse_unsat_strict() {
+    // Pure unsat is Unsat
+    assert_eq!(parse_answer("unsat\n", "", Some(0), false), SolverAnswer::Unsat);
+    assert_eq!(parse_answer("; comment\nunsat\n", "", Some(0), false), SolverAnswer::Unsat);
+
+    // Unsat followed by error or any trailing output is Malformed
+    assert_eq!(
+        parse_answer("unsat\n(error \"model is not available\")\n", "", Some(0), false),
+        SolverAnswer::Malformed
+    );
+    assert_eq!(
+        parse_answer("unsat\nextra line\n", "", Some(0), false),
+        SolverAnswer::Malformed
+    );
+}
+
+#[test]
+fn test_parse_unknown_shape_array_maps_to_malformed() {
+    // Unsupported lambda array shape yields Malformed
+    let stdout = r#"sat
+(
+  (arr (lambda ((x (_ BitVec 64))) (_ bv0 8)))
+)
+"#;
+    let answer = parse_answer(stdout, "", Some(0), false);
+    assert_eq!(answer, SolverAnswer::Malformed);
+}
+

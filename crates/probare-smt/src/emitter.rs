@@ -330,12 +330,29 @@ pub fn detect_logic(hypotheses: &[Formula], goal: &Formula) -> &'static str {
     }
 }
 
-/// Emits a full SMT-LIB 2 query in refutation form for hypotheses and goal.
+/// Emits an SMT-LIB 2 `(get-value (...))` command for all free variables if any exist.
+pub fn emit_get_value(hypotheses: &[Formula], goal: &Formula) -> Option<String> {
+    let mut vars = BTreeMap::new();
+    for h in hypotheses {
+        collect_formula_vars(h, &mut vars);
+    }
+    collect_formula_vars(goal, &mut vars);
+
+    if vars.is_empty() {
+        None
+    } else {
+        let var_names: Vec<String> = vars.keys().map(|k| format_symbol(k)).collect();
+        Some(format!("(get-value ({}))\n", var_names.join(" ")))
+    }
+}
+
+/// Emits a full SMT-LIB 2 query in refutation form for hypotheses and goal (Phase 1: check-sat only).
 pub fn emit_query(hypotheses: &[Formula], goal: &Formula) -> String {
     let mut out = String::new();
 
     let logic = detect_logic(hypotheses, goal);
     out.push_str(&format!("(set-logic {logic})\n"));
+    out.push_str("(set-option :produce-models true)\n");
 
     // Collect and declare all free variables deterministically
     let mut vars = BTreeMap::new();
@@ -360,14 +377,9 @@ pub fn emit_query(hypotheses: &[Formula], goal: &Formula) -> String {
     // Refutation form: assert negated goal
     out.push_str(&format!("(assert (not {}))\n", emit_formula(goal)));
 
-    // Check-sat
+    // Check-sat only (Phase 1)
     out.push_str("(check-sat)\n");
-
-    // Get-value for counterexample generation if free variables exist
-    if !vars.is_empty() {
-        let var_names: Vec<String> = vars.keys().map(|k| format_symbol(k)).collect();
-        out.push_str(&format!("(get-value ({}))\n", var_names.join(" ")));
-    }
 
     out
 }
+

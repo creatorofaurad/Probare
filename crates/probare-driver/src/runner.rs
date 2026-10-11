@@ -49,9 +49,13 @@ impl SolverConfig {
             kind: SolverKind::Cvc5,
             binary_path: PathBuf::from("cvc5"),
             timeout,
-            extra_args: vec!["--lang=smt2".to_string()],
+            extra_args: vec![
+                "--lang=smt2".to_string(),
+                "--produce-models".to_string(),
+            ],
         }
     }
+
 
     /// Configuration for a custom solver command.
     pub fn custom(binary: impl Into<PathBuf>, timeout: Duration, extra_args: Vec<String>) -> Self {

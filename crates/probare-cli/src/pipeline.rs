@@ -186,9 +186,18 @@ pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value>
             }
             Some(Value::Array(interp_elems))
         }
+        (ModelValue::MapArray { default, stores }, Type::Array(elem_ty, len)) => {
+            let mut interp_elems = Vec::with_capacity(*len);
+            for i in 0..*len {
+                let elem_model = stores.get(&(i as u128)).unwrap_or(default.as_ref());
+                interp_elems.push(model_value_to_interp_value(elem_model, elem_ty)?);
+            }
+            Some(Value::Array(interp_elems))
+        }
         _ => None,
     }
 }
+
 
 /// Verifies a complete source string end-to-end.
 pub fn verify_source(
@@ -233,30 +242,57 @@ pub fn verify_function(
     let mut ob_outcomes = Vec::new();
 
     for obligation in obligations {
-        let smt_query = probare_smt::emit_query(&obligation.hypotheses, &obligation.goal);
-        probare_smt::validate_smtlib(&smt_query)?;
+        let phase1_query = probare_smt::emit_query(&obligation.hypotheses, &obligation.goal);
+        probare_smt::validate_smtlib(&phase1_query)?;
 
-        let (z3_ans, cvc5_ans) = match &config.backend {
+        let (mut z3_ans, mut cvc5_ans) = match &config.backend {
             SolverBackend::Subprocess { timeout } => {
                 let z3_cfg = SolverConfig::z3(*timeout);
                 let cvc5_cfg = SolverConfig::cvc5(*timeout);
 
                 let z3_res = if is_available("z3") {
-                    run_solver(&z3_cfg, &smt_query).unwrap_or(SolverAnswer::Crash)
+                    run_solver(&z3_cfg, &phase1_query).unwrap_or(SolverAnswer::Crash)
                 } else {
                     SolverAnswer::Unknown
                 };
 
                 let cvc5_res = if is_available("cvc5") {
-                    run_solver(&cvc5_cfg, &smt_query).unwrap_or(SolverAnswer::Crash)
+                    run_solver(&cvc5_cfg, &phase1_query).unwrap_or(SolverAnswer::Crash)
                 } else {
                     SolverAnswer::Unknown
                 };
 
                 (z3_res, cvc5_res)
             }
-            SolverBackend::Mock(mock_fn) => mock_fn(&smt_query, &obligation),
+            SolverBackend::Mock(mock_fn) => mock_fn(&phase1_query, &obligation),
         };
+
+        // Phase 2: If either solver answered Sat, run Phase 2 with (get-value ...) appended
+        // to extract the counter-model.
+        let mut final_smt_query = phase1_query.clone();
+        if matches!(z3_ans, SolverAnswer::Sat(_)) || matches!(cvc5_ans, SolverAnswer::Sat(_)) {
+            if let Some(get_val_cmd) =
+                probare_smt::emit_get_value(&obligation.hypotheses, &obligation.goal)
+            {
+                let phase2_query = format!("{phase1_query}{get_val_cmd}");
+                final_smt_query = phase2_query.clone();
+                match &config.backend {
+                    SolverBackend::Subprocess { timeout } => {
+                        if matches!(z3_ans, SolverAnswer::Sat(_)) && is_available("z3") {
+                            let z3_cfg = SolverConfig::z3(*timeout);
+                            z3_ans =
+                                run_solver(&z3_cfg, &phase2_query).unwrap_or(SolverAnswer::Crash);
+                        }
+                        if matches!(cvc5_ans, SolverAnswer::Sat(_)) && is_available("cvc5") {
+                            let cvc5_cfg = SolverConfig::cvc5(*timeout);
+                            cvc5_ans =
+                                run_solver(&cvc5_cfg, &phase2_query).unwrap_or(SolverAnswer::Crash);
+                        }
+                    }
+                    SolverBackend::Mock(_) => {}
+                }
+            }
+        }
 
         let z3_verdict = driver_to_verdict_answer(&z3_ans);
         let cvc5_verdict = driver_to_verdict_answer(&cvc5_ans);
@@ -326,7 +362,7 @@ pub fn verify_function(
             replay_result,
             outcome,
             model: candidate_model,
-            smt_query,
+            smt_query: final_smt_query,
         });
     }
 
@@ -366,6 +402,7 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
                                     ModelValue::Bool(b) => b.to_string(),
                                     ModelValue::BitVec { value, .. } => value.to_string(),
                                     ModelValue::Array(_) => "[]".to_string(),
+                                    ModelValue::MapArray { .. } => "{}".to_string(),
                                 })
                                 .collect();
                             entries.push(format!(
@@ -374,10 +411,34 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
                                 parts.join(", ")
                             ));
                         }
+                        ModelValue::MapArray { default, stores } => {
+                            let mut parts = Vec::new();
+                            for (idx, val) in stores {
+                                match val {
+                                    ModelValue::Bool(b) => parts.push(format!("\"{idx}\": {b}")),
+                                    ModelValue::BitVec { value, .. } => {
+                                        parts.push(format!("\"{idx}\": {value}"))
+                                    }
+                                    _ => parts.push(format!("\"{idx}\": null")),
+                                }
+                            }
+                            let def_str = match default.as_ref() {
+                                ModelValue::Bool(b) => b.to_string(),
+                                ModelValue::BitVec { value, .. } => value.to_string(),
+                                _ => "null".to_string(),
+                            };
+                            entries.push(format!(
+                                "\"{}\": {{ \"default\": {}, \"stores\": {{ {} }} }}",
+                                probare_report::escape_json(k),
+                                def_str,
+                                parts.join(", ")
+                            ));
+                        }
                     }
                 }
                 format!("{{ {} }}", entries.join(", "))
             });
+
 
             let reason_str = match &ob.outcome {
                 Outcome::Unknown(r) => Some(format!("{r:?}")),

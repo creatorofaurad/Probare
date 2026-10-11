@@ -35,11 +35,6 @@ pub fn parse_answer(
         return SolverAnswer::Crash;
     }
 
-    // Check for explicit SMT-LIB error message
-    if stdout.contains("(error ") {
-        return SolverAnswer::Malformed;
-    }
-
     // Filter out comment lines and find meaningful tokens
     let cleaned_lines: Vec<&str> = stdout
         .lines()
@@ -56,12 +51,20 @@ pub fn parse_answer(
     let first_word = first_line.split_whitespace().next().unwrap_or("");
 
     match first_word {
-        "unsat" => SolverAnswer::Unsat,
+        "unsat" => {
+            // An `unsat` first line followed by nothing else is Unsat,
+            // and any other trailing output is Malformed.
+            if cleaned_lines.len() == 1 && first_line == "unsat" {
+                SolverAnswer::Unsat
+            } else {
+                SolverAnswer::Malformed
+            }
+        }
         "sat" => {
             // Find where model s-expression begins (first '(' after "sat")
             let full_text = cleaned_lines.join("\n");
             if let Some(sat_idx) = full_text.find("sat") {
-                let rest = &full_text[sat_idx + 3..].trim();
+                let rest = full_text[sat_idx + 3..].trim();
                 if rest.is_empty() {
                     SolverAnswer::Sat(Model::default())
                 } else if let Some(open_paren_idx) = rest.find('(') {
@@ -77,7 +80,13 @@ pub fn parse_answer(
                 SolverAnswer::Malformed
             }
         }
-        "unknown" => SolverAnswer::Unknown,
+        "unknown" => {
+            if cleaned_lines.len() == 1 && first_line == "unknown" {
+                SolverAnswer::Unknown
+            } else {
+                SolverAnswer::Malformed
+            }
+        }
         "timeout" => SolverAnswer::Timeout,
         _ => SolverAnswer::Malformed,
     }

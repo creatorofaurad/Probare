@@ -9,7 +9,8 @@ pub mod emitter;
 pub mod validate;
 
 pub use emitter::{
-    detect_logic, emit_formula, emit_query, emit_sort, emit_term, format_symbol, is_simple_symbol,
+    detect_logic, emit_formula, emit_get_value, emit_query, emit_sort, emit_term, format_symbol,
+    is_simple_symbol,
 };
 pub use validate::{validate_smtlib, ValidationError};
 

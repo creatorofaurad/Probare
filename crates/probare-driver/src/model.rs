@@ -17,6 +17,13 @@ pub enum ModelValue {
     Bool(bool),
     /// Array value with concrete element assignments.
     Array(Vec<ModelValue>),
+    /// Array value represented as default value and explicit store points.
+    MapArray {
+        /// Base/default value of the array.
+        default: Box<ModelValue>,
+        /// Explicit index assignments.
+        stores: BTreeMap<u128, ModelValue>,
+    },
 }
 
 impl ModelValue {
@@ -270,9 +277,58 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
                     }
                 }
             }
+            // Handle (store base idx val)
+            if items.len() == 4 {
+                if let SExpr::Atom(op) = &items[0] {
+                    if op == "store" {
+                        let base_val = parse_value(&items[1])?;
+                        let idx_val = parse_value(&items[2])?;
+                        let val = parse_value(&items[3])?;
+
+                        let idx = match idx_val {
+                            ModelValue::BitVec { value, .. } => value as u128,
+                            _ => {
+                                return Err(ModelParseError::InvalidValue(
+                                    "non-bitvec array index in store".into(),
+                                ))
+                            }
+                        };
+
+                        if let ModelValue::MapArray { default, mut stores } = base_val {
+                            stores.insert(idx, val);
+                            return Ok(ModelValue::MapArray { default, stores });
+                        } else {
+                            return Err(ModelParseError::InvalidValue(
+                                "array store on non-array base".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Handle ((as const (Array ...)) default_val)
+            if items.len() == 2 {
+                if let SExpr::List(as_const_items) = &items[0] {
+                    if as_const_items.len() >= 2 {
+                        if let (SExpr::Atom(as_sym), SExpr::Atom(const_sym)) =
+                            (&as_const_items[0], &as_const_items[1])
+                        {
+                            if as_sym == "as" && const_sym == "const" {
+                                let default_val = parse_value(&items[1])?;
+                                return Ok(ModelValue::MapArray {
+                                    default: Box::new(default_val),
+                                    stores: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             Err(ModelParseError::InvalidValue(format!("{sexpr:?}")))
         }
     }
+
 }
 
 /// Parses an SMT-LIB 2 `(get-value ...)` output response into a [`Model`].
