@@ -149,7 +149,11 @@ fn run_check(args: &[String]) -> ExitCode {
             println!("{}", probare_report::emit_sarif(&report_data, &path_str));
         }
         OutputFormat::Text => {
-            let vac_flag = if report_data.vacuous { " [vacuous]" } else { "" };
+            let vac_flag = if report_data.vacuous {
+                " [vacuous]"
+            } else {
+                ""
+            };
             println!("{}: {}{}", report.outcome.code(), path_str, vac_flag);
             for f in &report.functions {
                 let f_vac = if f.vacuous { " [vacuous]" } else { "" };
@@ -173,9 +177,11 @@ fn run_check(args: &[String]) -> ExitCode {
 
     match report.outcome {
         Outcome::Proved(_) => ExitCode::from(exit::PROVED),
-        Outcome::Refuted => ExitCode::from(exit::REFUTED),
-        Outcome::Unknown(_) => ExitCode::from(exit::UNKNOWN),
-        Outcome::Error(_) => ExitCode::from(exit::ERROR),
+        Outcome::RefutedConfirmed | Outcome::Refuted => ExitCode::from(exit::REFUTED),
+        Outcome::Unknown(_) | Outcome::PossibleViolation => ExitCode::from(exit::UNKNOWN),
+        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => {
+            ExitCode::from(exit::ERROR)
+        }
         _ => ExitCode::from(exit::ERROR),
     }
 }

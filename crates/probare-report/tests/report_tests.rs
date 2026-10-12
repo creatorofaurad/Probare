@@ -99,3 +99,44 @@ fn test_sarif_emission_maps_non_proved_spans() {
     // Proved obligation must not appear in SARIF results
     assert!(!sarif.contains("\"byteOffset\": 5"));
 }
+
+#[test]
+fn test_unsupported_outcome_json_and_sarif_emission() {
+    let report = ReportData {
+        spec_version: "0.1.3-draft".to_string(),
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        outcome: "unsupported".to_string(),
+        reason: Some("inline asm".to_string()),
+        vacuous: false,
+        solvers: vec![],
+        functions: vec![FunctionData {
+            name: "hardware_poll".to_string(),
+            outcome: "unsupported".to_string(),
+            vacuous: false,
+            obligations: vec![ObligationData {
+                id: 1,
+                label: "frontend:unsupported:inline_asm".to_string(),
+                span_start: 42,
+                span_end: 58,
+                outcome: "unsupported".to_string(),
+                reason: Some("inline asm".to_string()),
+                z3_answer: "not_attempted".to_string(),
+                cvc5_answer: "not_attempted".to_string(),
+                replay_result: "not_attempted".to_string(),
+                solver_text: "".to_string(),
+                model_json: None,
+            }],
+        }],
+    };
+
+    let json = emit_json(&report);
+    assert!(json.contains("\"outcome\": \"unsupported\""));
+    assert!(json.contains("\"reason\": \"inline asm\""));
+    assert!(json.contains("\"span\": { \"start\": 42, \"end\": 58 }"));
+
+    let sarif = emit_sarif(&report, "poll.prb");
+    assert!(sarif.contains("\"outcome\": \"unsupported\"") || sarif.contains("unsupported"));
+    assert!(sarif.contains("\"byteOffset\": 42"));
+    assert!(sarif.contains("\"byteLength\": 16"));
+    assert!(sarif.contains("\"level\": \"error\""));
+}

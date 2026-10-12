@@ -201,7 +201,6 @@ pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value>
     }
 }
 
-
 /// Verifies a complete source string end-to-end.
 pub fn verify_source(
     source: &str,
@@ -486,10 +485,10 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
                 format!("{{ {} }}", entries.join(", "))
             });
 
-
             let reason_str = match &ob.outcome {
                 Outcome::Unknown(r) => Some(format!("{r:?}")),
                 Outcome::Error(r) => Some(format!("{r:?}")),
+                Outcome::Unsupported { construct, .. } => Some(construct.clone()),
                 _ => None,
             };
 
@@ -520,6 +519,7 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
     let top_reason = match &report.outcome {
         Outcome::Unknown(r) => Some(format!("{r:?}")),
         Outcome::Error(r) => Some(format!("{r:?}")),
+        Outcome::Unsupported { construct, .. } => Some(construct.clone()),
         _ => None,
     };
 

@@ -20,35 +20,55 @@ const G_U8: &str = "fn g(x: u8) -> u8 { return x; } ";
 
 #[test]
 fn calls_allowed_in_let_return_assignment_and_arguments() {
-    ok(&format!("{G_U8}fn f(a: u8) -> u8 {{ let x: u8 = g(a); return g(x); }}"));
-    ok(&format!("{G_U8}fn f(a: u8) -> u8 {{ let mut x: u8 = 0; x = g(a); return x; }}"));
+    ok(&format!(
+        "{G_U8}fn f(a: u8) -> u8 {{ let x: u8 = g(a); return g(x); }}"
+    ));
+    ok(&format!(
+        "{G_U8}fn f(a: u8) -> u8 {{ let mut x: u8 = 0; x = g(a); return x; }}"
+    ));
     ok(&format!("{G_U8}fn f(a: u8) -> u8 {{ return g(g(a)); }}"));
-    ok(&format!("{G_U8}fn f(a: u8) -> u8 {{ if g(a) > 1 {{ return 1; }} return 0; }}"));
+    ok(&format!(
+        "{G_U8}fn f(a: u8) -> u8 {{ if g(a) > 1 {{ return 1; }} return 0; }}"
+    ));
 }
 
 #[test]
 fn calls_allowed_on_the_right_of_short_circuit_operators() {
-    ok(&format!("{G_BOOL}fn f(a: bool) -> bool {{ return a && g(a); }}"));
-    ok(&format!("{G_BOOL}fn f(a: bool) -> bool {{ return a || g(a); }}"));
+    ok(&format!(
+        "{G_BOOL}fn f(a: bool) -> bool {{ return a && g(a); }}"
+    ));
+    ok(&format!(
+        "{G_BOOL}fn f(a: bool) -> bool {{ return a || g(a); }}"
+    ));
 }
 
 // ---- Calls are rejected where hoisting would change meaning ------------
 
 #[test]
 fn calls_rejected_in_while_conditions() {
-    bad(&format!("{G_U8}fn f(n: u8) {{ while g(n) > 0 decreases n; {{ }} }}"));
+    bad(&format!(
+        "{G_U8}fn f(n: u8) {{ while g(n) > 0 decreases n; {{ }} }}"
+    ));
 }
 
 #[test]
 fn calls_rejected_in_loop_measures_and_invariants() {
-    bad(&format!("{G_U8}fn f(n: u8) {{ while n > 0 decreases g(n); {{ }} }}"));
-    bad(&format!("{G_U8}fn f(n: u8) {{ while n > 0 invariant g(n) == n; decreases n; {{ }} }}"));
+    bad(&format!(
+        "{G_U8}fn f(n: u8) {{ while n > 0 decreases g(n); {{ }} }}"
+    ));
+    bad(&format!(
+        "{G_U8}fn f(n: u8) {{ while n > 0 invariant g(n) == n; decreases n; {{ }} }}"
+    ));
 }
 
 #[test]
 fn calls_rejected_in_specifications() {
-    bad(&format!("{G_U8}fn f(a: u8) -> u8 requires g(a) == a; {{ return a; }}"));
-    bad(&format!("{G_U8}fn f(a: u8) -> u8 ensures result == g(a); {{ return a; }}"));
+    bad(&format!(
+        "{G_U8}fn f(a: u8) -> u8 requires g(a) == a; {{ return a; }}"
+    ));
+    bad(&format!(
+        "{G_U8}fn f(a: u8) -> u8 ensures result == g(a); {{ return a; }}"
+    ));
     bad(&format!("{G_U8}fn f(a: u8) {{ assert g(a) == a; }}"));
 }
 
