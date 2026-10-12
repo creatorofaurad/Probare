@@ -7,8 +7,10 @@ use std::process::Command;
 use std::sync::Mutex;
 
 /// Known-good list of approved solver versions as (solver_name, version_substring).
-/// Currently empty: Charles will add approved versions himself.
-pub const APPROVED_SOLVER_VERSIONS: &[(&str, &str)] = &[];
+pub const APPROVED_SOLVER_VERSIONS: &[(&str, &str)] = &[
+    ("z3", "Z3 version 5.1.0 - 64 bit"),
+    ("cvc5", "cvc5 1.4.2 [git 282d5e0 on branch HEAD]"),
+];
 
 /// Checks if a given solver and version string matches the approved manifest.
 pub fn is_version_approved(solver_name: &str, version_output: &str) -> bool {
