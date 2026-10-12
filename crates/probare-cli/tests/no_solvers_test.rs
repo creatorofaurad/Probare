@@ -6,6 +6,40 @@
 
 use probare_cli::{verify_source, PipelineConfig};
 
+use std::sync::Mutex;
+
+static PATH_MUTEX: Mutex<()> = Mutex::new(());
+
+struct TempEnvPath {
+    orig: Option<std::ffi::OsString>,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl TempEnvPath {
+    fn new_empty() -> Self {
+        let guard = match PATH_MUTEX.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let orig = std::env::var_os("PATH");
+        std::env::set_var("PATH", "");
+        Self {
+            orig,
+            _guard: guard,
+        }
+    }
+}
+
+impl Drop for TempEnvPath {
+    fn drop(&mut self) {
+        if let Some(ref orig) = self.orig {
+            std::env::set_var("PATH", orig);
+        } else {
+            std::env::remove_var("PATH");
+        }
+    }
+}
+
 const NEEDLE_SRC: &str = r#"
 fn f(a: u64) -> u64 {
     if a == 123456789012345 { return 1 / (a - a); }
@@ -21,6 +55,7 @@ fn f(a: u64) -> u64 {
 
 #[test]
 fn test_no_solvers_all_three_conformance_cases_return_non_proved() {
+    let _path_guard = TempEnvPath::new_empty();
     let config = PipelineConfig::default();
 
     let conf_cases = [
@@ -51,9 +86,10 @@ fn test_no_solvers_all_three_conformance_cases_return_non_proved() {
             "FATAL SOUNDNESS VIOLATION: {path} was reported as Proved without solvers installed! Outcome: {:?}",
             report.outcome
         );
-        assert!(
-            matches!(report.outcome, probare_verdict::Outcome::Unknown(_)),
-            "expected Unknown without solvers, got: {:?}",
+        assert_eq!(
+            report.outcome,
+            probare_verdict::Outcome::Error(probare_verdict::ErrorReason::SolverUnavailable),
+            "expected Error(SolverUnavailable) without solvers, got: {:?}",
             report.outcome
         );
     }
@@ -61,6 +97,7 @@ fn test_no_solvers_all_three_conformance_cases_return_non_proved() {
 
 #[test]
 fn test_no_solvers_needle_program_returns_non_proved() {
+    let _path_guard = TempEnvPath::new_empty();
     let config = PipelineConfig::default();
     let report = match verify_source(NEEDLE_SRC, &config) {
         Ok(r) => r,
@@ -72,15 +109,17 @@ fn test_no_solvers_needle_program_returns_non_proved() {
         "FATAL SOUNDNESS VIOLATION: needle program with division by zero was reported as Proved! Outcome: {:?}",
         report.outcome
     );
-    assert!(
-        matches!(report.outcome, probare_verdict::Outcome::Unknown(_)),
-        "needle program expected Unknown without solvers, got: {:?}",
+    assert_eq!(
+        report.outcome,
+        probare_verdict::Outcome::Error(probare_verdict::ErrorReason::SolverUnavailable),
+        "needle program expected Error(SolverUnavailable) without solvers, got: {:?}",
         report.outcome
     );
 }
 
 #[test]
 fn test_no_solvers_add_u64_returns_non_proved() {
+    let _path_guard = TempEnvPath::new_empty();
     let config = PipelineConfig::default();
     let report = match verify_source(ADD_U64_SRC, &config) {
         Ok(r) => r,
@@ -92,9 +131,10 @@ fn test_no_solvers_add_u64_returns_non_proved() {
         "FATAL SOUNDNESS VIOLATION: add_u64 program was reported as Proved without solvers! Outcome: {:?}",
         report.outcome
     );
-    assert!(
-        matches!(report.outcome, probare_verdict::Outcome::Unknown(_)),
-        "add_u64 program expected Unknown without solvers, got: {:?}",
+    assert_eq!(
+        report.outcome,
+        probare_verdict::Outcome::Error(probare_verdict::ErrorReason::SolverUnavailable),
+        "add_u64 program expected Error(SolverUnavailable) without solvers, got: {:?}",
         report.outcome
     );
 }

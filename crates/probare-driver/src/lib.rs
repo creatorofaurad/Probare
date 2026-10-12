@@ -9,7 +9,9 @@ pub mod parse;
 /// Process runner with timeout and process group management.
 pub mod runner;
 
-pub use manifest::{get_solver_version_info, is_version_approved, APPROVED_SOLVER_VERSIONS};
+pub use manifest::{
+    get_solver_version_info, is_version_approved, is_version_approved_in, APPROVED_SOLVER_VERSIONS,
+};
 pub use model::{parse_model, Model, ModelParseError, ModelValue};
 pub use parse::{parse_answer, SolverAnswer};
 pub use runner::{is_available, run_solver, SolverConfig, SolverKind, MAX_OUTPUT_BYTES};

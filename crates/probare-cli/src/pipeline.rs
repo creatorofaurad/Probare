@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use probare_core::{ReplayResult as CoreReplayResult, SolverResult as CoreSolverResult};
+use probare_core::ReplayResult as CoreReplayResult;
 use probare_driver::{is_available, run_solver, Model, ModelValue, SolverAnswer, SolverConfig};
 use probare_interp::{replay_fn_with_fuel, Env, ReplayOutcome, Value, DEFAULT_REPLAY_FUEL};
 use probare_ir::Formula;
@@ -159,6 +159,9 @@ pub fn driver_to_verdict_answer(ans: &SolverAnswer) -> probare_verdict::SolverAn
         SolverAnswer::Timeout => probare_verdict::SolverAnswer::Timeout,
         SolverAnswer::Crash => probare_verdict::SolverAnswer::Crash,
         SolverAnswer::Malformed => probare_verdict::SolverAnswer::Malformed,
+        SolverAnswer::Missing | SolverAnswer::UnapprovedVersion => {
+            probare_verdict::SolverAnswer::Crash
+        }
     }
 }
 
@@ -299,13 +302,13 @@ pub fn verify_function(
                 let z3_res = if is_available("z3") {
                     run_solver(&z3_cfg, &phase1_query).unwrap_or(SolverAnswer::Crash)
                 } else {
-                    SolverAnswer::Unknown
+                    SolverAnswer::Missing
                 };
 
                 let cvc5_res = if is_available("cvc5") {
                     run_solver(&cvc5_cfg, &phase1_query).unwrap_or(SolverAnswer::Crash)
                 } else {
-                    SolverAnswer::Unknown
+                    SolverAnswer::Missing
                 };
 
                 (z3_res, cvc5_res)
@@ -343,16 +346,11 @@ pub fn verify_function(
         let z3_verdict = driver_to_verdict_answer(&z3_ans);
         let cvc5_verdict = driver_to_verdict_answer(&cvc5_ans);
 
-        // Model extraction: check either solver for a counter-model
-        let candidate_model = match (&z3_ans, &cvc5_ans) {
-            (SolverAnswer::Sat(m), _) => Some(m.clone()),
-            (_, SolverAnswer::Sat(m)) => Some(m.clone()),
-            _ => None,
-        };
+        let z3_core = z3_ans.to_core();
+        let cvc5_core = cvc5_ans.to_core();
 
-        // Model replay in the reference interpreter
-        let replay_result = if let Some(ref model) = candidate_model {
-            // An empty sat model must not become a usable model: treat as NotAttempted.
+        // Helper to replay a model in the interpreter
+        let run_replay = |model: &Model| -> ReplayResult {
             if model.bindings.is_empty() {
                 ReplayResult::NotAttempted
             } else {
@@ -388,24 +386,57 @@ pub fn verify_function(
                     }
                 }
             }
+        };
+
+        // Replay z3 model if sat
+        let (rep_z3_core, rep_z3_legacy) = if let SolverAnswer::Sat(ref m) = z3_ans {
+            let res = run_replay(m);
+            let core_res = match res {
+                ReplayResult::ConfirmedViolation => CoreReplayResult::Confirmed,
+                _ => CoreReplayResult::NotConfirmed,
+            };
+            (Some(core_res), res)
         } else {
-            ReplayResult::NotAttempted
+            (None, ReplayResult::NotAttempted)
         };
 
-        let evidence = Evidence {
-            z3: z3_verdict,
-            cvc5: cvc5_verdict,
-            replay: replay_result,
+        // Replay cvc5 model if sat
+        let (rep_cvc5_core, rep_cvc5_legacy) = if let SolverAnswer::Sat(ref m) = cvc5_ans {
+            let res = run_replay(m);
+            let core_res = match res {
+                ReplayResult::ConfirmedViolation => CoreReplayResult::Confirmed,
+                _ => CoreReplayResult::NotConfirmed,
+            };
+            (Some(core_res), res)
+        } else {
+            (None, ReplayResult::NotAttempted)
         };
 
-        let outcome = combine(&evidence);
+        let outcome = combine_dual_solver(&z3_core, &cvc5_core, rep_z3_core, rep_cvc5_core);
         ob_outcomes.push(outcome.clone());
+
+        // Model extraction for report
+        let candidate_model = match (&z3_ans, &cvc5_ans) {
+            (SolverAnswer::Sat(m), _) => Some(m.clone()),
+            (_, SolverAnswer::Sat(m)) => Some(m.clone()),
+            _ => None,
+        };
+
+        let display_replay = match (rep_z3_legacy, rep_cvc5_legacy) {
+            (ReplayResult::ConfirmedViolation, _) | (_, ReplayResult::ConfirmedViolation) => {
+                ReplayResult::ConfirmedViolation
+            }
+            (ReplayResult::NotReproduced, _) | (_, ReplayResult::NotReproduced) => {
+                ReplayResult::NotReproduced
+            }
+            _ => ReplayResult::NotAttempted,
+        };
 
         ob_results.push(ObligationResult {
             obligation,
             z3_answer: z3_verdict,
             cvc5_answer: cvc5_verdict,
-            replay_result,
+            replay_result: display_replay,
             outcome,
             model: candidate_model,
             smt_query: final_smt_query,
@@ -493,6 +524,13 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
                 _ => None,
             };
 
+            let unsound_suspected = match &ob.outcome {
+                Outcome::RefutedConfirmed {
+                    solver_unsound_suspected,
+                } => *solver_unsound_suspected,
+                _ => false,
+            };
+
             ob_data.push(ObligationData {
                 id: ob.obligation.id.0 as usize,
                 label: ob.obligation.label.clone(),
@@ -505,6 +543,7 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
                 replay_result: format!("{:?}", ob.replay_result).to_lowercase(),
                 solver_text: ob.smt_query.clone(),
                 model_json,
+                solver_unsound_suspected: unsound_suspected,
             });
         }
         func_data.push(FunctionData {

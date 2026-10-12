@@ -43,7 +43,11 @@ fn assert_mutant_rejected(case: &MutantCase) {
             assert!(
                 matches!(
                     report.outcome,
-                    Outcome::Refuted | Outcome::Unknown(_) | Outcome::Error(_)
+                    Outcome::RefutedConfirmed { .. }
+                        | Outcome::Refuted
+                        | Outcome::PossibleViolation
+                        | Outcome::Unknown(_)
+                        | Outcome::Error(_)
                 ),
                 "Mutant '{}' [{}] produced unexpected outcome: {:?}",
                 case.name,

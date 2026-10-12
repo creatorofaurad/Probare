@@ -12,14 +12,23 @@ pub const APPROVED_SOLVER_VERSIONS: &[(&str, &str)] = &[
     ("cvc5", "cvc5 1.4.2 [git 282d5e0 on branch HEAD]"),
 ];
 
-/// Checks if a given solver and version string matches the approved manifest.
-pub fn is_version_approved(solver_name: &str, version_output: &str) -> bool {
-    for (name, ver) in APPROVED_SOLVER_VERSIONS {
+/// Checks if a given solver and version string matches an arbitrary approved list.
+pub fn is_version_approved_in(
+    approved_list: &[(&str, &str)],
+    solver_name: &str,
+    version_output: &str,
+) -> bool {
+    for (name, ver) in approved_list {
         if *name == solver_name && version_output.contains(ver) {
             return true;
         }
     }
     false
+}
+
+/// Checks if a given solver and version string matches the approved manifest.
+pub fn is_version_approved(solver_name: &str, version_output: &str) -> bool {
+    is_version_approved_in(APPROVED_SOLVER_VERSIONS, solver_name, version_output)
 }
 
 type CachedVersionInfo = (Option<String>, bool);

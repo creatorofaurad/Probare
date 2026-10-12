@@ -28,7 +28,7 @@ pub fn emit_sarif(report: &ReportData, artifact_uri: &str) -> String {
         for ob in &func.obligations {
             if ob.outcome != "proved" {
                 let level = match ob.outcome.as_str() {
-                    "refuted" | "error" | "unsupported" => "error",
+                    "refuted" | "error" | "unsupported" | "solver_disagreement" => "error",
                     _ => "warning",
                 };
 

@@ -89,8 +89,10 @@ fn test_conformance_002_add_unguarded_refutes_on_overflow_counterexample() {
     let report = require_ok(verify_source(CASE_002_ADD_UNGUARDED, &config));
     assert_eq!(
         report.outcome,
-        Outcome::Refuted,
-        "expected Refuted for add_unguarded overflow counterexample, got {:?}",
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: false
+        },
+        "expected RefutedConfirmed for add_unguarded overflow counterexample, got {:?}",
         report.outcome
     );
 }
@@ -117,8 +119,10 @@ fn test_conformance_003_abs_refutes_on_i8_min_counterexample() {
     let report = require_ok(verify_source(CASE_003_ABS, &config));
     assert_eq!(
         report.outcome,
-        Outcome::Refuted,
-        "expected Refuted for abs on x=-128, got {:?}",
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: false
+        },
+        "expected RefutedConfirmed for abs on x=-128, got {:?}",
         report.outcome
     );
 }
@@ -152,8 +156,8 @@ fn test_model_violating_precondition_yields_unknown_model_not_reproducible() {
     let report = require_ok(verify_source(CASE_001_ADD_GUARDED, &config));
     assert_eq!(
         report.outcome,
-        Outcome::Unknown(UnknownReason::ModelNotReproducible),
-        "expected Unknown(ModelNotReproducible) when model violates requires, got {:?}",
+        Outcome::PossibleViolation,
+        "expected PossibleViolation when model violates requires, got {:?}",
         report.outcome
     );
 }
@@ -171,8 +175,8 @@ fn test_solver_unknown_yields_unknown() {
     let report = require_ok(verify_source(CASE_001_ADD_GUARDED, &config));
     assert_eq!(
         report.outcome,
-        Outcome::Unknown(UnknownReason::SolverUnknown),
-        "expected Unknown(SolverUnknown) when one solver gives unknown, got {:?}",
+        Outcome::Unknown(UnknownReason::NoConsensus),
+        "expected Unknown(NoConsensus) when one solver gives unknown, got {:?}",
         report.outcome
     );
 }
@@ -205,10 +209,18 @@ fn loop_counter(n: u8) -> u8 {
     let report = require_ok(verify_source(source, &config));
     assert_eq!(
         report.outcome,
-        Outcome::Unknown(UnknownReason::ModelNotReproducible),
-        "expected Unknown(ModelNotReproducible) when replay exhausts fuel, got {:?}",
+        Outcome::PossibleViolation,
+        "expected PossibleViolation when replay exhausts fuel, got {:?}",
         report.outcome
     );
+    for f in &report.functions {
+        for ob in &f.obligations {
+            assert_eq!(
+                ob.replay_result,
+                probare_verdict::ReplayResult::NotReproduced
+            );
+        }
+    }
 }
 
 #[test]
@@ -239,13 +251,13 @@ fn bad_decreases(n: u8) -> u8 {
     // Finding 1 / Task 2a: DecreasesViolated MUST map to NotReproduced (never ConfirmedViolation / Refuted)
     assert_eq!(
         report.outcome,
-        Outcome::Unknown(UnknownReason::ModelNotReproducible),
-        "expected Unknown(ModelNotReproducible) on decreases violation, got {:?}",
+        Outcome::PossibleViolation,
+        "expected PossibleViolation on decreases violation, got {:?}",
         report.outcome
     );
     for f in &report.functions {
         for ob in &f.obligations {
-            if ob.outcome == Outcome::Unknown(UnknownReason::ModelNotReproducible) {
+            if ob.outcome == Outcome::PossibleViolation {
                 assert_eq!(
                     ob.replay_result,
                     probare_verdict::ReplayResult::NotReproduced
@@ -280,11 +292,11 @@ fn binary_add(a: u8, b: u8) -> u8 {
     };
 
     let report = require_ok(verify_source(source, &config));
-    // Task 2b: missing parameter -> ReplayResult::NotAttempted -> Outcome::Unknown
+    // Task 2b: missing parameter -> ReplayResult::NotAttempted -> Outcome::PossibleViolation
     assert_eq!(
         report.outcome,
-        Outcome::Unknown(UnknownReason::ModelNotReproducible),
-        "expected Unknown when parameter missing from model, got {:?}",
+        Outcome::PossibleViolation,
+        "expected PossibleViolation when parameter missing from model, got {:?}",
         report.outcome
     );
     for f in &report.functions {
@@ -322,10 +334,7 @@ fn unary_fn(a: u8) -> u8 {
     };
 
     let report = require_ok(verify_source(source, &config));
-    assert_eq!(
-        report.outcome,
-        Outcome::Unknown(UnknownReason::ModelNotReproducible)
-    );
+    assert_eq!(report.outcome, Outcome::PossibleViolation);
     for f in &report.functions {
         for ob in &f.obligations {
             assert_eq!(
@@ -359,8 +368,8 @@ fn simple_ret() -> u8 {
     // Task 2c: empty sat model must not become a usable model: treat as NotAttempted
     assert_eq!(
         report.outcome,
-        Outcome::Unknown(UnknownReason::ModelNotReproducible),
-        "expected Unknown when model is empty, got {:?}",
+        Outcome::PossibleViolation,
+        "expected PossibleViolation when model is empty, got {:?}",
         report.outcome
     );
     for f in &report.functions {
@@ -462,4 +471,149 @@ fn contradictory(x: u8) -> u8
     assert!(data.vacuous, "expected report-level vacuous == true");
     let json = probare_report::emit_json(&data);
     assert!(json.contains("\"vacuous\": true"));
+}
+
+#[test]
+fn test_pipeline_injected_solver_disagreement_unconfirmed_replay() {
+    // Z3 gives Unsat, cvc5 gives Sat with a model that violates the precondition (unconfirmed)
+    // Spec row 3: One Unsat + other Sat (NotConfirmed/None) -> SolverDisagreement
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        // Model violates precondition a <= 100, b <= 100
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        model.insert(
+            "b".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        (SolverAnswer::Unsat, SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(CASE_001_ADD_GUARDED, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::SolverDisagreement,
+        "expected SolverDisagreement when one Unsat and one Sat unconfirmed, got {:?}",
+        report.outcome
+    );
+
+    // Verify exit code contract
+    let exit_code = match report.outcome {
+        Outcome::Proved(_) => 0u8,
+        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => 10,
+        Outcome::Unknown(_) | Outcome::PossibleViolation => 11,
+        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => 20,
+        _ => 20,
+    };
+    assert_eq!(
+        exit_code, 20,
+        "SolverDisagreement must yield exit code 20 (ERROR)"
+    );
+}
+
+#[test]
+fn test_pipeline_injected_sat_confirmed_and_missing_yields_solver_unavailable() {
+    // Z3 gives Sat with valid failing input (confirmed on CASE_002_ADD_UNGUARDED),
+    // but cvc5 is Missing.
+    // Spec row 1 (checked FIRST): A or B Missing -> Error(SolverUnavailable)
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        model.insert(
+            "b".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 100,
+            },
+        );
+        (SolverAnswer::Sat(model), SolverAnswer::Missing)
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 10_000,
+    };
+
+    let report = require_ok(verify_source(CASE_002_ADD_UNGUARDED, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::Error(probare_verdict::ErrorReason::SolverUnavailable),
+        "expected Error(SolverUnavailable) when a solver is Missing even if Sat confirmed, got {:?}",
+        report.outcome
+    );
+
+    let exit_code = match report.outcome {
+        Outcome::Proved(_) => 0u8,
+        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => 10,
+        Outcome::Unknown(_) | Outcome::PossibleViolation => 11,
+        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => 20,
+        _ => 20,
+    };
+    assert_eq!(
+        exit_code, 20,
+        "Error(SolverUnavailable) must yield exit code 20 (ERROR)"
+    );
+}
+
+#[test]
+fn test_pipeline_injected_refuted_confirmed_exit_code() {
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        model.insert(
+            "b".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 100,
+            },
+        );
+        (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 10_000,
+    };
+
+    let report = require_ok(verify_source(CASE_002_ADD_UNGUARDED, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: false
+        }
+    );
+
+    let exit_code = match report.outcome {
+        Outcome::Proved(_) => 0u8,
+        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => 10,
+        Outcome::Unknown(_) | Outcome::PossibleViolation => 11,
+        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => 20,
+        _ => 20,
+    };
+    assert_eq!(
+        exit_code, 10,
+        "RefutedConfirmed must yield exit code 10 (REFUTED)"
+    );
 }

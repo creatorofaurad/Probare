@@ -214,13 +214,34 @@ fn test_real_cvc5_if_installed() {
 
 #[test]
 fn test_manifest_empty_refuses_unknown_versions() {
-    // Arbitrary unapproved versions must be refused by the approved manifest
+    // 1. An empty allowlist fixture must refuse every solver version
+    let empty_allowlist: &[(&str, &str)] = &[];
+    assert!(!probare_driver::is_version_approved_in(
+        empty_allowlist,
+        "z3",
+        "Z3 version 5.1.0 - 64 bit"
+    ));
+    assert!(!probare_driver::is_version_approved_in(
+        empty_allowlist,
+        "cvc5",
+        "cvc5 1.4.2 [git 282d5e0 on branch HEAD]"
+    ));
+    assert!(!probare_driver::is_version_approved_in(
+        empty_allowlist,
+        "z3",
+        "Z3 version 4.12.2"
+    ));
+
+    // 2. Arbitrary unapproved versions must be refused by the production approved manifest
     assert!(!probare_driver::is_version_approved(
         "z3",
         "Z3 version 4.12.2"
     ));
     assert!(!probare_driver::is_version_approved("cvc5", "cvc5 1.0.5"));
-    assert!(!probare_driver::is_version_approved("unknown_solver", "1.0.0"));
+    assert!(!probare_driver::is_version_approved(
+        "unknown_solver",
+        "1.0.0"
+    ));
 }
 
 #[test]

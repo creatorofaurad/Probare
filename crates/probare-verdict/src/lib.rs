@@ -191,6 +191,7 @@ impl Outcome {
 /// 5. both `unsat` -> `Proved`
 /// 6. any `sat` without a confirmed replay -> `Unknown(ModelNotReproducible)`
 /// 7. otherwise `Unknown` with the first timeout, crash, or unknown reason
+#[cfg(test)]
 pub fn combine(e: &Evidence) -> Outcome {
     use SolverAnswer as S;
     let (a, b) = (e.z3, e.cvc5);
@@ -744,6 +745,421 @@ mod tests {
         assert_eq!(res, unsupported);
     }
 
+    /// Independent reference implementation copied row-by-row directly from the Task T1 spec.
+    /// Used to verify `combine_dual_solver` without deriving expectations from the implementation.
+    fn spec_reference_combine(
+        a: &probare_core::SolverResult,
+        b: &probare_core::SolverResult,
+        rep_a: Option<probare_core::ReplayResult>,
+        rep_b: Option<probare_core::ReplayResult>,
+    ) -> Outcome {
+        use probare_core::ReplayResult as RR;
+        use probare_core::SolverResult as SR;
+
+        // 1 Missing/UnapprovedVersion in A or B -> Error(SolverUnavailable), checked FIRST,
+        //   even if the other solver returned Sat and replay Confirmed.
+        if matches!(a, SR::Missing | SR::UnapprovedVersion)
+            || matches!(b, SR::Missing | SR::UnapprovedVersion)
+        {
+            return Outcome::Error(ErrorReason::SolverUnavailable);
+        }
+
+        // 2 both Unsat -> Proved
+        if matches!(a, SR::Unsat) && matches!(b, SR::Unsat) {
+            return Outcome::Proved(ProvedToken { _private: () });
+        }
+
+        // 3 one Unsat + other Sat:
+        //   Confirmed          -> RefutedConfirmed { solver_unsound_suspected: true }
+        //   NotConfirmed / None -> SolverDisagreement
+        if matches!(a, SR::Unsat) && matches!(b, SR::Sat(_)) {
+            return match rep_b {
+                Some(RR::Confirmed) => Outcome::RefutedConfirmed {
+                    solver_unsound_suspected: true,
+                },
+                Some(RR::NotConfirmed) | None => Outcome::SolverDisagreement,
+            };
+        }
+        if matches!(a, SR::Sat(_)) && matches!(b, SR::Unsat) {
+            return match rep_a {
+                Some(RR::Confirmed) => Outcome::RefutedConfirmed {
+                    solver_unsound_suspected: true,
+                },
+                Some(RR::NotConfirmed) | None => Outcome::SolverDisagreement,
+            };
+        }
+
+        // 4 any Sat otherwise:
+        //   any Confirmed      -> RefutedConfirmed { solver_unsound_suspected: false }
+        //   else               -> PossibleViolation
+        let has_sat_a = matches!(a, SR::Sat(_));
+        let has_sat_b = matches!(b, SR::Sat(_));
+        if has_sat_a || has_sat_b {
+            let conf_a = has_sat_a && rep_a == Some(RR::Confirmed);
+            let conf_b = has_sat_b && rep_b == Some(RR::Confirmed);
+            return if conf_a || conf_b {
+                Outcome::RefutedConfirmed {
+                    solver_unsound_suspected: false,
+                }
+            } else {
+                Outcome::PossibleViolation
+            };
+        }
+
+        // 5 one Unsat + other Unknown/Timeout -> Unknown(NoConsensus)
+        if (matches!(a, SR::Unsat) && matches!(b, SR::Unknown | SR::Timeout))
+            || (matches!(b, SR::Unsat) && matches!(a, SR::Unknown | SR::Timeout))
+        {
+            return Outcome::Unknown(UnknownReason::NoConsensus);
+        }
+
+        // 6 one Unsat + other Crash/Malformed -> Error(SolverCrash or MalformedSolverOutput)
+        if matches!(a, SR::Unsat) && matches!(b, SR::Crash)
+            || matches!(b, SR::Unsat) && matches!(a, SR::Crash)
+        {
+            return Outcome::Error(ErrorReason::SolverCrash);
+        }
+        if matches!(a, SR::Unsat) && matches!(b, SR::Malformed)
+            || matches!(b, SR::Unsat) && matches!(a, SR::Malformed)
+        {
+            return Outcome::Error(ErrorReason::MalformedSolverOutput);
+        }
+
+        // 7 both in {Unknown,Timeout} -> Unknown (SolverTimeout if either timed out, else SolverUnknown)
+        if matches!(a, SR::Unknown | SR::Timeout) && matches!(b, SR::Unknown | SR::Timeout) {
+            return if matches!(a, SR::Timeout) || matches!(b, SR::Timeout) {
+                Outcome::Unknown(UnknownReason::SolverTimeout)
+            } else {
+                Outcome::Unknown(UnknownReason::SolverUnknown)
+            };
+        }
+
+        // 8 anything else -> Error(Internal)
+        Outcome::Error(ErrorReason::Internal)
+    }
+
+    #[test]
+    fn test_t1_explicit_named_cases() {
+        use probare_core::{OpaqueModel, ReplayResult as RR, SolverResult as SR};
+
+        // Explicit test 1: Unsat + Sat(None) = SolverDisagreement
+        assert_eq!(
+            combine_dual_solver(&SR::Unsat, &SR::Sat(OpaqueModel::default()), None, None),
+            Outcome::SolverDisagreement
+        );
+        assert_eq!(
+            combine_dual_solver(&SR::Sat(OpaqueModel::default()), &SR::Unsat, None, None),
+            Outcome::SolverDisagreement
+        );
+
+        // Explicit test 2: Unsat + Missing = Error(SolverUnavailable)
+        assert_eq!(
+            combine_dual_solver(&SR::Unsat, &SR::Missing, None, None),
+            Outcome::Error(ErrorReason::SolverUnavailable)
+        );
+        assert_eq!(
+            combine_dual_solver(&SR::Missing, &SR::Unsat, None, None),
+            Outcome::Error(ErrorReason::SolverUnavailable)
+        );
+
+        // Explicit test 3: Sat(Confirmed) + Missing = Error(SolverUnavailable)
+        assert_eq!(
+            combine_dual_solver(
+                &SR::Sat(OpaqueModel::default()),
+                &SR::Missing,
+                Some(RR::Confirmed),
+                None
+            ),
+            Outcome::Error(ErrorReason::SolverUnavailable)
+        );
+        assert_eq!(
+            combine_dual_solver(
+                &SR::Missing,
+                &SR::Sat(OpaqueModel::default()),
+                None,
+                Some(RR::Confirmed)
+            ),
+            Outcome::Error(ErrorReason::SolverUnavailable)
+        );
+
+        // Explicit test 4: Timeout + Timeout = Unknown(SolverTimeout)
+        assert_eq!(
+            combine_dual_solver(&SR::Timeout, &SR::Timeout, None, None),
+            Outcome::Unknown(UnknownReason::SolverTimeout)
+        );
+
+        // Explicit test 5: Unsat + Crash = Error(SolverCrash)
+        assert_eq!(
+            combine_dual_solver(&SR::Unsat, &SR::Crash, None, None),
+            Outcome::Error(ErrorReason::SolverCrash)
+        );
+        assert_eq!(
+            combine_dual_solver(&SR::Crash, &SR::Unsat, None, None),
+            Outcome::Error(ErrorReason::SolverCrash)
+        );
+
+        // Explicit test 6: Unsat + Malformed = Error(MalformedSolverOutput)
+        assert_eq!(
+            combine_dual_solver(&SR::Unsat, &SR::Malformed, None, None),
+            Outcome::Error(ErrorReason::MalformedSolverOutput)
+        );
+        assert_eq!(
+            combine_dual_solver(&SR::Malformed, &SR::Unsat, None, None),
+            Outcome::Error(ErrorReason::MalformedSolverOutput)
+        );
+    }
+
+    #[test]
+    fn test_t1_against_independent_reference_spec() {
+        use probare_core::{OpaqueModel, ReplayResult as RR, SolverResult as SR};
+
+        let all_solver_results = [
+            SR::Unsat,
+            SR::Sat(OpaqueModel::default()),
+            SR::Unknown,
+            SR::Timeout,
+            SR::Crash,
+            SR::Malformed,
+            SR::Missing,
+            SR::UnapprovedVersion,
+        ];
+
+        let mut total_compared = 0;
+
+        for a in &all_solver_results {
+            for b in &all_solver_results {
+                let is_sat_a = matches!(a, SR::Sat(_));
+                let is_sat_b = matches!(b, SR::Sat(_));
+
+                let reps_a: &[Option<RR>] = if is_sat_a {
+                    &[Some(RR::Confirmed), Some(RR::NotConfirmed), None]
+                } else {
+                    &[None]
+                };
+
+                let reps_b: &[Option<RR>] = if is_sat_b {
+                    &[Some(RR::Confirmed), Some(RR::NotConfirmed), None]
+                } else {
+                    &[None]
+                };
+
+                for rep_a in reps_a {
+                    for rep_b in reps_b {
+                        total_compared += 1;
+                        let actual = combine_dual_solver(a, b, *rep_a, *rep_b);
+                        let reference = spec_reference_combine(a, b, *rep_a, *rep_b);
+                        assert_eq!(
+                            actual, reference,
+                            "Mismatch against independent spec reference for a={a:?} b={b:?} rep_a={rep_a:?} rep_b={rep_b:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert_eq!(total_compared, 100);
+    }
+
+    #[test]
+    fn test_t1_literal_expected_table() {
+        use probare_core::{OpaqueModel, ReplayResult as RR, SolverResult as SR};
+
+        struct ExpectedRow {
+            a: SR,
+            b: SR,
+            rep_a: Option<RR>,
+            rep_b: Option<RR>,
+            expected: Outcome,
+        }
+
+        let m = OpaqueModel::default();
+
+        let table: Vec<ExpectedRow> = vec![
+            // 1. Missing + Unsat -> Error(SolverUnavailable)
+            ExpectedRow {
+                a: SR::Missing,
+                b: SR::Unsat,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Error(ErrorReason::SolverUnavailable),
+            },
+            // 2. Sat(Confirmed) + Missing -> Error(SolverUnavailable) (checked first!)
+            ExpectedRow {
+                a: SR::Sat(m.clone()),
+                b: SR::Missing,
+                rep_a: Some(RR::Confirmed),
+                rep_b: None,
+                expected: Outcome::Error(ErrorReason::SolverUnavailable),
+            },
+            // 3. UnapprovedVersion + Sat(Confirmed) -> Error(SolverUnavailable)
+            ExpectedRow {
+                a: SR::UnapprovedVersion,
+                b: SR::Sat(m.clone()),
+                rep_a: None,
+                rep_b: Some(RR::Confirmed),
+                expected: Outcome::Error(ErrorReason::SolverUnavailable),
+            },
+            // 4. Unsat + Unsat -> Proved
+            ExpectedRow {
+                a: SR::Unsat,
+                b: SR::Unsat,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Proved(ProvedToken { _private: () }),
+            },
+            // 5. Unsat + Sat(Confirmed) -> RefutedConfirmed { solver_unsound_suspected: true }
+            ExpectedRow {
+                a: SR::Unsat,
+                b: SR::Sat(m.clone()),
+                rep_a: None,
+                rep_b: Some(RR::Confirmed),
+                expected: Outcome::RefutedConfirmed {
+                    solver_unsound_suspected: true,
+                },
+            },
+            // 6. Sat(Confirmed) + Unsat -> RefutedConfirmed { solver_unsound_suspected: true }
+            ExpectedRow {
+                a: SR::Sat(m.clone()),
+                b: SR::Unsat,
+                rep_a: Some(RR::Confirmed),
+                rep_b: None,
+                expected: Outcome::RefutedConfirmed {
+                    solver_unsound_suspected: true,
+                },
+            },
+            // 7. Unsat + Sat(NotConfirmed) -> SolverDisagreement
+            ExpectedRow {
+                a: SR::Unsat,
+                b: SR::Sat(m.clone()),
+                rep_a: None,
+                rep_b: Some(RR::NotConfirmed),
+                expected: Outcome::SolverDisagreement,
+            },
+            // 8. Sat(None) + Unsat -> SolverDisagreement
+            ExpectedRow {
+                a: SR::Sat(m.clone()),
+                b: SR::Unsat,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::SolverDisagreement,
+            },
+            // 9. Sat(Confirmed) + Sat(NotConfirmed) -> RefutedConfirmed { solver_unsound_suspected: false }
+            ExpectedRow {
+                a: SR::Sat(m.clone()),
+                b: SR::Sat(m.clone()),
+                rep_a: Some(RR::Confirmed),
+                rep_b: Some(RR::NotConfirmed),
+                expected: Outcome::RefutedConfirmed {
+                    solver_unsound_suspected: false,
+                },
+            },
+            // 10. Sat(Confirmed) + Unknown -> RefutedConfirmed { solver_unsound_suspected: false }
+            ExpectedRow {
+                a: SR::Sat(m.clone()),
+                b: SR::Unknown,
+                rep_a: Some(RR::Confirmed),
+                rep_b: None,
+                expected: Outcome::RefutedConfirmed {
+                    solver_unsound_suspected: false,
+                },
+            },
+            // 11. Sat(NotConfirmed) + Timeout -> PossibleViolation
+            ExpectedRow {
+                a: SR::Sat(m.clone()),
+                b: SR::Timeout,
+                rep_a: Some(RR::NotConfirmed),
+                rep_b: None,
+                expected: Outcome::PossibleViolation,
+            },
+            // 12. Sat(None) + Sat(None) -> PossibleViolation
+            ExpectedRow {
+                a: SR::Sat(m.clone()),
+                b: SR::Sat(m.clone()),
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::PossibleViolation,
+            },
+            // 13. Unsat + Unknown -> Unknown(NoConsensus)
+            ExpectedRow {
+                a: SR::Unsat,
+                b: SR::Unknown,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Unknown(UnknownReason::NoConsensus),
+            },
+            // 14. Timeout + Unsat -> Unknown(NoConsensus)
+            ExpectedRow {
+                a: SR::Timeout,
+                b: SR::Unsat,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Unknown(UnknownReason::NoConsensus),
+            },
+            // 15. Unsat + Crash -> Error(SolverCrash)
+            ExpectedRow {
+                a: SR::Unsat,
+                b: SR::Crash,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Error(ErrorReason::SolverCrash),
+            },
+            // 16. Malformed + Unsat -> Error(MalformedSolverOutput)
+            ExpectedRow {
+                a: SR::Malformed,
+                b: SR::Unsat,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Error(ErrorReason::MalformedSolverOutput),
+            },
+            // 17. Unknown + Timeout -> Unknown(SolverTimeout)
+            ExpectedRow {
+                a: SR::Unknown,
+                b: SR::Timeout,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Unknown(UnknownReason::SolverTimeout),
+            },
+            // 18. Timeout + Timeout -> Unknown(SolverTimeout)
+            ExpectedRow {
+                a: SR::Timeout,
+                b: SR::Timeout,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Unknown(UnknownReason::SolverTimeout),
+            },
+            // 19. Unknown + Unknown -> Unknown(SolverUnknown)
+            ExpectedRow {
+                a: SR::Unknown,
+                b: SR::Unknown,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Unknown(UnknownReason::SolverUnknown),
+            },
+            // 20. Crash + Timeout -> Error(Internal)
+            ExpectedRow {
+                a: SR::Crash,
+                b: SR::Timeout,
+                rep_a: None,
+                rep_b: None,
+                expected: Outcome::Error(ErrorReason::Internal),
+            },
+        ];
+
+        for (idx, row) in table.iter().enumerate() {
+            let actual = combine_dual_solver(&row.a, &row.b, row.rep_a, row.rep_b);
+            assert_eq!(
+                actual,
+                row.expected,
+                "Literal expected table row {} failed: a={:?} b={:?} rep_a={:?} rep_b={:?}",
+                idx + 1,
+                row.a,
+                row.b,
+                row.rep_a,
+                row.rep_b
+            );
+        }
+    }
+
     #[test]
     fn test_t1_dual_solver_table_cases() {
         use probare_core::{OpaqueModel, ReplayResult as RR, SolverResult as SR};
@@ -1069,11 +1485,10 @@ mod tests {
         );
         assert_eq!(total_pairs, 64);
         assert_eq!(sat_pairs, 15); // 8*8 - 7*7 = 15 pairs containing at least one Sat
-        // 49 non-sat pairs (1 eval each = 49)
-        // 14 single-sat pairs (3 evals each = 42)
-        // 1 both-sat pair (9 evals = 9)
-        // Total evaluations: 49 + 42 + 9 = 100
+                                   // 49 non-sat pairs (1 eval each = 49)
+                                   // 14 single-sat pairs (3 evals each = 42)
+                                   // 1 both-sat pair (9 evals = 9)
+                                   // Total evaluations: 49 + 42 + 9 = 100
         assert_eq!(total_evaluations, 100);
     }
 }
-

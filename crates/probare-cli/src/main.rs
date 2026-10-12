@@ -177,7 +177,7 @@ fn run_check(args: &[String]) -> ExitCode {
 
     match report.outcome {
         Outcome::Proved(_) => ExitCode::from(exit::PROVED),
-        Outcome::RefutedConfirmed | Outcome::Refuted => ExitCode::from(exit::REFUTED),
+        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => ExitCode::from(exit::REFUTED),
         Outcome::Unknown(_) | Outcome::PossibleViolation => ExitCode::from(exit::UNKNOWN),
         Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => {
             ExitCode::from(exit::ERROR)

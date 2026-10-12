@@ -49,6 +49,123 @@ fn test_json_emission_and_schema_version() {
 }
 
 #[test]
+fn test_json_and_sarif_refuted_confirmed_flags() {
+    // 1. RefutedConfirmed with solver_unsound_suspected: true
+    let report_true = ReportData {
+        spec_version: "0.1.3-draft".to_string(),
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        outcome: "refuted".to_string(),
+        reason: None,
+        vacuous: false,
+        solvers: vec![],
+        functions: vec![FunctionData {
+            name: "flag_true_fn".to_string(),
+            outcome: "refuted".to_string(),
+            vacuous: false,
+            obligations: vec![ObligationData {
+                id: 1,
+                label: "wp:call:ensures".to_string(),
+                span_start: 10,
+                span_end: 25,
+                outcome: "refuted".to_string(),
+                reason: Some("disagreement confirmed".to_string()),
+                z3_answer: "sat".to_string(),
+                cvc5_answer: "unsat".to_string(),
+                replay_result: "confirmed_violation".to_string(),
+                solver_text: "".to_string(),
+                model_json: None,
+                solver_unsound_suspected: true,
+            }],
+        }],
+    };
+
+    let json_true = emit_json(&report_true);
+    assert!(json_true.contains("\"solver_unsound_suspected\": true"));
+    assert!(json_true.contains("\"outcome\": \"refuted\""));
+
+    let sarif_true = emit_sarif(&report_true, "test.prb");
+    assert!(sarif_true.contains("\"byteOffset\": 10"));
+    assert!(sarif_true.contains("\"level\": \"error\""));
+
+    // 2. RefutedConfirmed with solver_unsound_suspected: false
+    let report_false = ReportData {
+        spec_version: "0.1.3-draft".to_string(),
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        outcome: "refuted".to_string(),
+        reason: None,
+        vacuous: false,
+        solvers: vec![],
+        functions: vec![FunctionData {
+            name: "flag_false_fn".to_string(),
+            outcome: "refuted".to_string(),
+            vacuous: false,
+            obligations: vec![ObligationData {
+                id: 2,
+                label: "wp:return:overflow".to_string(),
+                span_start: 30,
+                span_end: 45,
+                outcome: "refuted".to_string(),
+                reason: Some("overflow".to_string()),
+                z3_answer: "sat".to_string(),
+                cvc5_answer: "sat".to_string(),
+                replay_result: "confirmed_violation".to_string(),
+                solver_text: "".to_string(),
+                model_json: None,
+                solver_unsound_suspected: false,
+            }],
+        }],
+    };
+
+    let json_false = emit_json(&report_false);
+    assert!(json_false.contains("\"solver_unsound_suspected\": false"));
+    assert!(json_false.contains("\"outcome\": \"refuted\""));
+
+    let sarif_false = emit_sarif(&report_false, "test.prb");
+    assert!(sarif_false.contains("\"byteOffset\": 30"));
+    assert!(sarif_false.contains("\"level\": \"error\""));
+}
+
+#[test]
+fn test_json_and_sarif_solver_disagreement() {
+    let report_disagree = ReportData {
+        spec_version: "0.1.3-draft".to_string(),
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        outcome: "solver_disagreement".to_string(),
+        reason: Some("one unsat, one sat unconfirmed".to_string()),
+        vacuous: false,
+        solvers: vec![],
+        functions: vec![FunctionData {
+            name: "disagree_fn".to_string(),
+            outcome: "solver_disagreement".to_string(),
+            vacuous: false,
+            obligations: vec![ObligationData {
+                id: 1,
+                label: "wp:check".to_string(),
+                span_start: 15,
+                span_end: 35,
+                outcome: "solver_disagreement".to_string(),
+                reason: Some("solver disagreement".to_string()),
+                z3_answer: "sat".to_string(),
+                cvc5_answer: "unsat".to_string(),
+                replay_result: "not_reproduced".to_string(),
+                solver_text: "".to_string(),
+                model_json: None,
+                solver_unsound_suspected: false,
+            }],
+        }],
+    };
+
+    let json = emit_json(&report_disagree);
+    assert!(json.contains("\"outcome\": \"solver_disagreement\""));
+    assert!(json.contains("\"reason\": \"one unsat, one sat unconfirmed\""));
+
+    let sarif = emit_sarif(&report_disagree, "disagree.prb");
+    assert!(sarif.contains("\"byteOffset\": 15"));
+    assert!(sarif.contains("\"byteLength\": 20"));
+    assert!(sarif.contains("\"level\": \"error\""));
+}
+
+#[test]
 fn test_sarif_emission_maps_non_proved_spans() {
     let report = ReportData {
         spec_version: "0.1.3-draft".to_string(),
