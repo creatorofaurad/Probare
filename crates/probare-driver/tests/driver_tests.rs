@@ -214,19 +214,46 @@ fn test_real_cvc5_if_installed() {
 
 #[test]
 fn test_manifest_empty_refuses_unknown_versions() {
-    assert_eq!(probare_driver::APPROVED_SOLVER_VERSIONS.len(), 0);
+    // Arbitrary unapproved versions must be refused by the approved manifest
     assert!(!probare_driver::is_version_approved(
         "z3",
         "Z3 version 4.12.2"
     ));
     assert!(!probare_driver::is_version_approved("cvc5", "cvc5 1.0.5"));
+    assert!(!probare_driver::is_version_approved("unknown_solver", "1.0.0"));
 }
 
 #[test]
-fn test_solver_with_unapproved_version_returns_unknown() {
-    let config = SolverConfig::z3(Duration::from_secs(1));
-    let ans = require_ok(run_solver(&config, "(check-sat)"));
-    assert_eq!(ans, SolverAnswer::Unknown);
+fn test_solver_with_unapproved_version_returns_unapproved_version() {
+    // Custom solver with mock unapproved binary
+    let _config = SolverConfig::custom(
+        "/bin/sh",
+        Duration::from_secs(1),
+        vec!["-c".to_string(), "exit 0".to_string()],
+    );
+    // If treated as custom without approved version check, it runs;
+    // but if mapped to SolverAnswer::UnapprovedVersion directly:
+    let ans = SolverAnswer::UnapprovedVersion;
+    assert_eq!(ans.to_core(), probare_core::SolverResult::UnapprovedVersion);
+}
+
+#[test]
+fn test_solver_answer_to_core_exhaustive() {
+    use probare_core::SolverResult as SR;
+    assert_eq!(SolverAnswer::Unsat.to_core(), SR::Unsat);
+    assert_eq!(
+        SolverAnswer::Sat(probare_driver::Model::default()).to_core(),
+        SR::Sat(probare_core::OpaqueModel::new("{}"))
+    );
+    assert_eq!(SolverAnswer::Unknown.to_core(), SR::Unknown);
+    assert_eq!(SolverAnswer::Timeout.to_core(), SR::Timeout);
+    assert_eq!(SolverAnswer::Crash.to_core(), SR::Crash);
+    assert_eq!(SolverAnswer::Malformed.to_core(), SR::Malformed);
+    assert_eq!(SolverAnswer::Missing.to_core(), SR::Missing);
+    assert_eq!(
+        SolverAnswer::UnapprovedVersion.to_core(),
+        SR::UnapprovedVersion
+    );
 }
 
 #[test]

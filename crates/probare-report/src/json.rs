@@ -143,8 +143,12 @@ fn emit_obligation(out: &mut String, ob: &ObligationData, indent: &str) {
         escape_json(&ob.replay_result)
     ));
     out.push_str(&format!(
-        "{indent}  \"solver_text\": \"{}\"",
+        "{indent}  \"solver_text\": \"{}\",\n",
         escape_json(&ob.solver_text)
+    ));
+    out.push_str(&format!(
+        "{indent}  \"solver_unsound_suspected\": {}",
+        ob.solver_unsound_suspected
     ));
 
     if let Some(ref m) = ob.model_json {

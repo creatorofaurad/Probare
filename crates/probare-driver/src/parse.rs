@@ -17,6 +17,29 @@ pub enum SolverAnswer {
     Crash,
     /// Solver output could not be parsed or model is malformed.
     Malformed,
+    /// Required solver executable is not found.
+    Missing,
+    /// Solver version does not match the approved manifest.
+    UnapprovedVersion,
+}
+
+impl SolverAnswer {
+    /// Converts this driver SolverAnswer into the canonical `probare_core::SolverResult`.
+    pub fn to_core(&self) -> probare_core::SolverResult {
+        match self {
+            Self::Unsat => probare_core::SolverResult::Unsat,
+            Self::Sat(m) => {
+                let raw_str = format!("{:?}", m.bindings);
+                probare_core::SolverResult::Sat(probare_core::OpaqueModel::new(raw_str))
+            }
+            Self::Unknown => probare_core::SolverResult::Unknown,
+            Self::Timeout => probare_core::SolverResult::Timeout,
+            Self::Crash => probare_core::SolverResult::Crash,
+            Self::Malformed => probare_core::SolverResult::Malformed,
+            Self::Missing => probare_core::SolverResult::Missing,
+            Self::UnapprovedVersion => probare_core::SolverResult::UnapprovedVersion,
+        }
+    }
 }
 
 /// Parses the standard output, standard error, exit code, and timeout status

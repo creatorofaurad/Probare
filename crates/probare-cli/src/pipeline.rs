@@ -3,13 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use probare_core::{ReplayResult as CoreReplayResult, SolverResult as CoreSolverResult};
 use probare_driver::{is_available, run_solver, Model, ModelValue, SolverAnswer, SolverConfig};
 use probare_interp::{replay_fn_with_fuel, Env, ReplayOutcome, Value, DEFAULT_REPLAY_FUEL};
 use probare_ir::Formula;
 use probare_report::{FunctionData, ObligationData, ReportData, REPORT_SCHEMA_VERSION};
 use probare_sema::{FnDecl, Program, Type};
 use probare_vcgen::{compute_pre_f, generate_vc, Obligation, ObligationId};
-use probare_verdict::{aggregate, combine, Evidence, Outcome, ReplayResult};
+use probare_verdict::{aggregate, combine_dual_solver, Outcome, ReplayResult};
 
 /// Errors encountered during the verification pipeline execution.
 #[derive(Debug)]

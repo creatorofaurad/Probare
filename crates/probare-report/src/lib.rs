@@ -82,4 +82,6 @@ pub struct ObligationData {
     pub solver_text: String,
     /// Optional counter-model JSON.
     pub model_json: Option<String>,
+    /// Whether a solver unsoundness is suspected (Row 3: one Unsat, other Sat confirmed by replay).
+    pub solver_unsound_suspected: bool,
 }

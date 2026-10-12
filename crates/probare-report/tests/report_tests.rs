@@ -33,6 +33,7 @@ fn test_json_emission_and_schema_version() {
                 replay_result: "confirmed_violation".to_string(),
                 solver_text: "(check-sat)".to_string(),
                 model_json: Some("{\"a\": 200, \"b\": 100}".to_string()),
+                solver_unsound_suspected: true,
             }],
         }],
     };
@@ -73,6 +74,7 @@ fn test_sarif_emission_maps_non_proved_spans() {
                     replay_result: "not_attempted".to_string(),
                     solver_text: "".to_string(),
                     model_json: None,
+                    solver_unsound_suspected: false,
                 },
                 ObligationData {
                     id: 2,
@@ -86,6 +88,7 @@ fn test_sarif_emission_maps_non_proved_spans() {
                     replay_result: "confirmed_violation".to_string(),
                     solver_text: "".to_string(),
                     model_json: None,
+                    solver_unsound_suspected: false,
                 },
             ],
         }],
@@ -125,11 +128,13 @@ fn test_unsupported_outcome_json_and_sarif_emission() {
                 replay_result: "not_attempted".to_string(),
                 solver_text: "".to_string(),
                 model_json: None,
+                solver_unsound_suspected: false,
             }],
         }],
     };
 
     let json = emit_json(&report);
+    assert!(json.contains("\"solver_unsound_suspected\": false"));
     assert!(json.contains("\"outcome\": \"unsupported\""));
     assert!(json.contains("\"reason\": \"inline asm\""));
     assert!(json.contains("\"span\": { \"start\": 42, \"end\": 58 }"));

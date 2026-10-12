@@ -130,7 +130,7 @@ pub fn run_solver(config: &SolverConfig, smt_script: &str) -> Result<SolverAnswe
     if matches!(config.kind, SolverKind::Z3 | SolverKind::Cvc5) {
         let (_ver, approved) = crate::manifest::get_solver_version_info(&config.binary_path);
         if !approved {
-            return Ok(SolverAnswer::Unknown);
+            return Ok(SolverAnswer::UnapprovedVersion);
         }
     }
 

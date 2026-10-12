@@ -5,10 +5,12 @@
 
 pub mod error;
 pub mod int;
+pub mod solver;
 pub mod span;
 
 pub use error::RuntimeError;
 pub use int::IntTy;
+pub use solver::{OpaqueModel, ReplayResult, SolverResult};
 pub use span::Span;
 
 /// Version of the Probare-core specification this build implements.
