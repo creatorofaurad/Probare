@@ -1,0 +1,7 @@
+fn bool_variable_assignment(b: bool) -> bool
+ensures result == !b;
+{
+    let mut r: bool = false;
+    r = !b;
+    return r;
+}

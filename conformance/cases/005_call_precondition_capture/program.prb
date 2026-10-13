@@ -1,0 +1,14 @@
+fn g(a: u8, b: u8) -> u8
+requires a >= b;
+ensures result == a - b;
+{
+    return a - b;
+}
+
+fn call_precondition_capture(b: u8, a: u8) -> u8
+requires b == 3;
+requires a == 10;
+{
+    let r: u8 = g(b, a);
+    return r;
+}

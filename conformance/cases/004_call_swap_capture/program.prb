@@ -1,0 +1,15 @@
+fn sub(a: u8, b: u8) -> u8
+requires a >= b;
+ensures result == a - b;
+{
+    return a - b;
+}
+
+fn call_swap_capture(b: u8, a: u8) -> u8
+requires b == 10;
+requires a == 3;
+ensures result == 0;
+{
+    let r: u8 = sub(b, a);
+    return r;
+}
