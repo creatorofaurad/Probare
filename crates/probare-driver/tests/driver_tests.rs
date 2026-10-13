@@ -182,14 +182,10 @@ fn test_mock_runner_malformed() {
 
 #[test]
 fn test_real_z3_if_installed() {
-    if !is_available("z3") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/stderr") {
-            let _ = writeln!(f, "SKIPPED: z3 not installed");
-        }
-        println!("SKIPPED: z3 not installed");
-        return;
-    }
+    assert!(
+        is_available("z3"),
+        "z3 is required for integration tests but was not found in PATH"
+    );
     let config = SolverConfig::z3(Duration::from_secs(2));
     let script = "(set-logic QF_BV)\n(check-sat)\n";
     let result = require_ok(run_solver(&config, script));
@@ -198,14 +194,10 @@ fn test_real_z3_if_installed() {
 
 #[test]
 fn test_real_cvc5_if_installed() {
-    if !is_available("cvc5") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/stderr") {
-            let _ = writeln!(f, "SKIPPED: cvc5 not installed");
-        }
-        println!("SKIPPED: cvc5 not installed");
-        return;
-    }
+    assert!(
+        is_available("cvc5"),
+        "cvc5 is required for integration tests but was not found in PATH"
+    );
     let config = SolverConfig::cvc5(Duration::from_secs(2));
     let script = "(set-logic QF_BV)\n(check-sat)\n";
     let result = require_ok(run_solver(&config, script));
