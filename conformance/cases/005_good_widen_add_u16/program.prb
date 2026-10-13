@@ -1,0 +1,6 @@
+fn widen_add(a: u8, b: u8) -> u16
+ensures result >= (a as u16);
+ensures result <= 510;
+{
+    return (a as u16) + (b as u16);
+}

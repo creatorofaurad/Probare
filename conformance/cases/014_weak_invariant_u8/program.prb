@@ -1,0 +1,13 @@
+fn weak(n: u8) -> u8
+requires n <= 10;
+ensures result == n;
+{
+    let mut i: u8 = 0;
+    while i < n
+        invariant i <= 10;
+        decreases 10 - i;
+    {
+        i = i + 1;
+    }
+    return i;
+}

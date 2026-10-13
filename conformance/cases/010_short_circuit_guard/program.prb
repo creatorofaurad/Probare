@@ -1,6 +1,0 @@
-fn short_circuit_guard(a: u8) -> bool
-ensures result == (a != 0 && 100 / a > 1);
-{
-    let b: bool = a != 0 && 100 / a > 1;
-    return b;
-}

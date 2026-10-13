@@ -1,0 +1,7 @@
+fn div_guarded(num: i8, den: i8) -> i8
+requires den != 0;
+requires !(num == -128 && den == -1);
+ensures den == 1 ==> result == num;
+{
+    return num / den;
+}

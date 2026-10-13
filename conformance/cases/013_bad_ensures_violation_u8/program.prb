@@ -1,0 +1,6 @@
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x;
+{
+    return x + 1;
+}

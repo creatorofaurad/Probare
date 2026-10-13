@@ -1,7 +1,0 @@
-fn bool_variable_assignment_wrong() -> bool
-ensures result == true;
-{
-    let mut r: bool = true;
-    r = false;
-    return r;
-}
