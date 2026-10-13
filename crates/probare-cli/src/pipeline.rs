@@ -109,6 +109,18 @@ impl Default for PipelineConfig {
     }
 }
 
+/// Creates a zero/default value for a given type.
+pub fn default_value_for_type(ty: &Type) -> Value {
+    match ty {
+        Type::Bool => Value::Bool(false),
+        Type::Int(ity) => Value::new_int(*ity, 0).unwrap_or(Value::Int(*ity, 0)),
+        Type::Array(elem_ty, len) => {
+            let elem = default_value_for_type(elem_ty);
+            Value::Array(vec![elem; *len])
+        }
+    }
+}
+
 /// Verification outcome and evidence for an individual obligation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObligationResult {
@@ -120,6 +132,8 @@ pub struct ObligationResult {
     pub cvc5_answer: probare_verdict::SolverAnswer,
     /// Interpreter model replay result.
     pub replay_result: ReplayResult,
+    /// Parameter names defaulted during replay because they were absent from the obligation's formula.
+    pub replay_defaulted_params: Vec<String>,
     /// Combined final verdict outcome.
     pub outcome: Outcome,
     /// Extracted model if available.
@@ -349,33 +363,53 @@ pub fn verify_function(
         let z3_core = z3_ans.to_core();
         let cvc5_core = cvc5_ans.to_core();
 
+        let mut ob_free_vars = std::collections::HashSet::new();
+        for h in &obligation.hypotheses {
+            h.free_vars(&mut ob_free_vars);
+        }
+        obligation.goal.free_vars(&mut ob_free_vars);
+
         // Helper to replay a model in the interpreter
-        let run_replay = |model: &Model| -> ReplayResult {
+        let run_replay = |model: &Model| -> (ReplayResult, Vec<String>) {
             if model.bindings.is_empty() {
-                ReplayResult::NotAttempted
+                (ReplayResult::NotAttempted, Vec::new())
             } else {
                 let mut entry_env = Env::new();
                 let mut all_bound = true;
+                let mut defaulted = Vec::new();
+
                 for param in &func.params {
-                    let bound_val = model
-                        .get(&param.name)
-                        .and_then(|mval| model_value_to_interp_value(mval, &param.ty));
-                    if let Some(val) = bound_val {
-                        entry_env.insert_var(param.var, val.clone());
-                        entry_env.insert(param.name.clone(), val);
+                    if let Some(mval) = model.get(&param.name) {
+                        // Present in model: must convert to valid interp value
+                        if let Some(val) = model_value_to_interp_value(mval, &param.ty) {
+                            entry_env.insert_var(param.var, val.clone());
+                            entry_env.insert(param.name.clone(), val);
+                        } else {
+                            all_bound = false;
+                            break;
+                        }
+                    } else if !ob_free_vars.contains(&param.name) {
+                        // Absent from model AND not in obligation formula: default to zero of its type
+                        let default_val = default_value_for_type(&param.ty);
+                        entry_env.insert_var(param.var, default_val.clone());
+                        entry_env.insert(param.name.clone(), default_val);
+                        defaulted.push(param.name.clone());
                     } else {
+                        // Absent from model AND IS in formula: do NOT default
                         all_bound = false;
                         break;
                     }
                 }
 
+                defaulted.sort();
+
                 if !all_bound {
-                    ReplayResult::NotAttempted
+                    (ReplayResult::NotAttempted, Vec::new())
                 } else {
                     let replay_outcome =
                         replay_fn_with_fuel(func, entry_env, all_funcs, config.replay_fuel);
 
-                    match replay_outcome {
+                    let res = match replay_outcome {
                         ReplayOutcome::PreconditionViolated
                         | ReplayOutcome::Success(_)
                         | ReplayOutcome::OutOfFuel
@@ -383,33 +417,35 @@ pub fn verify_function(
                         ReplayOutcome::Error(_) | ReplayOutcome::PostconditionViolated => {
                             ReplayResult::ConfirmedViolation
                         }
-                    }
+                    };
+                    (res, defaulted)
                 }
             }
         };
 
         // Replay z3 model if sat
-        let (rep_z3_core, rep_z3_legacy) = if let SolverAnswer::Sat(ref m) = z3_ans {
-            let res = run_replay(m);
+        let (rep_z3_core, rep_z3_legacy, def_z3) = if let SolverAnswer::Sat(ref m) = z3_ans {
+            let (res, defaulted) = run_replay(m);
             let core_res = match res {
                 ReplayResult::ConfirmedViolation => CoreReplayResult::Confirmed,
                 _ => CoreReplayResult::NotConfirmed,
             };
-            (Some(core_res), res)
+            (Some(core_res), res, defaulted)
         } else {
-            (None, ReplayResult::NotAttempted)
+            (None, ReplayResult::NotAttempted, Vec::new())
         };
 
         // Replay cvc5 model if sat
-        let (rep_cvc5_core, rep_cvc5_legacy) = if let SolverAnswer::Sat(ref m) = cvc5_ans {
-            let res = run_replay(m);
+        let (rep_cvc5_core, rep_cvc5_legacy, def_cvc5) = if let SolverAnswer::Sat(ref m) = cvc5_ans
+        {
+            let (res, defaulted) = run_replay(m);
             let core_res = match res {
                 ReplayResult::ConfirmedViolation => CoreReplayResult::Confirmed,
                 _ => CoreReplayResult::NotConfirmed,
             };
-            (Some(core_res), res)
+            (Some(core_res), res, defaulted)
         } else {
-            (None, ReplayResult::NotAttempted)
+            (None, ReplayResult::NotAttempted, Vec::new())
         };
 
         let outcome = combine_dual_solver(&z3_core, &cvc5_core, rep_z3_core, rep_cvc5_core);
@@ -432,11 +468,24 @@ pub fn verify_function(
             _ => ReplayResult::NotAttempted,
         };
 
+        let mut replay_defaulted_params = if rep_z3_legacy == ReplayResult::ConfirmedViolation {
+            def_z3
+        } else if rep_cvc5_legacy == ReplayResult::ConfirmedViolation {
+            def_cvc5
+        } else if !def_z3.is_empty() {
+            def_z3
+        } else {
+            def_cvc5
+        };
+        replay_defaulted_params.sort();
+        replay_defaulted_params.dedup();
+
         ob_results.push(ObligationResult {
             obligation,
             z3_answer: z3_verdict,
             cvc5_answer: cvc5_verdict,
             replay_result: display_replay,
+            replay_defaulted_params,
             outcome,
             model: candidate_model,
             smt_query: final_smt_query,
@@ -544,6 +593,7 @@ pub fn report_to_data(report: &VerificationReport) -> ReportData {
                 solver_text: ob.smt_query.clone(),
                 model_json,
                 solver_unsound_suspected: unsound_suspected,
+                replay_defaulted_params: ob.replay_defaulted_params.clone(),
             });
         }
         func_data.push(FunctionData {

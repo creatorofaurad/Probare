@@ -84,4 +84,6 @@ pub struct ObligationData {
     pub model_json: Option<String>,
     /// Whether a solver unsoundness is suspected (Row 3: one Unsat, other Sat confirmed by replay).
     pub solver_unsound_suspected: bool,
+    /// Parameter names defaulted during replay because they were absent from the obligation's formula.
+    pub replay_defaulted_params: Vec<String>,
 }

@@ -147,8 +147,18 @@ fn emit_obligation(out: &mut String, ob: &ObligationData, indent: &str) {
         escape_json(&ob.solver_text)
     ));
     out.push_str(&format!(
-        "{indent}  \"solver_unsound_suspected\": {}",
+        "{indent}  \"solver_unsound_suspected\": {},\n",
         ob.solver_unsound_suspected
+    ));
+
+    let defaulted_strs: Vec<String> = ob
+        .replay_defaulted_params
+        .iter()
+        .map(|p| format!("\"{}\"", escape_json(p)))
+        .collect();
+    out.push_str(&format!(
+        "{indent}  \"replay_defaulted_params\": [{}]",
+        defaulted_strs.join(", ")
     ));
 
     if let Some(ref m) = ob.model_json {

@@ -182,8 +182,8 @@ pub fn parse_expected(content: &str) -> Result<ExpectedCase, ExpectedParseError>
 
 /// Evaluates a single counterexample assertion against a model.
 pub fn eval_cex_assertion(assertion: &CexAssertion, model: &Model) -> Result<bool, String> {
-    let val = match model.bindings.get(&assertion.var) {
-        Some(ModelValue::BitVec { value, .. }) => *value,
+    let (val, width) = match model.bindings.get(&assertion.var) {
+        Some(ModelValue::BitVec { value, width }) => (*value, *width),
         Some(other) => {
             return Err(format!(
                 "variable '{}' in model is not a bit-vector integer: {other:?}",
@@ -198,6 +198,20 @@ pub fn eval_cex_assertion(assertion: &CexAssertion, model: &Model) -> Result<boo
             ));
         }
     };
+
+    // If target is non-negative and width is 64, perform unsigned comparison
+    if width == 64 && assertion.target >= 0 {
+        let u_val = val as u64;
+        let u_target = assertion.target as u64;
+        return Ok(match assertion.op {
+            CexOp::Eq => u_val == u_target,
+            CexOp::Neq => u_val != u_target,
+            CexOp::Lt => u_val < u_target,
+            CexOp::Le => u_val <= u_target,
+            CexOp::Gt => u_val > u_target,
+            CexOp::Ge => u_val >= u_target,
+        });
+    }
 
     Ok(match assertion.op {
         CexOp::Eq => val == assertion.target,
@@ -628,6 +642,13 @@ fn meta_test_cex_evaluator_table() {
             value: 4,
         },
     );
+    model.insert(
+        "u64_high".to_string(),
+        ModelValue::BitVec {
+            width: 64,
+            value: 9223372036854775808,
+        },
+    );
 
     let cases = vec![
         (
@@ -735,6 +756,15 @@ fn meta_test_cex_evaluator_table() {
                 target: 4,
             },
             false,
+        ),
+        // u64 high-bit check (9223372036854775808 >= 4)
+        (
+            CexAssertion {
+                var: "u64_high".into(),
+                op: CexOp::Ge,
+                target: 4,
+            },
+            true,
         ),
     ];
 

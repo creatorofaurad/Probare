@@ -34,6 +34,7 @@ fn test_json_emission_and_schema_version() {
                 solver_text: "(check-sat)".to_string(),
                 model_json: Some("{\"a\": 200, \"b\": 100}".to_string()),
                 solver_unsound_suspected: true,
+                replay_defaulted_params: Vec::new(),
             }],
         }],
     };
@@ -75,6 +76,7 @@ fn test_json_and_sarif_refuted_confirmed_flags() {
                 solver_text: "".to_string(),
                 model_json: None,
                 solver_unsound_suspected: true,
+                replay_defaulted_params: Vec::new(),
             }],
         }],
     };
@@ -112,6 +114,7 @@ fn test_json_and_sarif_refuted_confirmed_flags() {
                 solver_text: "".to_string(),
                 model_json: None,
                 solver_unsound_suspected: false,
+                replay_defaulted_params: Vec::new(),
             }],
         }],
     };
@@ -151,6 +154,7 @@ fn test_json_and_sarif_solver_disagreement() {
                 solver_text: "".to_string(),
                 model_json: None,
                 solver_unsound_suspected: false,
+                replay_defaulted_params: Vec::new(),
             }],
         }],
     };
@@ -192,6 +196,7 @@ fn test_sarif_emission_maps_non_proved_spans() {
                     solver_text: "".to_string(),
                     model_json: None,
                     solver_unsound_suspected: false,
+                    replay_defaulted_params: Vec::new(),
                 },
                 ObligationData {
                     id: 2,
@@ -206,6 +211,7 @@ fn test_sarif_emission_maps_non_proved_spans() {
                     solver_text: "".to_string(),
                     model_json: None,
                     solver_unsound_suspected: false,
+                    replay_defaulted_params: Vec::new(),
                 },
             ],
         }],
@@ -246,6 +252,7 @@ fn test_unsupported_outcome_json_and_sarif_emission() {
                 solver_text: "".to_string(),
                 model_json: None,
                 solver_unsound_suspected: false,
+                replay_defaulted_params: Vec::new(),
             }],
         }],
     };

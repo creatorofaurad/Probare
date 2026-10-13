@@ -681,3 +681,121 @@ fn test_pipeline_injected_solver_unsound_suspected_end_to_end_json() {
         "JSON must contain solver_unsound_suspected == true when Unsat+Sat(Confirmed)"
     );
 }
+
+#[test]
+fn test_replay_param_not_in_formula_gets_defaulted_and_in_json() {
+    let source = r#"
+fn get_elem(arr: [u32; 4], idx: u64) -> u32 {
+    return arr[idx];
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        // Bind idx only (arr absent from formula and model)
+        model.insert(
+            "idx".to_string(),
+            ModelValue::BitVec {
+                width: 64,
+                value: 4,
+            },
+        );
+        (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: false
+        }
+    );
+
+    let ob = &report.functions[0].obligations[0];
+    assert_eq!(ob.replay_defaulted_params, vec!["arr".to_string()]);
+
+    let data = probare_cli::report_to_data(&report);
+    let json = probare_report::emit_json(&data);
+    assert!(
+        json.contains("\"replay_defaulted_params\": [\"arr\"]"),
+        "JSON must include replay_defaulted_params containing 'arr': {json}"
+    );
+}
+
+#[test]
+fn test_replay_param_in_formula_absent_from_model_not_defaulted() {
+    let source = r#"
+fn add(a: u8, b: u8) -> u8 {
+    return a + b;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        // 'a' is in model, but 'b' is missing although 'b' IS in the formula!
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(report.outcome, Outcome::PossibleViolation);
+
+    let ob = &report.functions[0].obligations[0];
+    assert_eq!(
+        ob.replay_result,
+        probare_verdict::ReplayResult::NotAttempted
+    );
+    assert!(ob.replay_defaulted_params.is_empty());
+}
+
+#[test]
+fn test_replay_multiple_unused_params_both_defaulted() {
+    let source = r#"
+fn multi_unused(unused1: u32, unused2: bool, x: u8) -> u8 {
+    return x - 1;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        // Bind x = 0 (underflow)
+        model.insert("x".to_string(), ModelValue::BitVec { width: 8, value: 0 });
+        (SolverAnswer::Sat(model.clone()), SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: false
+        }
+    );
+
+    let ob = &report.functions[0].obligations[0];
+    assert_eq!(
+        ob.replay_defaulted_params,
+        vec!["unused1".to_string(), "unused2".to_string()]
+    );
+
+    let data = probare_cli::report_to_data(&report);
+    let json = probare_report::emit_json(&data);
+    assert!(
+        json.contains("\"replay_defaulted_params\": [\"unused1\", \"unused2\"]"),
+        "JSON must include sorted defaulted params: {json}"
+    );
+}
