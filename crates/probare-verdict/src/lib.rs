@@ -114,7 +114,6 @@ pub enum ErrorReason {
 
 /// Final result for one obligation or aggregated verification target.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Outcome {
     /// 1. REFUTED_CONFIRMED: concrete failing execution confirmed by replay.
     RefutedConfirmed {

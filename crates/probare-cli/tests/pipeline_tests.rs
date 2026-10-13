@@ -509,17 +509,51 @@ fn test_pipeline_injected_solver_disagreement_unconfirmed_replay() {
         report.outcome
     );
 
-    // Verify exit code contract
-    let exit_code = match report.outcome {
-        Outcome::Proved(_) => 0u8,
-        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => 10,
-        Outcome::Unknown(_) | Outcome::PossibleViolation => 11,
-        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => 20,
-        _ => 20,
-    };
+    // Verify exit code contract through public exit_code_for
     assert_eq!(
-        exit_code, 20,
+        probare_cli::exit::exit_code_for(&report.outcome),
+        probare_cli::exit::ERROR,
         "SolverDisagreement must yield exit code 20 (ERROR)"
+    );
+}
+
+#[test]
+fn test_pipeline_injected_solver_disagreement_swapped_mock_ordering() {
+    // Swapped order: Z3 gives Sat with unconfirmed model, cvc5 gives Unsat
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        // Model violates precondition a <= 100, b <= 100
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        model.insert(
+            "b".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        (SolverAnswer::Sat(model), SolverAnswer::Unsat)
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(CASE_001_ADD_GUARDED, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::SolverDisagreement,
+        "expected SolverDisagreement when Sat swapped to Z3 and Unsat to cvc5, got {:?}",
+        report.outcome
+    );
+    assert_eq!(
+        probare_cli::exit::exit_code_for(&report.outcome),
+        probare_cli::exit::ERROR
     );
 }
 
@@ -559,15 +593,9 @@ fn test_pipeline_injected_sat_confirmed_and_missing_yields_solver_unavailable() 
         report.outcome
     );
 
-    let exit_code = match report.outcome {
-        Outcome::Proved(_) => 0u8,
-        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => 10,
-        Outcome::Unknown(_) | Outcome::PossibleViolation => 11,
-        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => 20,
-        _ => 20,
-    };
     assert_eq!(
-        exit_code, 20,
+        probare_cli::exit::exit_code_for(&report.outcome),
+        probare_cli::exit::ERROR,
         "Error(SolverUnavailable) must yield exit code 20 (ERROR)"
     );
 }
@@ -605,15 +633,51 @@ fn test_pipeline_injected_refuted_confirmed_exit_code() {
         }
     );
 
-    let exit_code = match report.outcome {
-        Outcome::Proved(_) => 0u8,
-        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => 10,
-        Outcome::Unknown(_) | Outcome::PossibleViolation => 11,
-        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => 20,
-        _ => 20,
-    };
     assert_eq!(
-        exit_code, 10,
+        probare_cli::exit::exit_code_for(&report.outcome),
+        probare_cli::exit::REFUTED,
         "RefutedConfirmed must yield exit code 10 (REFUTED)"
+    );
+}
+
+#[test]
+fn test_pipeline_injected_solver_unsound_suspected_end_to_end_json() {
+    // Row 3: Z3 gives Unsat, cvc5 gives Sat with confirmed failing input on CASE_002_ADD_UNGUARDED
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let mut model = Model::new();
+        model.insert(
+            "a".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 200,
+            },
+        );
+        model.insert(
+            "b".to_string(),
+            ModelValue::BitVec {
+                width: 8,
+                value: 100,
+            },
+        );
+        (SolverAnswer::Unsat, SolverAnswer::Sat(model))
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 10_000,
+    };
+
+    let report = require_ok(verify_source(CASE_002_ADD_UNGUARDED, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: true
+        }
+    );
+
+    let report_data = probare_cli::report_to_data(&report);
+    let json = probare_report::emit_json(&report_data);
+    assert!(
+        json.contains("\"solver_unsound_suspected\": true"),
+        "JSON must contain solver_unsound_suspected == true when Unsat+Sat(Confirmed)"
     );
 }

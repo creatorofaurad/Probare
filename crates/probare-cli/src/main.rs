@@ -3,22 +3,8 @@
 use std::fs;
 use std::process::ExitCode;
 
+use probare_cli::exit;
 use probare_cli::{report_to_data, verify_source, PipelineConfig};
-use probare_verdict::Outcome;
-
-/// Exit codes are a stable public contract (see ARCHITECTURE.md).
-pub mod exit {
-    /// Property holds; all obligations proved.
-    pub const PROVED: u8 = 0;
-    /// Counter-example confirmed; property refuted.
-    pub const REFUTED: u8 = 10;
-    /// Solver or verification inconclusive.
-    pub const UNKNOWN: u8 = 11;
-    /// Semantic or pipeline error.
-    pub const ERROR: u8 = 20;
-    /// Usage or invocation error.
-    pub const USAGE: u8 = 64;
-}
 
 const USAGE: &str = "\
 usage: probare <command> [options]
@@ -175,13 +161,5 @@ fn run_check(args: &[String]) -> ExitCode {
         }
     }
 
-    match report.outcome {
-        Outcome::Proved(_) => ExitCode::from(exit::PROVED),
-        Outcome::RefutedConfirmed { .. } | Outcome::Refuted => ExitCode::from(exit::REFUTED),
-        Outcome::Unknown(_) | Outcome::PossibleViolation => ExitCode::from(exit::UNKNOWN),
-        Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => {
-            ExitCode::from(exit::ERROR)
-        }
-        _ => ExitCode::from(exit::ERROR),
-    }
+    ExitCode::from(exit::exit_code_for(&report.outcome))
 }
