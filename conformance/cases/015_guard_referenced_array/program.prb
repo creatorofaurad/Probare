@@ -1,0 +1,5 @@
+fn get2(a: [u32; 4], i: u64) -> u32
+requires a[0] == 7;
+{
+    return a[i];
+}
