@@ -338,6 +338,31 @@ fn test_fn(x: u8, y: u8) -> u8
                     .outcome
                     .clone();
 
+                let agreement = if test_fn_outcome.is_proved() {
+                    is_ground_truth_correct
+                } else if matches!(
+                    test_fn_outcome,
+                    probare_verdict::Outcome::RefutedConfirmed { .. }
+                        | probare_verdict::Outcome::Refuted
+                ) {
+                    !is_ground_truth_correct
+                } else {
+                    false
+                };
+
+                let verdict_str = test_fn_outcome.code();
+                let gt_str = if is_ground_truth_correct {
+                    "correct"
+                } else {
+                    "incorrect"
+                };
+                let agree_str = if agreement { "AGREE" } else { "DISAGREE" };
+
+                println!(
+                    "PROG {:02} | args: ({:<5}, {:<9}) | req: {:<20} | ens: {:<18} | GT: {:<9} | Tool: {:<18} | {}",
+                    num_tested, arg1, arg2, req_desc, ens_desc, gt_str, verdict_str, agree_str
+                );
+
                 if test_fn_outcome.is_proved() {
                     num_proved += 1;
                     assert!(
@@ -361,6 +386,291 @@ fn test_fn(x: u8, y: u8) -> u8
     }
 
     println!(
-        "Differential testing completed: {num_tested} programs tested. Correct: {num_correct}, Proved: {num_proved}"
+        "\nDifferential testing summary: {num_tested} programs tested. Ground truth correct: {num_correct}, Tool proved: {num_proved}"
+    );
+
+    // Assert that the test is non-vacuous: at least some programs must be proved and some refuted
+    assert!(
+        num_proved > 0,
+        "Non-vacuous test: at least one program must be PROVED"
+    );
+    assert!(
+        num_proved < num_tested,
+        "Non-vacuous test: at least one program must NOT be proved (must refute/fail)"
+    );
+}
+
+// =========================================================================
+// Call interaction with Control Flow (Loops & Branches)
+// =========================================================================
+
+#[test]
+fn test_call_inside_while_loop_body() {
+    // Callee: inc(x) returns x + 1.
+    // Loop: while i < n, i = inc(i), with invariant i <= n.
+    // Hand derivation:
+    // 1. Loop initiation: i = 0 <= n (from requires n <= 100). Holds.
+    // 2. Loop consecution: given i <= n and i < n, callee requires i < 255 (holds since i < n <= 100).
+    //    Callee ensures ret == i + 1. Modified var i becomes ret, invariant ret <= n holds since i < n => i + 1 <= n.
+    // 3. Postcondition: at exit, i >= n and i <= n => i == n. Holds.
+    // Expected: PROVED.
+    let src_good = r#"
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn call_in_loop(n: u8) -> u8
+requires n <= 100;
+ensures result == n;
+{
+    let mut i: u8 = 0;
+    while i < n
+        invariant i <= n;
+        decreases n - i;
+    {
+        i = inc(i);
+    }
+    return i;
+}
+"#;
+    let config = PipelineConfig::default();
+    let report_good = verify_source(src_good, &config).expect("pipeline error");
+    let res_good = report_good
+        .functions
+        .iter()
+        .find(|f| f.name == "call_in_loop")
+        .unwrap();
+    assert!(
+        res_good.outcome.is_proved(),
+        "call_in_loop good must be PROVED, got {:?}",
+        res_good.outcome
+    );
+
+    // Bad variant: callee precondition violated inside loop when i exceeds callee precondition.
+    // Callee requires x < 50. Loop runs while i < 100 with invariant i <= 100.
+    // Hand derivation:
+    // Loop consecution checks call:pre for inc(i), which is i < 50.
+    // But the loop invariant only guarantees i <= 100, and condition is i < 100.
+    // For i in 50..100, i < 50 is false.
+    // The solver finds counterexample i = 50, which violates requires x < 50.
+    // Interpreter replays with n = 100, loop hits i = 50, callee precondition trap occurs.
+    // Expected: REFUTED (call:pre).
+    let src_bad = r#"
+fn inc(x: u8) -> u8
+requires x < 50;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn call_in_loop_bad(n: u8) -> u8
+requires n == 100;
+ensures result == n;
+{
+    let mut i: u8 = 0;
+    while i < n
+        invariant i <= n;
+        decreases 100 - i;
+    {
+        i = inc(i);
+    }
+    return i;
+}
+"#;
+    let report_bad = verify_source(src_bad, &config).expect("pipeline error");
+    let res_bad = report_bad
+        .functions
+        .iter()
+        .find(|f| f.name == "call_in_loop_bad")
+        .unwrap();
+    assert!(
+        matches!(
+            res_bad.outcome,
+            probare_verdict::Outcome::RefutedConfirmed { .. } | probare_verdict::Outcome::Refuted
+        ),
+        "call_in_loop bad must be REFUTED, got {:?}",
+        res_bad.outcome
+    );
+}
+
+#[test]
+fn test_call_inside_if_branch() {
+    // Callee: inc(x) returns x + 1.
+    // Caller: if c { r = inc(x); } else { r = x; }
+    // Hand derivation:
+    // Then branch: c is true, requires x < 100 ensures x < 255, inc(x) ensures ret == x + 1.
+    // Else branch: c is false, r = x.
+    // Postcondition: c ==> result == x + 1 && !c ==> result == x.
+    // Expected: PROVED.
+    let src_good = r#"
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn branch_call(c: bool, x: u8) -> u8
+requires x < 100;
+ensures c ==> result == x + 1;
+ensures !c ==> result == x;
+{
+    let mut r: u8 = 0;
+    if c {
+        r = inc(x);
+    } else {
+        r = x;
+    }
+    return r;
+}
+"#;
+    let config = PipelineConfig::default();
+    let report_good = verify_source(src_good, &config).expect("pipeline error");
+    let res_good = report_good
+        .functions
+        .iter()
+        .find(|f| f.name == "branch_call")
+        .unwrap();
+    assert!(
+        res_good.outcome.is_proved(),
+        "branch_call good must be PROVED, got {:?}",
+        res_good.outcome
+    );
+
+    // Bad variant: caller asserts result == x + 1 unconditionally (fails in else branch)
+    // Hand derivation: when c is false, r == x != x + 1.
+    // Expected: REFUTED.
+    let src_bad = r#"
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn branch_call_bad(c: bool, x: u8) -> u8
+requires x < 100;
+ensures result == x + 1;
+{
+    let mut r: u8 = 0;
+    if c {
+        r = inc(x);
+    } else {
+        r = x;
+    }
+    return r;
+}
+"#;
+    let report_bad = verify_source(src_bad, &config).expect("pipeline error");
+    let res_bad = report_bad
+        .functions
+        .iter()
+        .find(|f| f.name == "branch_call_bad")
+        .unwrap();
+    assert!(
+        matches!(
+            res_bad.outcome,
+            probare_verdict::Outcome::RefutedConfirmed { .. } | probare_verdict::Outcome::Refuted
+        ),
+        "branch_call bad must be REFUTED, got {:?}",
+        res_bad.outcome
+    );
+}
+
+#[test]
+fn test_call_before_and_after_loop() {
+    // Tests that calls before and after a loop do not suffer from variable or r_sym capture across loop havoc quantifiers.
+    // Callee: inc(x) -> x + 1.
+    // Program:
+    // a0 = inc(a)  [a0 == a + 1]
+    // loop increments counter k from 0 to 5
+    // a1 = inc(a0) [a1 == a0 + 1 == a + 2]
+    // return a1
+    // Hand derivation:
+    // Initial call: a < 100 ensures a < 255, a0 == a + 1.
+    // Loop: modifies k. Does NOT modify a0. Loop invariant k <= 5 holds. Loop terminates at k == 5.
+    // Post-loop call: a0 < 101 < 255, a1 == a0 + 1 == a + 2.
+    // Ensures: result == a + 2.
+    // Expected: PROVED.
+    let src_good = r#"
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn call_sandwich(a: u8) -> u8
+requires a < 100;
+ensures result == a + 2;
+{
+    let a0: u8 = inc(a);
+    let mut k: u8 = 0;
+    while k < 5
+        invariant k <= 5;
+        decreases 5 - k;
+    {
+        k = k + 1;
+    }
+    let a1: u8 = inc(a0);
+    return a1;
+}
+"#;
+    let config = PipelineConfig::default();
+    let report_good = verify_source(src_good, &config).expect("pipeline error");
+    let res_good = report_good
+        .functions
+        .iter()
+        .find(|f| f.name == "call_sandwich")
+        .unwrap();
+    assert!(
+        res_good.outcome.is_proved(),
+        "call_sandwich good must be PROVED, got {:?}",
+        res_good.outcome
+    );
+
+    // Bad variant: asserts result == a + 1
+    // Hand derivation: result is a + 2, failing postcondition.
+    // Expected: REFUTED.
+    let src_bad = r#"
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn call_sandwich_bad(a: u8) -> u8
+requires a < 100;
+ensures result == a + 1;
+{
+    let a0: u8 = inc(a);
+    let mut k: u8 = 0;
+    while k < 5
+        invariant k <= 5;
+        decreases 5 - k;
+    {
+        k = k + 1;
+    }
+    let a1: u8 = inc(a0);
+    return a1;
+}
+"#;
+    let report_bad = verify_source(src_bad, &config).expect("pipeline error");
+    let res_bad = report_bad
+        .functions
+        .iter()
+        .find(|f| f.name == "call_sandwich_bad")
+        .unwrap();
+    assert!(
+        matches!(
+            res_bad.outcome,
+            probare_verdict::Outcome::RefutedConfirmed { .. } | probare_verdict::Outcome::Refuted
+        ),
+        "call_sandwich bad must be REFUTED, got {:?}",
+        res_bad.outcome
     );
 }
