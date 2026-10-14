@@ -394,3 +394,18 @@ fn test_precedence_and_associativity() {
         Spec::ForAll { body, .. } if matches!(body.node, Spec::Implies(_, _))
     ));
 }
+
+#[test]
+fn test_mut_parameter_is_rejected() {
+    let res1 = parse("fn f(mut x: u8) -> u8 { return x; }");
+    assert!(res1.is_err(), "mut parameter must be rejected by parser");
+    let err = res1.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("UnexpectedToken") || format!("{err:?}").contains("Mut"),
+        "error should indicate unexpected Mut token: {err:?}"
+    );
+
+    let res2 = parse("fn g(a: u8, mut b: u8) -> u8 { return a + b; }");
+    assert!(res2.is_err(), "mut parameter must be rejected on second argument");
+}
+

@@ -1,0 +1,31 @@
+# Mutation Debt Ledger (Tier 2)
+
+This ledger tracks verified architectural limitations, deferred mutant classifications, and intentional grammar constraints that affect mutation coverage.
+
+---
+
+## 1. Mutable Parameters (`mut` on function arguments)
+- **Status:** Syntax Error / Forbidden by Grammar.
+- **Affected Mutants:** M32, M45.
+- **Rationale:** Allowing `mut` parameters requires formalizing copy-in semantics or pass-by-value shadowing in SSA generation. Until then, parameters are immutable.
+- **Remediation Trigger:** If grammar adds `mut` parameter support, update `docs/mutation_equivalents.md` and implement dedicated canaries killing M32 and M45.
+
+---
+
+## 2. Dynamic Heap Allocation
+- **Status:** Forbidden (0 bytes dynamic allocation in silicon kernel).
+- **Invariants:** All buffers, tensors, and solver streams are statically bounded or stack-allocated.
+
+---
+
+## 3. Simultaneous Solver Differential Timeouts
+- **Status:** Subprocess timeout bounded at 5s per solver invocation.
+- **Affected Mutants:** M56, M57, M58 (solver result aggregation and fallback logic).
+- **Killer Suites:** Covered by unit tests in `probare-verdict` and integration tests with synthetic backend mocks.
+
+---
+
+## 4. Replay Fuel Exhaustion on Deep Loops
+- **Status:** Fuel bound is `DEFAULT_REPLAY_FUEL = 1_000_000`.
+- **Affected Mutants:** Replay step limits and fuel decrement checks.
+- **Remediation:** Loops with large bounds will yield `PossibleViolation(NotAttempted)` if fuel expires before counterexample reproduction.
