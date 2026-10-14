@@ -400,6 +400,205 @@ fn test_fn(x: u8, y: u8) -> u8
     );
 }
 
+#[test]
+fn test_differential_colliding_param_names_against_interpreter_brute_force() {
+    // Second differential family:
+    // Caller parameters are named (a, b) — EXACTLY matching callee formals (a, b).
+    // This directly exposes any sequential substitution / variable capture defects.
+    let call_args_variants = [
+        ("a", "b"),
+        ("b", "a"),
+        ("a", "a"),
+        ("a + 1", "b"),
+        ("b", "a + 1"),
+        ("a", "255 - a"),
+    ];
+
+    let requires_variants = [
+        ("", "true"),
+        ("requires a >= b;", "a >= b"),
+        ("requires b >= a;", "b >= a"),
+        ("requires a == b;", "a == b"),
+        ("requires a < 100 && b < 100;", "a < 100 && b < 100"),
+    ];
+
+    let ensures_variants = [
+        ("ensures result == a - b;", "result == a - b"),
+        ("ensures result == b - a;", "result == b - a"),
+        ("ensures result == 0;", "result == 0"),
+    ];
+
+    let config = PipelineConfig::default();
+    let mut num_tested = 0;
+    let mut num_correct = 0;
+    let mut num_proved = 0;
+
+    for (arg1, arg2) in call_args_variants {
+        for (req_decl, req_desc) in requires_variants {
+            for (ens_decl, ens_desc) in ensures_variants {
+                num_tested += 1;
+                let src = format!(
+                    r#"
+fn g(a: u8, b: u8) -> u8
+requires a >= b;
+ensures result == a - b;
+{{
+    return a - b;
+}}
+
+fn test_fn(a: u8, b: u8) -> u8
+{req_decl}
+{ens_decl}
+{{
+    let r: u8 = g({arg1}, {arg2});
+    return r;
+}}
+"#
+                );
+
+                let prog = match parse(&src) {
+                    Ok(p) => match probare_sema::check_program(&p) {
+                        Ok(tp) => tp,
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
+                };
+
+                let test_fn = &prog.functions[1];
+
+                // Brute-force ground truth over all 65,536 (a, b) pairs
+                let mut is_ground_truth_correct = true;
+                for a_val in 0u8..=255 {
+                    for b_val in 0u8..=255 {
+                        let mut env = Env::new();
+                        let va = Value::new_int(IntTy::U8, a_val as i128).unwrap();
+                        let vb = Value::new_int(IntTy::U8, b_val as i128).unwrap();
+                        env.insert_var(test_fn.params[0].var, va.clone());
+                        env.insert_var(test_fn.params[1].var, vb.clone());
+                        env.insert("a".into(), va);
+                        env.insert("b".into(), vb);
+
+                        // Check caller precondition
+                        let meets_req = match req_desc {
+                            "true" => true,
+                            "a >= b" => a_val >= b_val,
+                            "b >= a" => b_val >= a_val,
+                            "a == b" => a_val == b_val,
+                            "a < 100 && b < 100" => a_val < 100 && b_val < 100,
+                            _ => unreachable!(),
+                        };
+
+                        if !meets_req {
+                            continue;
+                        }
+
+                        // Execute test_fn in interpreter
+                        let interp_res = exec_fn(test_fn, env, &prog.functions);
+                        match interp_res {
+                            Ok(Some(ret_val)) => {
+                                let (_, r_num) = ret_val.as_int().unwrap();
+                                let expected_ens = match ens_desc {
+                                    "result == a - b" => {
+                                        (a_val >= b_val) && (r_num == (a_val - b_val) as i128)
+                                    }
+                                    "result == b - a" => {
+                                        (b_val >= a_val) && (r_num == (b_val - a_val) as i128)
+                                    }
+                                    "result == 0" => r_num == 0,
+                                    _ => unreachable!(),
+                                };
+                                if !expected_ens {
+                                    is_ground_truth_correct = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                is_ground_truth_correct = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !is_ground_truth_correct {
+                        break;
+                    }
+                }
+
+                if is_ground_truth_correct {
+                    num_correct += 1;
+                }
+
+                let report = verify_source(&src, &config).expect("pipeline error");
+                let test_fn_outcome = report
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "test_fn")
+                    .unwrap()
+                    .outcome
+                    .clone();
+
+                let agreement = if test_fn_outcome.is_proved() {
+                    is_ground_truth_correct
+                } else if matches!(
+                    test_fn_outcome,
+                    probare_verdict::Outcome::RefutedConfirmed { .. }
+                        | probare_verdict::Outcome::Refuted
+                ) {
+                    !is_ground_truth_correct
+                } else {
+                    false
+                };
+
+                let verdict_str = test_fn_outcome.code();
+                let gt_str = if is_ground_truth_correct {
+                    "correct"
+                } else {
+                    "incorrect"
+                };
+                let agree_str = if agreement { "AGREE" } else { "DISAGREE" };
+
+                println!(
+                    "COLLIDE PROG {:02} | args: ({:<5}, {:<9}) | req: {:<20} | ens: {:<18} | GT: {:<9} | Tool: {:<18} | {}",
+                    num_tested, arg1, arg2, req_desc, ens_desc, gt_str, verdict_str, agree_str
+                );
+
+                if test_fn_outcome.is_proved() {
+                    num_proved += 1;
+                    assert!(
+                        is_ground_truth_correct,
+                        "SOUNDNESS VIOLATION: Pipeline PROVED colliding program ({arg1}, {arg2}), req: '{req_desc}', ens: '{ens_desc}', but brute force found violation!"
+                    );
+                }
+
+                if matches!(
+                    test_fn_outcome,
+                    probare_verdict::Outcome::RefutedConfirmed { .. }
+                        | probare_verdict::Outcome::Refuted
+                ) {
+                    assert!(
+                        !is_ground_truth_correct,
+                        "REFUTED VIOLATION: Pipeline REFUTED colliding program ({arg1}, {arg2}), req: '{req_desc}', ens: '{ens_desc}', but brute force proved it correct!"
+                    );
+                }
+            }
+        }
+    }
+
+    println!(
+        "\nColliding differential summary: {num_tested} programs tested. Ground truth correct: {num_correct}, Tool proved: {num_proved}"
+    );
+
+    // Required assertions: at least 8 programs are correct and proved
+    assert!(
+        num_proved >= 8,
+        "Expected at least 8 programs to be proved and correct, got {}",
+        num_proved
+    );
+    assert_eq!(
+        num_proved, num_correct,
+        "Every ground-truth correct program must be proved"
+    );
+}
+
 // =========================================================================
 // Call interaction with Control Flow (Loops & Branches)
 // =========================================================================
