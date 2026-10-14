@@ -1,5 +1,8 @@
 //! Call substitution truth tests and differential property test (T2b Part 1).
 
+#![allow(missing_docs)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use probare_cli::{verify_source, PipelineConfig};
 use probare_core::IntTy;
 use probare_interp::{exec_fn, Env, Value};
@@ -182,7 +185,11 @@ ensures result == a + 1;
     let config = PipelineConfig::default();
     let report = verify_source(src, &config).expect("pipeline error");
 
-    let f_good_res = report.functions.iter().find(|f| f.name == "f_good").unwrap();
+    let f_good_res = report
+        .functions
+        .iter()
+        .find(|f| f.name == "f_good")
+        .unwrap();
     let f_bad_res = report.functions.iter().find(|f| f.name == "f_bad").unwrap();
 
     assert!(
@@ -259,7 +266,7 @@ fn test_fn(x: u8, y: u8) -> u8
                     Err(_) => continue,
                 };
 
-                let callee_fn = &prog.functions[0];
+                let _callee_fn = &prog.functions[0];
                 let test_fn = &prog.functions[1];
 
                 // Brute-force ground truth over all 65,536 (x, y) pairs
@@ -292,8 +299,12 @@ fn test_fn(x: u8, y: u8) -> u8
                             Ok(Some(ret_val)) => {
                                 let (_, r_num) = ret_val.as_int().unwrap();
                                 let expected_ens = match ens_desc {
-                                    "result == x - y" => (x_val >= y_val) && (r_num == (x_val - y_val) as i128),
-                                    "result == y - x" => (y_val >= x_val) && (r_num == (y_val - x_val) as i128),
+                                    "result == x - y" => {
+                                        (x_val >= y_val) && (r_num == (x_val - y_val) as i128)
+                                    }
+                                    "result == y - x" => {
+                                        (y_val >= x_val) && (r_num == (y_val - x_val) as i128)
+                                    }
                                     "result == 0" => r_num == 0,
                                     _ => unreachable!(),
                                 };
