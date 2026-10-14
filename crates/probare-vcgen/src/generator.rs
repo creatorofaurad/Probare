@@ -178,16 +178,31 @@ impl<'a> VcGenContext<'a> {
                         check.substitute(&x_name, &Term::Var(r_sym.clone(), r_sort.clone()));
                     }
 
-                    // Prepend Assume_g hypotheses to current checks
+                    // Prepend Assume_g hypotheses to current checks.
+                    // L2: Simultaneous substitution via two-phase alpha-renaming to globally fresh names.
                     let mut assume_conjuncts = Vec::new();
+                    let arg_terms: Vec<Term> = args
+                        .iter()
+                        .map(|arg| expr_to_term(arg, &self.func.var_table, &self.func.params))
+                        .collect();
+
+                    let fresh_param_names: Vec<String> = callee
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| format!("__formal_{}_{}_{}", name, fid, i))
+                        .collect();
+
                     for ens in &callee.ensures {
                         let mut f = expr_to_formula(ens, &callee.var_table, &callee.params);
-                        // Substitute callee params := args
-                        for (p, arg) in callee.params.iter().zip(args) {
-                            f = f.substitute(
-                                &p.name,
-                                &expr_to_term(arg, &self.func.var_table, &self.func.params),
-                            );
+                        // Phase 1: Rename callee formal parameters to fresh intermediate names
+                        for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
+                            let p_sort = type_to_sort(&p.ty);
+                            f = f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                        }
+                        // Phase 2: Substitute fresh intermediate names with caller argument terms
+                        for (fresh_p, arg_t) in fresh_param_names.iter().zip(&arg_terms) {
+                            f = f.substitute(fresh_p, arg_t);
                         }
                         // Substitute result := r_sym
                         f = f.substitute("result", &Term::Var(r_sym.clone(), r_sort.clone()));
@@ -197,23 +212,23 @@ impl<'a> VcGenContext<'a> {
 
                     for check in &mut current_checks {
                         check.hypotheses.push(assume_g.clone());
-                        // If r_sym appears free in goal, quantify it universally
-                        let mut free = std::collections::HashSet::new();
-                        check.goal.free_vars(&mut free);
-                        if free.contains(&r_sym) {
-                            check.goal =
-                                Formula::forall(r_sym.clone(), r_sort.clone(), check.goal.clone());
-                        }
                     }
 
                     // Add Pre_g checks
                     for req in &callee.requires {
                         let mut safe_req = safe_expr(req, &callee.var_table, &callee.params);
                         let mut req_f = expr_to_formula(req, &callee.var_table, &callee.params);
-                        for (p, arg) in callee.params.iter().zip(args) {
-                            let arg_t = expr_to_term(arg, &self.func.var_table, &self.func.params);
-                            safe_req = safe_req.substitute(&p.name, &arg_t);
-                            req_f = req_f.substitute(&p.name, &arg_t);
+                        // Phase 1: Rename callee formal parameters to fresh intermediate names
+                        for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
+                            let p_sort = type_to_sort(&p.ty);
+                            safe_req = safe_req
+                                .substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort.clone()));
+                            req_f = req_f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                        }
+                        // Phase 2: Substitute fresh intermediate names with caller argument terms
+                        for (fresh_p, arg_t) in fresh_param_names.iter().zip(&arg_terms) {
+                            safe_req = safe_req.substitute(fresh_p, arg_t);
+                            req_f = req_f.substitute(fresh_p, arg_t);
                         }
                         current_checks.insert(
                             0,
@@ -478,13 +493,31 @@ impl<'a> VcGenContext<'a> {
                     .find(|f| f.name == *name)
                     .ok_or_else(|| VcError::UnknownFunction(name.clone()))?;
 
+                let fid = self.fresh_id();
+                let arg_terms: Vec<Term> = args
+                    .iter()
+                    .map(|arg| expr_to_term(arg, &self.func.var_table, &self.func.params))
+                    .collect();
+
+                let fresh_param_names: Vec<String> = callee
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| format!("__formal_{}_{}_{}", name, fid, i))
+                    .collect();
+
                 // Assume_g
                 let mut assume_conjuncts = Vec::new();
                 for ens in &callee.ensures {
                     let mut f = expr_to_formula(ens, &callee.var_table, &callee.params);
-                    for (p, arg) in callee.params.iter().zip(args) {
-                        let arg_t = expr_to_term(arg, &self.func.var_table, &self.func.params);
-                        f = f.substitute(&p.name, &arg_t);
+                    // Phase 1: Rename callee formal parameters to fresh intermediate names
+                    for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
+                        let p_sort = type_to_sort(&p.ty);
+                        f = f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                    }
+                    // Phase 2: Substitute fresh intermediate names with caller argument terms
+                    for (fresh_p, arg_t) in fresh_param_names.iter().zip(&arg_terms) {
+                        f = f.substitute(fresh_p, arg_t);
                     }
                     assume_conjuncts.push(f);
                 }
@@ -498,10 +531,17 @@ impl<'a> VcGenContext<'a> {
                 for req in &callee.requires {
                     let mut safe_req = safe_expr(req, &callee.var_table, &callee.params);
                     let mut req_f = expr_to_formula(req, &callee.var_table, &callee.params);
-                    for (p, arg) in callee.params.iter().zip(args) {
-                        let arg_t = expr_to_term(arg, &self.func.var_table, &self.func.params);
-                        safe_req = safe_req.substitute(&p.name, &arg_t);
-                        req_f = req_f.substitute(&p.name, &arg_t);
+                    // Phase 1: Rename callee formal parameters to fresh intermediate names
+                    for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
+                        let p_sort = type_to_sort(&p.ty);
+                        safe_req = safe_req
+                            .substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort.clone()));
+                        req_f = req_f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                    }
+                    // Phase 2: Substitute fresh intermediate names with caller argument terms
+                    for (fresh_p, arg_t) in fresh_param_names.iter().zip(&arg_terms) {
+                        safe_req = safe_req.substitute(fresh_p, arg_t);
+                        req_f = req_f.substitute(fresh_p, arg_t);
                     }
                     current_checks.insert(
                         0,
