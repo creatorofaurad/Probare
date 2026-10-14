@@ -18,3 +18,7 @@ probare-syntax = { path = "../probare-syntax" }
 
 [dev-dependencies]
 probare-interp = { path = "../probare-interp" }
+
+[features]
+default = []
+mutation = ["probare-core/mutation"]

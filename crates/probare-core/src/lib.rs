@@ -5,11 +5,13 @@
 
 pub mod error;
 pub mod int;
+pub mod mutation;
 pub mod solver;
 pub mod span;
 
 pub use error::RuntimeError;
 pub use int::IntTy;
+pub use mutation::{is_mutant_active, MutantInfo, MUTANTS};
 pub use solver::{OpaqueModel, ReplayResult, SolverResult};
 pub use span::Span;
 

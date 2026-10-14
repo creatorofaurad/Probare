@@ -20,3 +20,11 @@ probare-ir = { path = "../probare-ir" }
 [dev-dependencies]
 probare-syntax = { path = "../probare-syntax" }
 probare-interp = { path = "../probare-interp" }
+
+[features]
+default = []
+mutation = [
+    "probare-core/mutation",
+    "probare-sema/mutation",
+    "probare-ir/mutation",
+]

@@ -549,6 +549,20 @@ fn test_canary_suite_all_cases() {
         ));
     }
 
+    if let Ok(json_path) = std::env::var("PROBARE_CANARY_JSON") {
+        let mut json_out = String::from("[\n");
+        for (i, (case, exp, act, st)) in table_rows.iter().enumerate() {
+            let comma = if i + 1 < table_rows.len() { "," } else { "" };
+            let ok = st == "PASS";
+            json_out.push_str(&format!(
+                "  {{\"case\": \"{}\", \"expected\": \"{}\", \"actual\": \"{}\", \"status\": \"{}\", \"pass\": {}}}{}\n",
+                case, exp, act, st, ok, comma
+            ));
+        }
+        json_out.push_str("]\n");
+        let _ = fs::write(json_path, json_out);
+    }
+
     // Print summary table
     println!("\n{:=<90}", "");
     println!(

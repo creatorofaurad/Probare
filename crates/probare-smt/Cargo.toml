@@ -15,3 +15,7 @@ workspace = true
 [dependencies]
 probare-core = { path = "../probare-core" }
 probare-ir = { path = "../probare-ir" }
+
+[features]
+default = []
+mutation = ["probare-core/mutation", "probare-ir/mutation"]
