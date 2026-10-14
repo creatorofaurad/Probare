@@ -1,0 +1,6 @@
+fn req_hyp(a: u8) -> u8
+requires a < 250;
+ensures result == a + 1;
+{
+    return a + 1;
+}

@@ -1,0 +1,5 @@
+fn req_missing(a: u8) -> u8
+ensures result == a + 1;
+{
+    return a + 1;
+}

@@ -1,0 +1,6 @@
+fn cast_narrow(a: u16) -> u8
+ensures result == (a as u8);
+{
+    let b: u8 = a as u8;
+    return b;
+}

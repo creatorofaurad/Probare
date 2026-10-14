@@ -1,0 +1,6 @@
+fn cast_widen(a: u8) -> u16
+ensures result == (a as u16);
+{
+    let b: u16 = a as u16;
+    return b;
+}

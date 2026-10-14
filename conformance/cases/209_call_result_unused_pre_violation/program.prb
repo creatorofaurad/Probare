@@ -1,0 +1,14 @@
+fn check_val(x: u8) -> u8
+requires x < 50;
+ensures result == x;
+{
+    return x;
+}
+
+fn unused_call_bad(a: u8) -> u8
+requires a == 100;
+ensures result == a;
+{
+    let dummy: u8 = check_val(a);
+    return a;
+}

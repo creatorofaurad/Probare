@@ -1,0 +1,10 @@
+fn loop_init_bad() -> u8 {
+    let mut i: u8 = 0;
+    while i < 10
+        invariant i > 0;
+        decreases 10 - i;
+    {
+        i = i + 1;
+    }
+    return i;
+}

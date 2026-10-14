@@ -1,0 +1,19 @@
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn branch_call(flag: bool, x: u8) -> u8
+requires x < 100;
+ensures flag ==> result == x + 1;
+ensures !flag ==> result == x;
+{
+    let mut out: u8 = x;
+    if flag {
+        let r: u8 = inc(x);
+        out = r;
+    }
+    return out;
+}

@@ -1,0 +1,4 @@
+fn short_circuit_wrong(a: u8) -> bool {
+    let b: bool = 100 / a > 1 && a != 0;
+    return b;
+}

@@ -1,0 +1,8 @@
+fn copy_sem(arr: [u8; 4], v: u8) -> u8
+requires arr[0] == 42;
+ensures result == 42;
+{
+    let mut b: [u8; 4] = arr;
+    b[0] = v;
+    return arr[0];
+}

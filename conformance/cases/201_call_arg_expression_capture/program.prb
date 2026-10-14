@@ -1,0 +1,15 @@
+fn g(x: u8, y: u8) -> u8
+requires x >= y;
+ensures result == x - y;
+{
+    return x - y;
+}
+
+fn test_expr_capture(b: u8, a: u8) -> u8
+requires b == 2;
+requires a == 5;
+ensures result == 0;
+{
+    let r: u8 = g(b + 1, a);
+    return r;
+}

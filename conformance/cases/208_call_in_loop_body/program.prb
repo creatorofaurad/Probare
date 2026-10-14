@@ -1,0 +1,21 @@
+fn inc(x: u8) -> u8
+requires x < 255;
+ensures result == x + 1;
+{
+    return x + 1;
+}
+
+fn call_in_loop(n: u8) -> u8
+requires n <= 100;
+ensures result == n;
+{
+    let mut i: u8 = 0;
+    while i < n
+        invariant i <= n;
+        decreases n - i;
+    {
+        let next: u8 = inc(i);
+        i = next;
+    }
+    return i;
+}

@@ -1,0 +1,10 @@
+fn loop_decreases_wrong() -> u8 {
+    let mut i: u8 = 0;
+    while i < 10
+        invariant i <= 10;
+        decreases i;
+    {
+        i = i + 1;
+    }
+    return i;
+}

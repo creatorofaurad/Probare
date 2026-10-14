@@ -1,0 +1,12 @@
+fn ucmp(x: u8) -> u8
+requires x > 200;
+ensures result == 1;
+{
+    let mut r: u8 = 0;
+    if x > 150 {
+        r = 1;
+    } else {
+        r = 2;
+    }
+    return r;
+}

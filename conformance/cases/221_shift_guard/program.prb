@@ -1,0 +1,6 @@
+fn shift_guard(a: u8, s: u8) -> u8
+requires s < 8;
+ensures result == (a << s);
+{
+    return a << s;
+}
