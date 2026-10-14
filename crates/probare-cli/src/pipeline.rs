@@ -371,55 +371,51 @@ pub fn verify_function(
 
         // Helper to replay a model in the interpreter
         let run_replay = |model: &Model| -> (ReplayResult, Vec<String>) {
-            if model.bindings.is_empty() {
-                (ReplayResult::NotAttempted, Vec::new())
-            } else {
-                let mut entry_env = Env::new();
-                let mut all_bound = true;
-                let mut defaulted = Vec::new();
+            let mut entry_env = Env::new();
+            let mut all_bound = true;
+            let mut defaulted = Vec::new();
 
-                for param in &func.params {
-                    if let Some(mval) = model.get(&param.name) {
-                        // Present in model: must convert to valid interp value
-                        if let Some(val) = model_value_to_interp_value(mval, &param.ty) {
-                            entry_env.insert_var(param.var, val.clone());
-                            entry_env.insert(param.name.clone(), val);
-                        } else {
-                            all_bound = false;
-                            break;
-                        }
-                    } else if !ob_free_vars.contains(&param.name) {
-                        // Absent from model AND not in obligation formula: default to zero of its type
-                        let default_val = default_value_for_type(&param.ty);
-                        entry_env.insert_var(param.var, default_val.clone());
-                        entry_env.insert(param.name.clone(), default_val);
-                        defaulted.push(param.name.clone());
+            for param in &func.params {
+                if let Some(mval) = model.get(&param.name) {
+                    // Present in model: must convert to valid interp value
+                    if let Some(val) = model_value_to_interp_value(mval, &param.ty) {
+                        entry_env.insert_var(param.var, val.clone());
+                        entry_env.insert(param.name.clone(), val);
                     } else {
-                        // Absent from model AND IS in formula: do NOT default
                         all_bound = false;
                         break;
                     }
-                }
-
-                defaulted.sort();
-
-                if !all_bound {
-                    (ReplayResult::NotAttempted, Vec::new())
+                } else if !ob_free_vars.contains(&param.name) {
+                    // Absent from model AND not in obligation formula: default to zero of its type
+                    let default_val = default_value_for_type(&param.ty);
+                    entry_env.insert_var(param.var, default_val.clone());
+                    entry_env.insert(param.name.clone(), default_val);
+                    defaulted.push(param.name.clone());
                 } else {
-                    let replay_outcome =
-                        replay_fn_with_fuel(func, entry_env, all_funcs, config.replay_fuel);
-
-                    let res = match replay_outcome {
-                        ReplayOutcome::PreconditionViolated
-                        | ReplayOutcome::Success(_)
-                        | ReplayOutcome::OutOfFuel
-                        | ReplayOutcome::DecreasesViolated => ReplayResult::NotReproduced,
-                        ReplayOutcome::Error(_) | ReplayOutcome::PostconditionViolated => {
-                            ReplayResult::ConfirmedViolation
-                        }
-                    };
-                    (res, defaulted)
+                    // Absent from model AND IS in formula: do NOT default
+                    all_bound = false;
+                    break;
                 }
+            }
+
+            defaulted.sort();
+
+            if !all_bound {
+                (ReplayResult::NotAttempted, Vec::new())
+            } else {
+                let replay_outcome =
+                    replay_fn_with_fuel(func, entry_env, all_funcs, config.replay_fuel);
+
+                let res = match replay_outcome {
+                    ReplayOutcome::PreconditionViolated
+                    | ReplayOutcome::Success(_)
+                    | ReplayOutcome::OutOfFuel
+                    | ReplayOutcome::DecreasesViolated => ReplayResult::NotReproduced,
+                    ReplayOutcome::Error(_) | ReplayOutcome::PostconditionViolated => {
+                        ReplayResult::ConfirmedViolation
+                    }
+                };
+                (res, defaulted)
             }
         };
 

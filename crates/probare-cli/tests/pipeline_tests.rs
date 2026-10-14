@@ -365,13 +365,64 @@ fn simple_ret() -> u8 {
     };
 
     let report = require_ok(verify_source(source, &config));
-    // Task 2c: empty sat model must not become a usable model: treat as NotAttempted
     assert_eq!(
         report.outcome,
         Outcome::PossibleViolation,
         "expected PossibleViolation when model is empty, got {:?}",
         report.outcome
     );
+    for f in &report.functions {
+        for ob in &f.obligations {
+            assert_eq!(
+                ob.replay_result,
+                probare_verdict::ReplayResult::NotReproduced
+            );
+        }
+    }
+}
+
+#[test]
+fn test_zero_param_function_wrong_return_yields_refuted_confirmed() {
+    let source = r#"
+fn wrong_ret() -> u8
+ensures result == 100u8;
+{
+    return 0u8;
+}
+"#;
+    let config = PipelineConfig::default();
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(
+        report.outcome,
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: false
+        },
+        "zero-param function with violated ensures must be RefutedConfirmed, got {:?}",
+        report.outcome
+    );
+}
+
+#[test]
+fn test_empty_model_with_params_free_in_formula_still_not_attempted() {
+    let source = r#"
+fn binary_add(a: u8, b: u8) -> u8 {
+    return a + b;
+}
+"#;
+    let mock = Arc::new(|_query: &str, _ob: &probare_vcgen::Obligation| {
+        let empty_model = Model::default();
+        (
+            SolverAnswer::Sat(empty_model.clone()),
+            SolverAnswer::Sat(empty_model),
+        )
+    });
+    let config = PipelineConfig {
+        backend: SolverBackend::Mock(mock),
+        replay_fuel: 1_000,
+    };
+
+    let report = require_ok(verify_source(source, &config));
+    assert_eq!(report.outcome, Outcome::PossibleViolation);
     for f in &report.functions {
         for ob in &f.obligations {
             assert_eq!(
