@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use probare_core::ReplayResult as CoreReplayResult;
+use probare_core::{ReplayResult as CoreReplayResult, RuntimeError};
 use probare_driver::{is_available, run_solver, Model, ModelValue, SolverAnswer, SolverConfig};
 use probare_interp::{replay_fn_with_fuel, Env, ReplayOutcome, Value, DEFAULT_REPLAY_FUEL};
 use probare_ir::Formula;
@@ -64,6 +64,68 @@ impl From<probare_smt::ValidationError> for PipelineError {
 
 /// Mock solver runner closure returning answers for Z3 and cvc5.
 pub type MockRunner = Arc<dyn Fn(&str, &Obligation) -> (SolverAnswer, SolverAnswer) + Send + Sync>;
+
+/// Classify the runtime trap produced by a model replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrapKind {
+    /// Overflow / DivZero / ShiftRange: arithmetic safety.
+    Arithmetic,
+    /// Array index out of bounds.
+    IndexBounds,
+    /// Callee precondition failure.
+    Precondition,
+    /// Postcondition (ensures) failure.
+    Postcondition,
+    /// Loop invariant failure.
+    Invariant,
+    /// Loop decreases violation.
+    Decreases,
+    /// User assert failure.
+    Assert,
+    /// Interpreter-internal failure: never confirms any obligation.
+    Internal,
+    /// No trap (success, out of fuel, or entry precondition violated).
+    None,
+}
+
+fn trap_kind(outcome: &ReplayOutcome) -> TrapKind {
+    use ReplayOutcome::*;
+    match outcome {
+        Error(RuntimeError::Overflow)
+        | Error(RuntimeError::DivZero)
+        | Error(RuntimeError::ShiftRange) => TrapKind::Arithmetic,
+        Error(RuntimeError::OutOfBounds) => TrapKind::IndexBounds,
+        Error(RuntimeError::PreconditionFailed) => TrapKind::Precondition,
+        Error(RuntimeError::InvariantFailed) => TrapKind::Invariant,
+        Error(RuntimeError::AssertFail) => TrapKind::Assert,
+        Error(RuntimeError::Internal(_)) => TrapKind::Internal,
+        // Any future/unknown error kind is never treated as a confirmation.
+        Error(_) => TrapKind::Internal,
+        PostconditionViolated => TrapKind::Postcondition,
+        DecreasesViolated => TrapKind::Decreases,
+        // Entry-state requires violated: the model is not a valid counterexample.
+        PreconditionViolated | Success(_) | OutOfFuel => TrapKind::None,
+    }
+}
+
+/// Does this replay outcome confirm the obligation with the given label?
+/// Kind-matched confirmation: only a trap of the matching kind confirms.
+fn replay_confirms(label: &str, outcome: &ReplayOutcome) -> bool {
+    let t = trap_kind(outcome);
+    match label {
+        "call:pre" => t == TrapKind::Precondition,
+        "ensures:post" => t == TrapKind::Postcondition,
+        "loop:inv_entry" => t == TrapKind::Invariant,
+        "loop:preserve_and_decrease" => t == TrapKind::Invariant || t == TrapKind::Decreases,
+        "loop:dec_nonneg" => t == TrapKind::Decreases,
+        "assert:cond" => t == TrapKind::Assert,
+        // Array store index bounds.
+        "assign:index_bounds" => t == TrapKind::IndexBounds,
+        // All remaining labels are safety obligations: arithmetic safety, plus
+        // index bounds folded into `safe_expr` for array reads.
+        _ => t == TrapKind::Arithmetic || t == TrapKind::IndexBounds,
+    }
+}
 
 /// Solver backend strategy used by the pipeline.
 #[derive(Clone)]
@@ -406,14 +468,10 @@ pub fn verify_function(
                 let replay_outcome =
                     replay_fn_with_fuel(func, entry_env, all_funcs, config.replay_fuel);
 
-                let res = match replay_outcome {
-                    ReplayOutcome::PreconditionViolated
-                    | ReplayOutcome::Success(_)
-                    | ReplayOutcome::OutOfFuel
-                    | ReplayOutcome::DecreasesViolated => ReplayResult::NotReproduced,
-                    ReplayOutcome::Error(_) | ReplayOutcome::PostconditionViolated => {
-                        ReplayResult::ConfirmedViolation
-                    }
+                let res = if replay_confirms(&obligation.label, &replay_outcome) {
+                    ReplayResult::ConfirmedViolation
+                } else {
+                    ReplayResult::NotReproduced
                 };
                 (res, defaulted)
             }

@@ -224,7 +224,7 @@ fn loop_counter(n: u8) -> u8 {
 }
 
 #[test]
-fn test_replay_decreases_violation_yields_not_reproduced_and_unknown() {
+fn test_replay_decreases_violation_confirms_decreases_obligation() {
     // Loop where decreases expression increases instead of strictly decreasing
     let source = r#"
 fn bad_decreases(n: u8) -> u8 {
@@ -248,23 +248,29 @@ fn bad_decreases(n: u8) -> u8 {
     };
 
     let report = require_ok(verify_source(source, &config));
-    // Finding 1 / Task 2a: DecreasesViolated MUST map to NotReproduced (never ConfirmedViolation / Refuted)
+    // Spec Part B: a DecreasesViolated trap confirms a loop-decreases obligation
+    // (kind-matched), so the outcome is a confirmed refutation, not PossibleViolation.
     assert_eq!(
         report.outcome,
-        Outcome::PossibleViolation,
-        "expected PossibleViolation on decreases violation, got {:?}",
+        Outcome::RefutedConfirmed {
+            solver_unsound_suspected: false
+        },
+        "expected RefutedConfirmed on decreases violation, got {:?}",
         report.outcome
     );
+    let mut saw_confirmed_decreases = false;
     for f in &report.functions {
         for ob in &f.obligations {
-            if ob.outcome == Outcome::PossibleViolation {
+            if ob.obligation.label == "loop:preserve_and_decrease" {
+                saw_confirmed_decreases = true;
                 assert_eq!(
                     ob.replay_result,
-                    probare_verdict::ReplayResult::NotReproduced
+                    probare_verdict::ReplayResult::ConfirmedViolation
                 );
             }
         }
     }
+    assert!(saw_confirmed_decreases, "no decreases obligation found");
 }
 
 #[test]

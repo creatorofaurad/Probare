@@ -64,7 +64,7 @@ pub fn exec_fn(
         };
         let passed = eval_expr(req, &mut ctx)?.as_bool()?;
         if !passed {
-            return Err(RuntimeError::AssertFail);
+            return Err(RuntimeError::PreconditionFailed);
         }
     }
 
@@ -193,8 +193,8 @@ pub fn exec_block(
     match exec_block_fueled(stmts, env, old_env, functions, &mut fuel) {
         Ok(outcome) => Ok(outcome),
         Err(StepError::Runtime(e)) => Err(e),
-        Err(StepError::DecreasesViolated) => Err(RuntimeError::AssertFail),
-        Err(StepError::OutOfFuel) => Err(RuntimeError::AssertFail),
+        Err(StepError::DecreasesViolated) => Err(RuntimeError::Internal("decreases violated")),
+        Err(StepError::OutOfFuel) => Err(RuntimeError::Internal("out of fuel")),
     }
 }
 
@@ -242,7 +242,9 @@ fn exec_block_fueled(
                         if env.get_var(*var_id).is_some() {
                             env.insert_var(*var_id, val);
                         } else {
-                            return Err(StepError::Runtime(RuntimeError::AssertFail));
+                            return Err(StepError::Runtime(RuntimeError::Internal(
+                                "assignment to unbound variable",
+                            )));
                         }
                     }
                     LValue::Index(var_id, idx_expr, _) => {
@@ -251,9 +253,9 @@ fn exec_block_fueled(
                         if idx < 0 {
                             return Err(StepError::Runtime(RuntimeError::OutOfBounds));
                         }
-                        let arr_ref = env
-                            .get_var_mut(*var_id)
-                            .ok_or(StepError::Runtime(RuntimeError::AssertFail))?;
+                        let arr_ref = env.get_var_mut(*var_id).ok_or(StepError::Runtime(
+                            RuntimeError::Internal("array store target not found"),
+                        ))?;
                         match arr_ref {
                             Value::Array(ref mut elems) => {
                                 let uidx = idx as usize;
@@ -309,7 +311,7 @@ fn exec_block_fueled(
                         functions,
                     };
                     if !eval_expr(inv, &mut ctx)?.as_bool()? {
-                        return Err(StepError::Runtime(RuntimeError::AssertFail));
+                        return Err(StepError::Runtime(RuntimeError::InvariantFailed));
                     }
                 }
 
@@ -352,7 +354,7 @@ fn exec_block_fueled(
                             functions,
                         };
                         if !eval_expr(inv, &mut ctx)?.as_bool()? {
-                            return Err(StepError::Runtime(RuntimeError::AssertFail));
+                            return Err(StepError::Runtime(RuntimeError::InvariantFailed));
                         }
                     }
 
@@ -407,7 +409,9 @@ fn exec_block_fueled(
                 let callee = functions
                     .iter()
                     .find(|f| &f.name == name)
-                    .ok_or(StepError::Runtime(RuntimeError::AssertFail))?
+                    .ok_or(StepError::Runtime(RuntimeError::Internal(
+                        "callee not found in statement call",
+                    )))?
                     .clone();
                 let mut evaluated_args = Vec::with_capacity(args.len());
                 for arg in args {

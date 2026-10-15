@@ -40,9 +40,17 @@ pub fn is_mutant_active(id: &str) -> bool {
     }
 }
 
+/// Feature-off pass-through used by `mutant!`. The indirection defeats clippy's
+/// constant-folding, so `mutant!(id, buggy, false)` no longer collapses to a
+/// literal `false` (avoiding `eq_op` / `nonminimal_bool` under `-D warnings`).
+#[inline(always)]
+pub fn mutant_off<T>(correct: T) -> T {
+    correct
+}
+
 /// Defect injection macro.
 ///
-/// Under `#[cfg(not(feature = "mutation"))]`, expands directly to `$correct_expr`.
+/// Under `#[cfg(not(feature = "mutation"))]`, expands to `mutant_off($correct_expr)`.
 /// Under `#[cfg(feature = "mutation")]`, evaluates `$buggy_expr` if the mutant `$id` is active,
 /// otherwise `$correct_expr`.
 #[macro_export]
@@ -58,7 +66,7 @@ macro_rules! mutant {
         }
         #[cfg(not(feature = "mutation"))]
         {
-            $correct
+            $crate::mutation::mutant_off($correct)
         }
     }};
 }
