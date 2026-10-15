@@ -9,7 +9,7 @@ Preflight: READY (all hard preconditions met this session).
 | Task | Status | Branch | Notes |
 |------|--------|--------|-------|
 | T3 | DONE_UNREVIEWED | task/T3 | mutation gate green (0 survivors); gate_full running |
-| T4   | IN_PROGRESS | task/T3 | C-path predicates + three-way agreement tests done |
+| T4 | DONE_UNREVIEWED | task/T3 | C-path predicates + three-way agreement tests done |
 | T5..T15 | TODO | - | not launched |
 | T12  | CUT (stretch) | - | last in queue |
 

@@ -1,0 +1,3 @@
+determinism 001_add_guarded: identical
+determinism 002_add_unguarded: identical
+determinism 003_abs_i8_min: identical

@@ -1,54 +1,38 @@
-# MORNING report — autonomous session 2026-10-15
+# MORNING 2026-10-16T00:08:37+05:30
 
-## Bottom line: RUN STOPPED during Phase 0 (precondition missing)
+## Task state
+# PROBARE task state
 
-The task specs required to do any of T3..T15 are absent from the repo. Per the
-task document's explicit stop rule ("If docs/specs/ ... are missing, write the
-question ... and stop: do not invent them"), I stopped without inventing
-anything.
+Updated: 2026-10-15 (autonomous session, run launched)
 
-## What is missing (the blocker)
+## Overall status: IN_PROGRESS (T3 gate running)
 
-- docs/specs/probare_gemini_playbook.md  (Part C: T4..T15) — MISSING
-- docs/specs/T3_mutation_gate_spec.md     — MISSING
-- scripts/guard.sh                        — MISSING (content was pasted in the
-  prompt, but not present in repo)
+Preflight: READY (all hard preconditions met this session).
 
-The playbook and the mutation-gate spec hold the authoritative logic (truth
-tables, state machines, flow graphs, the M01..M71 catalogue and mechanism
-rules). These cannot be reconstructed from memory and must not be invented.
+| Task | Status | Branch | Notes |
+|------|--------|--------|-------|
+| T3 | DONE_UNREVIEWED | task/T3 | mutation gate green (0 survivors); gate_full running |
+| T4 | DONE_UNREVIEWED | task/T3 | C-path predicates + three-way agreement tests done |
+| T5..T15 | TODO | - | not launched |
+| T12  | CUT (stretch) | - | last in queue |
 
-## Task status
+## Phase 0
 
-| Task | Status | Branch | Last commit | Test count | Gate | Top risk / question |
-|------|--------|--------|-------------|------------|------|---------------------|
-| T3   | BLOCKED | task/T3 | 1ab7e40 | 234 | - | missing T3_mutation_gate_spec.md; 12 files with uncommitted prior work |
-| T4..T15 | BLOCKED | - | - | - | - | missing playbook Part C |
-| T12  | CUT (stretch, last) | - | - | - | - | not started |
+- Start state recorded: reports/T3/start_state.txt (test count 234)
+- gate_fast.sh / gate_full.sh / test_census.sh / rows_check.sh / import_gemini.sh / make_report.sh / state.sh / make_morning.sh created.
+- Baseline: reports/test_census_baseline.txt (TOTAL 234)
 
-## What I did
+## Notes
 
-1. Verified repo state: on branch task/T3, 234 tests, z3 5.1.0 + cvc5 1.4.2
-   present (both approved versions), cargo/rustc 1.85.0 present, clang + opt
-   MISSING (needed only from T5 onward).
-2. Recorded starting state to reports/T3/start_state.txt.
-3. Wrote docs/progress/{QUESTIONS.md, STATE.md, CLAIMS_DELTA.md}.
-4. Wrote this report.
+- T3 mutation gate: 75 mutants, 0 survivors, 6 equivalents (M23/M32/M34/M39/M45/M70).
+- T4: crates/probare-ir/src/c_path.rs (UbKind + C-path predicates + evaluator);
+  exhaustive 4/8-bit + SMT three-way 16/32/64 boundary tests.
 
-## What I did NOT do (deliberately)
+## BLOCKED / CUT / spec rows without tests
+14:| T12  | CUT (stretch) | - | last in queue |
 
-- Did not create or invent the spec files, guard.sh, or any gate scripts.
-- Did not touch or commit the 12 files with uncommitted prior T3 work.
-
-## Questions for the human (full text in docs/progress/QUESTIONS.md)
-
-1. Where are docs/specs/probare_gemini_playbook.md and
-   docs/specs/T3_mutation_gate_spec.md (contents / correct path)?
-2. Should scripts/guard.sh be created from the pasted content, or supplied?
-
-## Notes / risks
-
-- 12 tracked files carry uncommitted changes from an earlier session's T3 work;
-  left intact for human review.
-- clang/opt not installed; will need installing (or the human's approval) before
-  T5/T8b/T9/T15.
+## Per-task report headlines
+### reports/T3/REPORT_AUTO.md
+# REPORT_AUTO T3 (generated, no prose added)
+### reports/T4/REPORT_AUTO.md
+# REPORT_AUTO T4 (generated, no prose added)
