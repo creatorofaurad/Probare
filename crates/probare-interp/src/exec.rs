@@ -2,6 +2,7 @@
 
 use crate::eval::{eval_expr, Env, EvalContext};
 use crate::value::Value;
+use probare_core::mutant;
 use probare_core::RuntimeError;
 use probare_sema::{FnDecl, LValue, Stmt};
 
