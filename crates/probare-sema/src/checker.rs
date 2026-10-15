@@ -107,10 +107,11 @@ impl Checker {
 
     fn check_fn_decl(&mut self, f: &syn::FnDecl) -> Result<FnDecl, SemaError> {
         // 1. Check duplicate function name
-        if self
-            .checked_functions
-            .iter()
-            .any(|existing| existing.name == f.name)
+        if !probare_core::mutant!("M68", true, false)
+            && self
+                .checked_functions
+                .iter()
+                .any(|existing| existing.name == f.name)
         {
             return Err(SemaError::new(
                 "E0002",
@@ -1175,7 +1176,7 @@ impl Checker {
                     }
                 }
 
-                if !target_ity.contains(*val) {
+                if !target_ity.contains(*val) && !probare_core::mutant!("M69", true, false) {
                     return Err(SemaError::new(
                         "E0008",
                         format!(

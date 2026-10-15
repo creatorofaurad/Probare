@@ -18,6 +18,9 @@ pub fn is_version_approved_in(
     solver_name: &str,
     version_output: &str,
 ) -> bool {
+    if probare_core::mutant!("M60", true, false) {
+        return true;
+    }
     for (name, ver) in approved_list {
         if *name == solver_name && version_output.contains(ver) {
             return true;

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use probare_core::mutant;
 use probare_ir::{Formula, Sort, Term};
 
 /// Determines if a symbol name conforms to the SMT-LIB 2.6 simple symbol syntax.
@@ -63,7 +64,13 @@ pub fn emit_term(term: &Term) -> String {
         Term::BoolLit(false) => "false".to_string(),
         Term::BitVecLit(v, w) => format!("(_ bv{v} {w})"),
 
-        Term::BVAdd(a, b) => format!("(bvadd {} {})", emit_term(a), emit_term(b)),
+        Term::BVAdd(a, b) => {
+            if mutant!("M49", true, false) {
+                format!("(bvsub {} {})", emit_term(a), emit_term(b))
+            } else {
+                format!("(bvadd {} {})", emit_term(a), emit_term(b))
+            }
+        }
         Term::BVSub(a, b) => format!("(bvsub {} {})", emit_term(a), emit_term(b)),
         Term::BVMul(a, b) => format!("(bvmul {} {})", emit_term(a), emit_term(b)),
         Term::BVUDiv(a, b) => format!("(bvudiv {} {})", emit_term(a), emit_term(b)),
@@ -103,8 +110,20 @@ pub fn emit_term(term: &Term) -> String {
 /// Emits an SMT-LIB 2 formula.
 pub fn emit_formula(formula: &Formula) -> String {
     match formula {
-        Formula::True => "true".to_string(),
-        Formula::False => "false".to_string(),
+        Formula::True => {
+            if mutant!("M47", true, false) {
+                "false".to_string()
+            } else {
+                "true".to_string()
+            }
+        }
+        Formula::False => {
+            if mutant!("M47", true, false) {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
         Formula::Var(name) => format_symbol(name),
         Formula::Not(p) => format!("(not {})", emit_formula(p)),
         Formula::And(list) => {
@@ -131,7 +150,13 @@ pub fn emit_formula(formula: &Formula) -> String {
         Formula::Iff(a, b) => format!("(= {} {})", emit_formula(a), emit_formula(b)),
         Formula::Eq(a, b) => format!("(= {} {})", emit_term(a), emit_term(b)),
 
-        Formula::BvULt(a, b) => format!("(bvult {} {})", emit_term(a), emit_term(b)),
+        Formula::BvULt(a, b) => {
+            if mutant!("M50", true, false) {
+                format!("(bvule {} {})", emit_term(a), emit_term(b))
+            } else {
+                format!("(bvult {} {})", emit_term(a), emit_term(b))
+            }
+        }
         Formula::BvULe(a, b) => format!("(bvule {} {})", emit_term(a), emit_term(b)),
         Formula::BvUGt(a, b) => format!("(bvugt {} {})", emit_term(a), emit_term(b)),
         Formula::BvUGe(a, b) => format!("(bvuge {} {})", emit_term(a), emit_term(b)),
@@ -375,10 +400,19 @@ pub fn emit_query(hypotheses: &[Formula], goal: &Formula) -> String {
     }
 
     // Refutation form: assert negated goal
-    out.push_str(&format!("(assert (not {}))\n", emit_formula(goal)));
+    if mutant!("M48", true, false) {
+        out.push_str(&format!("(assert {})\n", emit_formula(goal)));
+    } else {
+        out.push_str(&format!("(assert (not {}))\n", emit_formula(goal)));
+    }
 
     // Check-sat only (Phase 1)
-    out.push_str("(check-sat)\n");
+    if mutant!("M46", true, false) {
+        out.push_str("(check-sat-assuming (false))\n");
+    } else {
+        out.push_str("(check-sat)\n");
+    }
 
     out
 }
+

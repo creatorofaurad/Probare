@@ -1,6 +1,6 @@
 //! Weakest-precondition generator and obligation extraction (spec section 4.3).
 
-use probare_core::Span;
+use probare_core::{mutant, Span};
 use probare_ir::{safe_index, Formula, Sort, Term};
 use probare_sema::{ExprKind, FnDecl, LValue, Param, Stmt, Type, VarId, VarTable};
 
@@ -89,7 +89,9 @@ pub fn find_modified_outer_vars(
                     scan_stmts(else_block, declared_inside, modified);
                 }
                 Stmt::While { body, .. } => {
-                    scan_stmts(body, declared_inside, modified);
+                    if !mutant!("M43", true, false) {
+                        scan_stmts(body, declared_inside, modified);
+                    }
                 }
                 _ => {}
             }
@@ -195,20 +197,41 @@ impl<'a> VcGenContext<'a> {
 
                     for ens in &callee.ensures {
                         let mut f = expr_to_formula(ens, &callee.var_table, &callee.params);
-                        // Phase 1: Rename callee formal parameters to fresh intermediate names
-                        for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
-                            let p_sort = type_to_sort(&p.ty);
-                            f = f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
-                        }
-                        // Phase 2: Substitute fresh intermediate names with caller argument terms
-                        for (fresh_p, arg_t) in fresh_param_names.iter().zip(&arg_terms) {
-                            f = f.substitute(fresh_p, arg_t);
+                        let use_m01 = mutant!("M01", true, false);
+                        let use_m05 = mutant!("M05", true, false);
+                        if use_m01 {
+                            // M01: Sequential substitution
+                            let effective_args: Vec<Term> = if use_m05 {
+                                arg_terms.iter().rev().cloned().collect()
+                            } else {
+                                arg_terms.clone()
+                            };
+                            for (p, arg_t) in callee.params.iter().zip(&effective_args) {
+                                f = f.substitute(&p.name, arg_t);
+                            }
+                        } else {
+                            // Phase 1: Rename callee formal parameters to fresh intermediate names
+                            for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
+                                let p_sort = type_to_sort(&p.ty);
+                                f = f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                            }
+                            // Phase 2: Substitute fresh intermediate names with caller argument terms
+                            let effective_args: Vec<Term> = if use_m05 {
+                                arg_terms.iter().rev().cloned().collect()
+                            } else {
+                                arg_terms.clone()
+                            };
+                            for (fresh_p, arg_t) in fresh_param_names.iter().zip(&effective_args) {
+                                f = f.substitute(fresh_p, arg_t);
+                            }
                         }
                         // Substitute result := r_sym
                         f = f.substitute("result", &Term::Var(r_sym.clone(), r_sort.clone()));
+                        let f = mutant!("M07", Formula::True, f);
                         assume_conjuncts.push(f);
                     }
-                    let assume_g = Formula::and(assume_conjuncts);
+                    let mut assume_g = Formula::and(assume_conjuncts);
+                    assume_g = mutant!("M08", Formula::forall(r_sym.clone(), r_sort.clone(), assume_g), assume_g);
 
                     for check in &mut current_checks {
                         check.hypotheses.push(assume_g.clone());
@@ -218,18 +241,46 @@ impl<'a> VcGenContext<'a> {
                     for req in &callee.requires {
                         let mut safe_req = safe_expr(req, &callee.var_table, &callee.params);
                         let mut req_f = expr_to_formula(req, &callee.var_table, &callee.params);
-                        // Phase 1: Rename callee formal parameters to fresh intermediate names
-                        for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
-                            let p_sort = type_to_sort(&p.ty);
-                            safe_req = safe_req
-                                .substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort.clone()));
-                            req_f = req_f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                        let use_m02 = mutant!("M02", true, false);
+                        let use_m03 = mutant!("M03", true, false);
+                        let use_m04 = mutant!("M04", true, false);
+
+                        let effective_args: Vec<Term> = if use_m04 {
+                            arg_terms.iter().rev().cloned().collect()
+                        } else {
+                            arg_terms.clone()
+                        };
+
+                        if use_m02 {
+                            for (p, arg_t) in callee.params.iter().zip(&effective_args) {
+                                safe_req = safe_req.substitute(&p.name, arg_t);
+                            }
+                        } else {
+                            for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
+                                let p_sort = type_to_sort(&p.ty);
+                                safe_req = safe_req
+                                    .substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                            }
+                            for (fresh_p, arg_t) in fresh_param_names.iter().zip(&effective_args) {
+                                safe_req = safe_req.substitute(fresh_p, arg_t);
+                            }
                         }
-                        // Phase 2: Substitute fresh intermediate names with caller argument terms
-                        for (fresh_p, arg_t) in fresh_param_names.iter().zip(&arg_terms) {
-                            safe_req = safe_req.substitute(fresh_p, arg_t);
-                            req_f = req_f.substitute(fresh_p, arg_t);
+
+                        if use_m03 {
+                            for (p, arg_t) in callee.params.iter().zip(&effective_args) {
+                                req_f = req_f.substitute(&p.name, arg_t);
+                            }
+                        } else {
+                            for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
+                                let p_sort = type_to_sort(&p.ty);
+                                req_f = req_f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                            }
+                            for (fresh_p, arg_t) in fresh_param_names.iter().zip(&effective_args) {
+                                req_f = req_f.substitute(fresh_p, arg_t);
+                            }
                         }
+
+                        let req_f = mutant!("M06", Formula::True, req_f);
                         current_checks.insert(
                             0,
                             LabeledCheck {
@@ -326,17 +377,25 @@ impl<'a> VcGenContext<'a> {
 
                         let idx_64 = extend_to_64(idx_t.clone(), idx_w, idx_signed);
 
-                        let store_term = Term::Store(
-                            Box::new(Term::Var(a_name.clone(), arr_sort)),
-                            Box::new(idx_64),
-                            Box::new(rhs_t),
-                        );
+                        let store_term = if mutant!("M37", true, false) {
+                            Term::Var(a_name.clone(), arr_sort)
+                        } else {
+                            Term::Store(
+                                Box::new(Term::Var(a_name.clone(), arr_sort)),
+                                Box::new(idx_64),
+                                Box::new(rhs_t),
+                            )
+                        };
 
                         for check in &mut current_checks {
                             check.substitute(&a_name, &store_term);
                         }
 
-                        let bounds_goal = safe_index(idx_t, arr_len, idx_signed, idx_w);
+                        let bounds_goal = mutant!(
+                            "M21",
+                            Formula::True,
+                            safe_index(idx_t, arr_len, idx_signed, idx_w)
+                        );
 
                         current_checks.insert(
                             0,
@@ -380,15 +439,26 @@ impl<'a> VcGenContext<'a> {
                 let f_cond = expr_to_formula(cond, &self.func.var_table, &self.func.params);
                 let not_f_cond = Formula::negate(f_cond.clone());
 
+                let (then_cond, else_cond) = if mutant!("M19", true, false) {
+                    (not_f_cond.clone(), f_cond.clone())
+                } else {
+                    (f_cond.clone(), not_f_cond.clone())
+                };
+
                 let mut then_checks = self.wp_block(then_block, current_checks.clone())?;
                 for check in &mut then_checks {
-                    check.hypotheses.insert(0, f_cond.clone());
+                    check.hypotheses.insert(0, then_cond.clone());
                 }
 
-                let mut else_checks = self.wp_block(else_block, current_checks)?;
-                for check in &mut else_checks {
-                    check.hypotheses.insert(0, not_f_cond.clone());
-                }
+                let else_checks = if mutant!("M20", true, false) {
+                    Vec::new()
+                } else {
+                    let mut checks = self.wp_block(else_block, current_checks)?;
+                    for check in &mut checks {
+                        check.hypotheses.insert(0, else_cond.clone());
+                    }
+                    checks
+                };
 
                 let mut result = Vec::new();
                 result.push(LabeledCheck {
@@ -407,17 +477,20 @@ impl<'a> VcGenContext<'a> {
                 let f_cond = expr_to_formula(cond, &self.func.var_table, &self.func.params);
 
                 // Subsequent checks assume f_cond
-                for check in &mut current_checks {
-                    check.hypotheses.insert(0, f_cond.clone());
+                if !mutant!("M39", true, false) {
+                    for check in &mut current_checks {
+                        check.hypotheses.insert(0, f_cond.clone());
+                    }
                 }
 
+                let assert_goal = mutant!("M38", Formula::negate(f_cond.clone()), f_cond);
                 current_checks.insert(
                     0,
                     LabeledCheck {
                         label: "assert:cond".into(),
                         span: *span,
                         hypotheses: Vec::new(),
-                        goal: f_cond,
+                        goal: assert_goal,
                     },
                 );
                 current_checks.insert(
@@ -586,8 +659,11 @@ impl<'a> VcGenContext<'a> {
                 body,
                 span,
             } => {
-                let m_vars =
-                    find_modified_outer_vars(body, &self.func.params, &self.func.var_table);
+                let m_vars = if mutant!("M17", true, false) {
+                    Vec::new()
+                } else {
+                    find_modified_outer_vars(body, &self.func.params, &self.func.var_table)
+                };
 
                 let mut inv_conjuncts = Vec::new();
                 let mut loop_checks = Vec::new();
@@ -605,6 +681,8 @@ impl<'a> VcGenContext<'a> {
                         hypotheses: Vec::new(),
                         goal: s_inv,
                     });
+                    let f_inv = mutant!("M09", Formula::negate(f_inv.clone()), f_inv);
+                    let f_inv = mutant!("M10", Formula::True, f_inv);
                     loop_checks.push(LabeledCheck {
                         label: "loop:inv_entry".into(),
                         span: inv.span,
@@ -629,6 +707,7 @@ impl<'a> VcGenContext<'a> {
                 } else {
                     Formula::BvUGe(Box::new(t_dec.clone()), Box::new(Term::bv_lit(0, dec_w)))
                 };
+                let dec_nonneg = mutant!("M12", Formula::True, dec_nonneg);
 
                 // Helper to wrap formula with forall M
                 let quantify_m = |mut f: Formula| -> Formula {
@@ -664,14 +743,22 @@ impl<'a> VcGenContext<'a> {
                 let v0_sort = type_to_sort(&decreases.ty);
                 let v0_term = Term::Var(v0_name.clone(), v0_sort.clone());
 
-                let dec_decrease = if is_signed {
+                let dec_decrease = if mutant!("M14", true, false) {
+                    if is_signed {
+                        Formula::BvSLe(Box::new(t_dec.clone()), Box::new(v0_term.clone()))
+                    } else {
+                        Formula::BvULe(Box::new(t_dec.clone()), Box::new(v0_term.clone()))
+                    }
+                } else if is_signed {
                     Formula::BvSLt(Box::new(t_dec.clone()), Box::new(v0_term.clone()))
                 } else {
                     Formula::BvULt(Box::new(t_dec.clone()), Box::new(v0_term.clone()))
                 };
+                let dec_decrease = mutant!("M13", Formula::True, dec_decrease);
 
+                let inv_preserved = mutant!("M11", Formula::True, inv_formula.clone());
                 let loop_post_conjuncts =
-                    vec![inv_formula.clone(), s_dec, dec_nonneg, dec_decrease];
+                    vec![inv_preserved, s_dec, dec_nonneg, dec_decrease];
                 let loop_target = Formula::and(loop_post_conjuncts);
 
                 let preserve_target_check = LabeledCheck {
@@ -704,7 +791,9 @@ impl<'a> VcGenContext<'a> {
 
                 // 4. Exit obligation:
                 // forall M. (Inv AND not c) => Q
-                let exit_hyp = Formula::and(vec![inv_formula, not_f_cond]);
+                let exit_inv = mutant!("M15", Formula::True, inv_formula);
+                let exit_not_c = mutant!("M16", Formula::True, not_f_cond);
+                let exit_hyp = Formula::and(vec![exit_inv, exit_not_c]);
                 for q_check in current_checks {
                     let goal = quantify_m(Formula::implies(
                         exit_hyp.clone(),
@@ -758,7 +847,15 @@ pub fn generate_vc(func: &FnDecl, functions: &[FnDecl]) -> Result<Vec<Obligation
     let mut obl_id = 1u32;
 
     for check in body_checks {
-        let mut hyps = pre_f.clone();
+        if check.label == "ensures:post" && mutant!("M44", true, false) {
+            continue;
+        }
+
+        let mut hyps = if mutant!("M18", true, false) {
+            Vec::new()
+        } else {
+            pre_f.clone()
+        };
         hyps.extend(check.hypotheses);
 
         obligations.push(Obligation {
@@ -772,14 +869,20 @@ pub fn generate_vc(func: &FnDecl, functions: &[FnDecl]) -> Result<Vec<Obligation
     }
 
     if obligations.is_empty() {
+        let entry_hyps = if mutant!("M18", true, false) {
+            Vec::new()
+        } else {
+            pre_f
+        };
         obligations.push(Obligation {
             id: ObligationId(1),
             label: "safety:entry".into(),
             span: func.span,
-            hypotheses: pre_f,
+            hypotheses: entry_hyps,
             goal: Formula::True,
         });
     }
 
     Ok(obligations)
 }
+

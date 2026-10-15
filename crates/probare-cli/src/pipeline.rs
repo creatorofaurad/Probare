@@ -189,7 +189,7 @@ pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value>
                 return None;
             }
             let mut v = *value;
-            if ity.is_signed() {
+            if ity.is_signed() && !probare_core::mutant!("M63", true, false) {
                 let limit = 1i128 << (bit_width - 1);
                 if v >= limit {
                     v -= 1i128 << bit_width;

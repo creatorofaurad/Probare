@@ -51,11 +51,18 @@ pub fn parse_answer(
     is_timeout: bool,
 ) -> SolverAnswer {
     if is_timeout {
+        if probare_core::mutant!("M62", true, false) {
+            return SolverAnswer::Sat(Model::default());
+        }
         return SolverAnswer::Timeout;
     }
 
     if exit_code != Some(0) {
-        return SolverAnswer::Crash;
+        if probare_core::mutant!("M61", true, false) {
+            // fall through and ignore non-zero exit code
+        } else {
+            return SolverAnswer::Crash;
+        }
     }
 
     // Filter out comment lines and find meaningful tokens

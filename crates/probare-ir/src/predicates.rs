@@ -1,5 +1,7 @@
 //! Standard extend-and-compare safety predicates (spec section 4.3.5).
 
+use probare_core::mutant;
+
 use crate::formula::Formula;
 use crate::term::Term;
 
@@ -31,6 +33,9 @@ pub fn from_twos_complement(val: u128, width: u32) -> i128 {
 
 /// Computes safety predicate for addition `a + b`.
 pub fn safe_add(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
+    if mutant!("M28", true, false) {
+        return Formula::True;
+    }
     let ext_w = w + 1;
     if is_signed {
         let a_ext = Term::SignExtend(1, Box::new(a));
@@ -60,6 +65,9 @@ pub fn safe_add(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
 
 /// Computes safety predicate for subtraction `a - b`.
 pub fn safe_sub(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
+    if mutant!("M29", true, false) {
+        return Formula::True;
+    }
     if is_signed {
         let ext_w = w + 1;
         let a_ext = Term::SignExtend(1, Box::new(a));
@@ -82,6 +90,9 @@ pub fn safe_sub(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
 
 /// Computes safety predicate for multiplication `a * b`.
 pub fn safe_mul(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
+    if mutant!("M30", true, false) {
+        return Formula::True;
+    }
     let ext_w = 2 * w;
     if is_signed {
         let a_ext = Term::SignExtend(w, Box::new(a));
@@ -111,6 +122,9 @@ pub fn safe_mul(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
 
 /// Computes safety predicate for unary minus `-a`.
 pub fn safe_neg(a: Term, is_signed: bool, w: u32) -> Formula {
+    if mutant!("M31", true, false) {
+        return Formula::True;
+    }
     if is_signed {
         let min_val = 1u128 << (w - 1);
         Formula::negate(Formula::eq(a, Term::bv_lit(min_val, w)))
@@ -121,14 +135,22 @@ pub fn safe_neg(a: Term, is_signed: bool, w: u32) -> Formula {
 
 /// Computes safety predicate for division `a / b`.
 pub fn safe_div(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
-    let div_zero = Formula::negate(Formula::eq(b.clone(), Term::bv_lit(0, w)));
+    let div_zero = if mutant!("M24", true, false) {
+        Formula::True
+    } else {
+        Formula::negate(Formula::eq(b.clone(), Term::bv_lit(0, w)))
+    };
     if is_signed {
         let min_val = 1u128 << (w - 1);
         let minus_one = to_twos_complement(-1, w);
-        let overflow = Formula::and(vec![
-            Formula::eq(a, Term::bv_lit(min_val, w)),
-            Formula::eq(b, Term::bv_lit(minus_one, w)),
-        ]);
+        let overflow = if mutant!("M26", true, false) {
+            Formula::False
+        } else {
+            Formula::and(vec![
+                Formula::eq(a, Term::bv_lit(min_val, w)),
+                Formula::eq(b, Term::bv_lit(minus_one, w)),
+            ])
+        };
         Formula::and(vec![div_zero, Formula::negate(overflow)])
     } else {
         div_zero
@@ -137,17 +159,45 @@ pub fn safe_div(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
 
 /// Computes safety predicate for remainder `a % b`.
 pub fn safe_rem(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
-    safe_div(a, b, is_signed, w)
+    let div_zero = if mutant!("M25", true, false) {
+        Formula::True
+    } else {
+        Formula::negate(Formula::eq(b.clone(), Term::bv_lit(0, w)))
+    };
+    if is_signed {
+        let min_val = 1u128 << (w - 1);
+        let minus_one = to_twos_complement(-1, w);
+        let overflow = if mutant!("M27", true, false) {
+            Formula::False
+        } else {
+            Formula::and(vec![
+                Formula::eq(a, Term::bv_lit(min_val, w)),
+                Formula::eq(b, Term::bv_lit(minus_one, w)),
+            ])
+        };
+        Formula::and(vec![div_zero, Formula::negate(overflow)])
+    } else {
+        div_zero
+    }
 }
 
 /// Computes safety predicate for bitwise shift `a << amount` or `a >> amount`.
 pub fn safe_shift(amount: Term, is_signed: bool, w: u32) -> Formula {
     let limit = Term::bv_lit(w as u128, w);
     if is_signed {
-        Formula::and(vec![
-            Formula::BvSGe(Box::new(amount.clone()), Box::new(Term::bv_lit(0, w))),
-            Formula::BvSLt(Box::new(amount), Box::new(limit)),
-        ])
+        let ge_zero = if mutant!("M34", true, false) {
+            Formula::True
+        } else {
+            Formula::BvSGe(Box::new(amount.clone()), Box::new(Term::bv_lit(0, w)))
+        };
+        let lt_limit = if mutant!("M33", true, false) {
+            Formula::True
+        } else {
+            Formula::BvSLt(Box::new(amount), Box::new(limit))
+        };
+        Formula::and(vec![ge_zero, lt_limit])
+    } else if mutant!("M33", true, false) {
+        Formula::True
     } else {
         Formula::BvULt(Box::new(amount), Box::new(limit))
     }
@@ -164,10 +214,19 @@ pub fn safe_index(idx: Term, bound_n: u64, idx_signed: bool, idx_w: u32) -> Form
     let zero_term = Term::bv_lit(0, ext_w);
     let bound_term = Term::bv_lit(bound_n as u128, ext_w);
 
-    Formula::and(vec![
-        Formula::BvSGe(Box::new(idx_ext.clone()), Box::new(zero_term)),
-        Formula::BvSLt(Box::new(idx_ext), Box::new(bound_term)),
-    ])
+    let ge_check = if mutant!("M23", true, false) {
+        Formula::True
+    } else {
+        Formula::BvSGe(Box::new(idx_ext.clone()), Box::new(zero_term))
+    };
+
+    let lt_check = if mutant!("M22", true, false) {
+        Formula::BvSLe(Box::new(idx_ext), Box::new(bound_term))
+    } else {
+        Formula::BvSLt(Box::new(idx_ext), Box::new(bound_term))
+    };
+
+    Formula::and(vec![ge_check, lt_check])
 }
 
 /// Computes safety predicate for cast `e as T`.
@@ -188,8 +247,18 @@ pub fn safe_cast(e: Term, src_signed: bool, src_w: u32, dst_signed: bool, dst_w:
     let min_term = Term::bv_lit(to_twos_complement(dst_min, ext_w), ext_w);
     let max_term = Term::bv_lit(to_twos_complement(dst_max, ext_w), ext_w);
 
-    Formula::and(vec![
-        Formula::BvSGe(Box::new(e_ext.clone()), Box::new(min_term)),
-        Formula::BvSLe(Box::new(e_ext), Box::new(max_term)),
-    ])
+    let ge_check = if mutant!("M36", true, false) {
+        Formula::True
+    } else {
+        Formula::BvSGe(Box::new(e_ext.clone()), Box::new(min_term))
+    };
+
+    let le_check = if mutant!("M35", true, false) {
+        Formula::True
+    } else {
+        Formula::BvSLe(Box::new(e_ext), Box::new(max_term))
+    };
+
+    Formula::and(vec![ge_check, le_check])
 }
+

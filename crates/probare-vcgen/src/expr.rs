@@ -1,3 +1,4 @@
+use probare_core::mutant;
 use probare_ir::{
     safe_add, safe_cast, safe_div, safe_index, safe_mul, safe_neg, safe_rem, safe_shift, safe_sub,
     to_twos_complement, Formula, Sort, Term,
@@ -231,7 +232,12 @@ pub fn expr_to_formula(expr: &Expr, var_table: &VarTable, params: &[Param]) -> F
         ExprKind::Binary(BinOp::Lt, lhs, rhs) => {
             let tl = expr_to_term(lhs, var_table, params);
             let tr = expr_to_term(rhs, var_table, params);
-            if lhs.ty.is_signed() {
+            let is_signed = if mutant!("M42", true, false) {
+                true
+            } else {
+                lhs.ty.is_signed()
+            };
+            if is_signed {
                 Formula::BvSLt(Box::new(tl), Box::new(tr))
             } else {
                 Formula::BvULt(Box::new(tl), Box::new(tr))
@@ -240,7 +246,12 @@ pub fn expr_to_formula(expr: &Expr, var_table: &VarTable, params: &[Param]) -> F
         ExprKind::Binary(BinOp::Le, lhs, rhs) => {
             let tl = expr_to_term(lhs, var_table, params);
             let tr = expr_to_term(rhs, var_table, params);
-            if lhs.ty.is_signed() {
+            let is_signed = if mutant!("M42", true, false) {
+                true
+            } else {
+                lhs.ty.is_signed()
+            };
+            if is_signed {
                 Formula::BvSLe(Box::new(tl), Box::new(tr))
             } else {
                 Formula::BvULe(Box::new(tl), Box::new(tr))
@@ -249,7 +260,12 @@ pub fn expr_to_formula(expr: &Expr, var_table: &VarTable, params: &[Param]) -> F
         ExprKind::Binary(BinOp::Gt, lhs, rhs) => {
             let tl = expr_to_term(lhs, var_table, params);
             let tr = expr_to_term(rhs, var_table, params);
-            if lhs.ty.is_signed() {
+            let is_signed = if mutant!("M42", true, false) {
+                true
+            } else {
+                lhs.ty.is_signed()
+            };
+            if is_signed {
                 Formula::BvSGt(Box::new(tl), Box::new(tr))
             } else {
                 Formula::BvUGt(Box::new(tl), Box::new(tr))
@@ -258,7 +274,12 @@ pub fn expr_to_formula(expr: &Expr, var_table: &VarTable, params: &[Param]) -> F
         ExprKind::Binary(BinOp::Ge, lhs, rhs) => {
             let tl = expr_to_term(lhs, var_table, params);
             let tr = expr_to_term(rhs, var_table, params);
-            if lhs.ty.is_signed() {
+            let is_signed = if mutant!("M42", true, false) {
+                true
+            } else {
+                lhs.ty.is_signed()
+            };
+            if is_signed {
                 Formula::BvSGe(Box::new(tl), Box::new(tr))
             } else {
                 Formula::BvUGe(Box::new(tl), Box::new(tr))
@@ -348,13 +369,23 @@ pub fn safe_expr(expr: &Expr, var_table: &VarTable, params: &[Param]) -> Formula
                 let sl = safe_expr(lhs, var_table, params);
                 let sr = safe_expr(rhs, var_table, params);
                 let fl = expr_to_formula(lhs, var_table, params);
-                Formula::and(vec![sl, Formula::implies(fl, sr)])
+                let rhs_guard = if mutant!("M40", true, false) {
+                    sr
+                } else {
+                    Formula::implies(fl, sr)
+                };
+                Formula::and(vec![sl, rhs_guard])
             }
             BinOp::Or => {
                 let sl = safe_expr(lhs, var_table, params);
                 let sr = safe_expr(rhs, var_table, params);
                 let fl = expr_to_formula(lhs, var_table, params);
-                Formula::and(vec![sl, Formula::implies(Formula::negate(fl), sr)])
+                let rhs_guard = if mutant!("M41", true, false) {
+                    sr
+                } else {
+                    Formula::implies(Formula::negate(fl), sr)
+                };
+                Formula::and(vec![sl, rhs_guard])
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                 let sl = safe_expr(lhs, var_table, params);

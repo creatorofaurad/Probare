@@ -1,7 +1,7 @@
 //! Expression evaluation and absorbing error transitions (spec section 3.2, 3.3).
 
 use crate::value::Value;
-use probare_core::RuntimeError;
+use probare_core::{mutant, RuntimeError};
 use probare_sema::{BinOp, Expr, ExprKind, Type, UnOp, VarId};
 use std::collections::HashMap;
 
@@ -96,7 +96,7 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             .env
             .get_var(*var_id)
             .cloned()
-            .ok_or(RuntimeError::AssertFail),
+            .ok_or(RuntimeError::Internal("unbound variable")),
         ExprKind::Index(arr_expr, idx_expr) => {
             let arr_val = eval_expr(arr_expr, ctx)?;
             let idx_val = eval_expr(idx_expr, ctx)?;
@@ -109,6 +109,8 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
                     let uidx = idx as usize;
                     if uidx < elems.len() {
                         Ok(elems[uidx].clone())
+                    } else if mutant!("M66", true, false) && !elems.is_empty() {
+                        Ok(elems[uidx % elems.len()].clone())
                     } else {
                         Err(RuntimeError::OutOfBounds)
                     }
@@ -118,12 +120,21 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
         }
         ExprKind::Call(fn_name, args) => {
             // Function call evaluation: acyclic, earlier declared.
-            let callee = ctx
+            let callee_opt = ctx
                 .functions
                 .iter()
-                .find(|f| &f.name == fn_name)
-                .ok_or(RuntimeError::AssertFail)?
-                .clone();
+                .find(|f| &f.name == fn_name);
+
+            let callee = match callee_opt {
+                Some(f) => f.clone(),
+                None => {
+                    if mutant!("M71", true, false) {
+                        return Err(RuntimeError::AssertFail);
+                    } else {
+                        return Err(RuntimeError::Internal("callee not found"));
+                    }
+                }
+            };
 
             let mut evaluated_args = Vec::with_capacity(args.len());
             for arg in args {
@@ -138,7 +149,7 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             }
 
             let res = crate::exec::exec_fn(&callee, callee_env, ctx.functions)?;
-            res.ok_or(RuntimeError::AssertFail)
+            res.ok_or(RuntimeError::Internal("missing return value"))
         }
         ExprKind::Unary(op, inner) => {
             let v = eval_expr(inner, ctx)?;
@@ -171,9 +182,9 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             let v = eval_expr(inner, ctx)?;
             eval_cast(v, target_ty)
         }
-        ExprKind::Result => ctx.result_val.cloned().ok_or(RuntimeError::AssertFail),
+        ExprKind::Result => ctx.result_val.cloned().ok_or(RuntimeError::Internal("missing result value")),
         ExprKind::Old(inner) => {
-            let old_e = ctx.old_env.ok_or(RuntimeError::AssertFail)?;
+            let old_e = ctx.old_env.ok_or(RuntimeError::Internal("missing old environment"))?;
             let mut old_ctx = EvalContext {
                 env: old_e,
                 old_env: None,
@@ -315,8 +326,30 @@ fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value, RuntimeError> {
         (BinOp::Ge, Value::Int(_, ln), Value::Int(_, rn)) => Ok(Value::Bool(ln >= rn)),
 
         (BinOp::Add, Value::Int(ty, ln), Value::Int(_, rn)) => {
-            let res = ln.checked_add(rn).ok_or(RuntimeError::Overflow)?;
-            Value::new_int(ty, res)
+            if mutant!("M64", true, false) {
+                // Wrap on overflow instead of returning Error(Overflow)
+                let bit_width = ty.bits() as u32;
+                let mask = if bit_width == 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << bit_width) - 1
+                };
+                let sum = (ln as u128).wrapping_add(rn as u128) & mask;
+                let v = if ty.is_signed() {
+                    let limit = 1u128 << (bit_width - 1);
+                    if sum >= limit {
+                        (sum as i128) - (1i128 << bit_width)
+                    } else {
+                        sum as i128
+                    }
+                } else {
+                    sum as i128
+                };
+                Ok(Value::Int(ty, v))
+            } else {
+                let res = ln.checked_add(rn).ok_or(RuntimeError::Overflow)?;
+                Value::new_int(ty, res)
+            }
         }
         (BinOp::Sub, Value::Int(ty, ln), Value::Int(_, rn)) => {
             let res = ln.checked_sub(rn).ok_or(RuntimeError::Overflow)?;
@@ -328,6 +361,9 @@ fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value, RuntimeError> {
         }
         (BinOp::Div, Value::Int(ty, ln), Value::Int(_, rn)) => {
             if rn == 0 {
+                if mutant!("M65", true, false) {
+                    return Ok(Value::Int(ty, 0));
+                }
                 return Err(RuntimeError::DivZero);
             }
             if ty.is_signed() && ln == ty.min() && rn == -1 {

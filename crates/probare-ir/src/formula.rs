@@ -2,6 +2,7 @@
 
 use crate::sort::Sort;
 use crate::term::Term;
+use probare_core::mutant;
 
 /// First-order logic formulas with bit-vector comparisons and bounded quantifiers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -77,7 +78,7 @@ impl Formula {
             }
         }
         if flattened.is_empty() {
-            Formula::True
+            mutant!("M52", Formula::False, Formula::True)
         } else if flattened.len() == 1 {
             flattened.pop().unwrap_or(Formula::True)
         } else {
@@ -97,7 +98,7 @@ impl Formula {
             }
         }
         if flattened.is_empty() {
-            Formula::False
+            mutant!("M53", Formula::True, Formula::False)
         } else if flattened.len() == 1 {
             flattened.pop().unwrap_or(Formula::False)
         } else {
@@ -107,6 +108,9 @@ impl Formula {
 
     /// Constructs an implication `P => Q`.
     pub fn implies(antecedent: Formula, consequent: Formula) -> Self {
+        if mutant!("M51", true, false) {
+            return Formula::and(vec![antecedent, consequent]);
+        }
         match (&antecedent, &consequent) {
             (Formula::True, q) => q.clone(),
             (Formula::False, _) => Formula::True,
@@ -120,7 +124,13 @@ impl Formula {
         match inner {
             Formula::True => Formula::False,
             Formula::False => Formula::True,
-            Formula::Not(p) => *p,
+            Formula::Not(p) => {
+                if mutant!("M54", true, false) {
+                    Formula::False
+                } else {
+                    *p
+                }
+            }
             other => Formula::Not(Box::new(other)),
         }
     }
@@ -188,6 +198,9 @@ impl Formula {
 
     /// Substitutes free occurrences of `target_var` with `replacement` term.
     pub fn substitute(&self, target_var: &str, replacement: &Term) -> Formula {
+        if mutant!("M55", true, false) {
+            return self.clone();
+        }
         match self {
             Formula::True => Formula::True,
             Formula::False => Formula::False,

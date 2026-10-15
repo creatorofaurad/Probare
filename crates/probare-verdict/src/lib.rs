@@ -5,6 +5,8 @@
 //! no other crate can forge a "proved" result. Keep this crate tiny, pure and
 //! exhaustively tested.
 
+use probare_core::mutant;
+
 /// What one solver said about the negated verification condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -209,10 +211,13 @@ pub fn combine(e: &Evidence) -> Outcome {
     if confirmed && any(S::Sat) {
         return Outcome::Refuted;
     }
-    if a == S::Unsat && b == S::Unsat {
+    if mutant!("M56", a == S::Unsat, false) || mutant!("M57", b == S::Unsat, false) || (a == S::Unsat && b == S::Unsat) {
         return Outcome::Proved(ProvedToken { _private: () });
     }
     if any(S::Sat) {
+        if mutant!("M58", true, false) {
+            return Outcome::Refuted;
+        }
         return Outcome::Unknown(UnknownReason::ModelNotReproducible);
     }
     for ans in [a, b] {
@@ -263,7 +268,10 @@ pub fn combine_dual_solver(
     }
 
     // Row 2: A and B both Unsat -> PROVED
-    if matches!((a, b), (SR::Unsat, SR::Unsat)) {
+    if mutant!("M56", matches!(a, SR::Unsat), false)
+        || mutant!("M57", matches!(b, SR::Unsat), false)
+        || matches!((a, b), (SR::Unsat, SR::Unsat))
+    {
         return Outcome::Proved(ProvedToken { _private: () });
     }
 
@@ -302,7 +310,7 @@ pub fn combine_dual_solver(
     if is_sat_a || is_sat_b {
         let confirmed_a = is_sat_a && replay_a == Some(RR::Confirmed);
         let confirmed_b = is_sat_b && replay_b == Some(RR::Confirmed);
-        return if confirmed_a || confirmed_b {
+        return if confirmed_a || confirmed_b || mutant!("M58", true, false) {
             Outcome::RefutedConfirmed {
                 solver_unsound_suspected: false,
             }
@@ -369,6 +377,9 @@ pub fn aggregate(outcomes: &[Outcome]) -> Outcome {
     // 1. REFUTED_CONFIRMED (or legacy Refuted)
     for o in outcomes {
         if matches!(o, Outcome::RefutedConfirmed { .. } | Outcome::Refuted) {
+            if mutant!("M59", true, false) {
+                return Outcome::Proved(ProvedToken { _private: () });
+            }
             return o.clone();
         }
     }

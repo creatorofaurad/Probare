@@ -17,6 +17,12 @@ pub enum RuntimeError {
     OutOfBounds,
     /// An `assert` evaluated to false.
     AssertFail,
+    /// A function or callee precondition evaluated to false.
+    PreconditionFailed,
+    /// A loop invariant evaluated to false.
+    InvariantFailed,
+    /// An internal interpreter lookup or resolution failure.
+    Internal(&'static str),
 }
 
 impl RuntimeError {
@@ -28,6 +34,9 @@ impl RuntimeError {
             RuntimeError::ShiftRange => "shift_range",
             RuntimeError::OutOfBounds => "out_of_bounds",
             RuntimeError::AssertFail => "assert_fail",
+            RuntimeError::PreconditionFailed => "precondition_failed",
+            RuntimeError::InvariantFailed => "invariant_failed",
+            RuntimeError::Internal(_) => "internal_error",
         }
     }
 }
