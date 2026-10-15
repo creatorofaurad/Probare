@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# scripts/guard.sh <base-branch>   (default: main)
+set -uo pipefail
+base=${1:-main}
+bad=0
+for p in crates/probare-driver/src/manifest.rs docs/SOLVERS.md; do
+  if ! git diff --quiet "$base"...HEAD -- "$p"; then echo "PROTECTED FILE CHANGED: $p"; bad=1; fi
+done
+if git diff --name-status "$base"...HEAD -- 'conformance/cases/00*' 'conformance/cases/01[01]*' | grep -E '^(M|D|R)'; then
+  echo "ORIGINAL CONFORMANCE CASES MODIFIED"; bad=1
+fi
+if git diff "$base"...HEAD -- '*.rs' | grep -E '^-[[:space:]]*(#\[test\]|fn test_)'; then
+  echo "TEST LINES REMOVED"; bad=1
+fi
+if git diff "$base"...HEAD -- '*.rs' | grep -E '^\+.*(#\[ignore\]|#\[allow\(|todo!\(|unimplemented!\()'; then
+  echo "FORBIDDEN CONSTRUCT ADDED"; bad=1
+fi
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "WARNING: uncommitted changes in the working tree (guard checks committed history only)"
+fi
+if [ "$bad" -eq 0 ]; then echo "guard: OK"; fi
+exit $bad
