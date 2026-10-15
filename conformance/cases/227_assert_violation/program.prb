@@ -1,0 +1,6 @@
+fn assert_violation(x: u8) -> u8
+requires x == 200;
+{
+    assert x < 100;
+    return x;
+}

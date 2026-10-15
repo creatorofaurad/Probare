@@ -43,3 +43,34 @@ As proven above:
 
 ### Invariant & Invalidation Condition
 Like M45, M32 is conditionally equivalent if and only if parameters remain strictly immutable across function definitions.
+
+---
+
+## 3. M39: Drop assert condition assumption from subsequent WP
+
+### Mutant Definition
+In `crates/probare-vcgen/src/generator.rs` (`Stmt::Assert` handling):
+- Non-mutated: after `assert cond;`, the continuation checks carry `cond` as an
+  additional hypothesis.
+- Mutated: the hypothesis is dropped (M39).
+
+### Proof of Equivalence
+The WP computation is substitution-based: every `let`/assignment substitutes the
+assigned term into the continuation, and loop bodies havoc modified variables
+(whose only facts at exit are the loop invariant plus the negated condition).
+Consequently, an `assert cond` at a reachable point has exactly two cases:
+
+1. `cond` follows from the current hypotheses (requires, branch conditions,
+   substitutions, loop invariants). Then `cond` is already available to the
+   continuation independent of the assert's own hypothesis insertion, so adding
+   or dropping it changes nothing.
+2. `cond` does NOT follow from the current hypotheses. Then the `assert:cond`
+   obligation is refuted and the function is already non-Proved; the continuation
+   hypothesis is moot.
+
+In neither case does dropping the assert hypothesis change any verdict, because
+the assert hypothesis is never the *only* source of a fact the continuation
+needs. This relies on the current language: parameters immutable, no aliasing,
+arrays are values, loops summarized only by invariant + negated condition. If
+any of those change (e.g. aliasing, heap, or a richer loop summary), M39 must be
+re-audited and re-tested as a killable mutant.

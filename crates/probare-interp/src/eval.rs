@@ -545,4 +545,30 @@ mod tests {
             Err(RuntimeError::ShiftRange)
         );
     }
+
+    #[test]
+    fn internal_lookup_failure_is_not_confirming() {
+        // M71 maps a "callee not found" internal error to AssertFail (a
+        // confirming trap). Correct: Internal, which never confirms.
+        let dummy = dummy_span();
+        let e = Env::new();
+        let fns = vec![];
+        let mut ctx = EvalContext {
+            env: &e,
+            old_env: None,
+            result_val: None,
+            functions: &fns,
+        };
+        let call_unknown = Expr {
+            kind: ExprKind::Call("does_not_exist".to_string(), vec![]),
+            ty: Type::Int(IntTy::U8),
+            span: dummy,
+        };
+        let res = eval_expr(&call_unknown, &mut ctx);
+        assert!(
+            matches!(res, Err(RuntimeError::Internal(_))),
+            "expected Internal for unknown callee, got {:?}",
+            res
+        );
+    }
 }

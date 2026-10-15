@@ -50,7 +50,7 @@ run_canary() { # $1=id $2=filter(optional)
 }
 
 run_crate_tests() { # $1=id $2=crate
-  PROBARE_MUTANT="$1" cargo test -p "$2" --features mutation --lib >/dev/null 2>&1
+  PROBARE_MUTANT="$1" cargo test -p "$2" --features mutation >/dev/null 2>&1
 }
 
 killed=0; survived=0; fp=0

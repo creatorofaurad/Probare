@@ -412,3 +412,27 @@ impl std::ops::Not for Formula {
         Formula::negate(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn or_empty_is_false() {
+        // M53 makes this return True; correct is False.
+        assert_eq!(Formula::or(Vec::new()), Formula::False);
+    }
+
+    #[test]
+    fn double_negation_is_identity() {
+        // M54 makes this return False; correct is the inner formula.
+        let x = Formula::Var("x".into());
+        assert_eq!(Formula::negate(Formula::negate(x.clone())), x);
+    }
+
+    #[test]
+    fn and_empty_is_true() {
+        // M52 makes this return False; correct is True.
+        assert_eq!(Formula::and(Vec::new()), Formula::True);
+    }
+}

@@ -1,0 +1,14 @@
+fn g(a: u8, b: u8) -> u8
+requires a + b <= 250;
+ensures result == a + b;
+{
+    return a + b;
+}
+
+fn call_pre_safety_capture(b: u8, a: u8) -> u8
+requires b == 1;
+requires a == 200;
+{
+    let r: u8 = g(b, a);
+    return r;
+}

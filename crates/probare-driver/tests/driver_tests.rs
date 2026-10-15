@@ -83,6 +83,13 @@ fn test_parse_crash_on_nonzero_exit() {
 }
 
 #[test]
+fn test_parse_timeout_returns_timeout() {
+    // M62 maps timeout to Sat; the correct mapping is Timeout.
+    let answer = parse_answer("", "", None, true);
+    assert_eq!(answer, SolverAnswer::Timeout);
+}
+
+#[test]
 fn test_parse_malformed_output() {
     let stdout = "(error \"unsupported logic\")\n";
     let answer = parse_answer(stdout, "", Some(0), false);

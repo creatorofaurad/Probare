@@ -85,7 +85,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Sequential substitution in call precondition safety",
         location: "crates/probare-vcgen/src/generator.rs:242",
-        killer_suite: "conformance:005",
+        killer_suite: "conformance:225",
     },
     MutantInfo {
         id: "M03",
@@ -155,7 +155,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Drop loop decreases non-negative check",
         location: "crates/probare-vcgen/src/generator.rs:652",
-        killer_suite: "conformance:007",
+        killer_suite: "conformance:226",
     },
     MutantInfo {
         id: "M13",
@@ -337,14 +337,14 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Invert assert statement goal (prove not cond)",
         location: "crates/probare-vcgen/src/generator.rs:416",
-        killer_suite: "tests:vcgen",
+        killer_suite: "conformance:227",
     },
     MutantInfo {
         id: "M39",
         component: "probare-vcgen",
         description: "Drop assert statement condition assumption from subsequent WP",
         location: "crates/probare-vcgen/src/generator.rs:420",
-        killer_suite: "tests:vcgen",
+        killer_suite: "equivalent:docs/mutation_equivalents.md",
     },
     MutantInfo {
         id: "M40",
@@ -540,7 +540,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-interp",
         description: "Ignore assert statement failure in interpreter",
         location: "crates/probare-interp/src/exec.rs:381",
-        killer_suite: "tests:interp",
+        killer_suite: "conformance:227",
     },
     MutantInfo {
         id: "M68",

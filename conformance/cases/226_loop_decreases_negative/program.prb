@@ -1,0 +1,12 @@
+fn dec_goes_negative(n: i8) -> i8
+requires n == 0;
+{
+    let mut i: i8 = 0;
+    while i > -3
+        invariant i >= -3;
+        decreases i;
+    {
+        i = i - 1;
+    }
+    return i;
+}
