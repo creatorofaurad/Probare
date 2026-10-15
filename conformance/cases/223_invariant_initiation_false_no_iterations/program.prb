@@ -1,0 +1,12 @@
+fn init_bad(n: u8) -> u8
+    requires n == 0;
+{
+    let mut i: u8 = 0;
+    while i < n
+        invariant i == 1;
+        decreases n - i;
+    {
+        i = i + 1;
+    }
+    return i;
+}
