@@ -1,0 +1,4 @@
+# Killed-set ratchet (spec section 4). Lists every mutant id the harness has
+# killed so far. The harness fails if a previously killed id is no longer
+# killed or disappears from the registry. Populated after the first full run.
+ids = []

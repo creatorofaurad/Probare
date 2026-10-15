@@ -380,7 +380,7 @@ fn exec_block_fueled(
                     functions,
                 };
                 let passed = eval_expr(cond, &mut ctx)?.as_bool()?;
-                if !passed {
+                if !passed && !mutant!("M67", true, false) {
                     return Err(StepError::Runtime(RuntimeError::AssertFail));
                 }
             }
