@@ -17,20 +17,24 @@ fn max_s(w: u32) -> i128 {
 }
 
 fn pred_defined(f: &Formula) -> bool {
-    eval_formula(f, &HashMap::new()).expect("ground formula must evaluate")
+    match eval_formula(f, &HashMap::new()) {
+        Ok(v) => v,
+        Err(e) => panic!("ground formula must evaluate, got {e:?}"),
+    }
 }
 
 /// Independent reference: is the operation defined (spec T4 LOGIC table)?
 fn ref_defined(op: &str, a: u128, b: u128, w: u32) -> bool {
     let (sa, sb) = (sv(a, w), sv(b, w));
-    let (ua, ub) = (a & ((1u128 << w) - 1), b & ((1u128 << w) - 1));
+    let m = (1u128 << w) - 1;
+    let (ua, ub) = (a & m, b & m);
     match op {
         "add_nsw" => (min_s(w)..=max_s(w)).contains(&(sa + sb)),
-        "add_nuw" => ua + ub <= (1u128 << w) - 1,
+        "add_nuw" => ua + ub <= m,
         "sub_nsw" => (min_s(w)..=max_s(w)).contains(&(sa - sb)),
         "sub_nuw" => ua >= ub,
         "mul_nsw" => (min_s(w)..=max_s(w)).contains(&(sa * sb)),
-        "mul_nuw" => ua * ub <= (1u128 << w) - 1,
+        "mul_nuw" => ua * ub <= m,
         "sdiv" | "srem" => sb != 0 && !(sa == min_s(w) && sb == -1),
         "udiv" | "urem" => ub != 0,
         "shl" | "lshr" | "ashr" => ub < w as u128,

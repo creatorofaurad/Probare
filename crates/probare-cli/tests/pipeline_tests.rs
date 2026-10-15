@@ -224,7 +224,7 @@ fn loop_counter(n: u8) -> u8 {
 }
 
 #[test]
-fn test_replay_decreases_violation_confirms_decreases_obligation() {
+fn test_replay_decreases_violation_yields_not_reproduced_and_unknown() {
     // Loop where decreases expression increases instead of strictly decreasing
     let source = r#"
 fn bad_decreases(n: u8) -> u8 {
