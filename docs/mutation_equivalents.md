@@ -105,3 +105,19 @@ each have a live site and are killed. A mutant with no code site cannot change
 any verdict, so M70 is exempted from the killed requirement and recorded as a
 finding in reports/T3/coverage_matrix.md. It should be given a real site or
 removed by a human during review.
+
+---
+
+## 6. M34: Drop shift amount non-negative check for signed RHS
+
+### Mutant Definition
+In `crates/probare-ir/src/predicates.rs` (`safe_shift`): the signed-RHS branch
+checks `amount >= 0` in addition to `amount < w`. M34 drops the `>= 0` conjunct.
+
+### Proof of Equivalence
+The .prb semantic checker requires the shift amount to be unsigned `u8` (a signed
+shift amount is rejected with E0006, verified with an `i8` shift-amount program).
+Therefore the `is_signed` branch of `safe_shift` is unreachable for every
+well-typed program, and dropping its non-negative conjunct cannot change any
+verdict. If the grammar ever admits signed shift amounts, M34 becomes killable
+and must be re-tested.

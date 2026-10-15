@@ -1,0 +1,23 @@
+fn nested_loop(n: u8, m: u8) -> u8
+requires n < 5;
+requires m < 5;
+ensures result == 0;
+{
+    let mut i: u8 = 0;
+    let mut j: u8 = 0;
+    while i < n
+        invariant i <= n;
+        decreases n - i;
+    {
+        let mut k: u8 = 0;
+        while k < m
+            invariant k <= m;
+            decreases m - k;
+        {
+            k = k + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return j;
+}

@@ -1,0 +1,6 @@
+fn mul_overflow(a: u8, b: u8) -> u8
+requires a == 16;
+requires b == 16;
+{
+    return a * b;
+}

@@ -1,0 +1,5 @@
+fn cast_neg(a: i8) -> u8
+requires a == -1;
+{
+    return a as u8;
+}

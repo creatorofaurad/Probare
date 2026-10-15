@@ -1,0 +1,8 @@
+fn write_then_read(a: [u8; 4], v: u8) -> u8
+requires a[0] == 1;
+ensures result == v;
+{
+    let mut b: [u8; 4] = a;
+    b[0] = v;
+    return b[0];
+}

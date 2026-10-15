@@ -281,7 +281,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Drop multiplication overflow check",
         location: "crates/probare-ir/src/predicates.rs:75",
-        killer_suite: "conformance:112",
+        killer_suite: "conformance:235",
     },
     MutantInfo {
         id: "M31",
@@ -302,14 +302,14 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Drop shift amount upper bound check",
         location: "crates/probare-ir/src/predicates.rs:152",
-        killer_suite: "conformance:221",
+        killer_suite: "conformance:236",
     },
     MutantInfo {
         id: "M34",
         component: "probare-vcgen",
         description: "Drop shift amount non-negative check for signed RHS",
         location: "crates/probare-ir/src/predicates.rs:148",
-        killer_suite: "conformance:221",
+        killer_suite: "equivalent:docs/mutation_equivalents.md",
     },
     MutantInfo {
         id: "M35",
@@ -323,14 +323,14 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Drop narrowing cast lower bound check",
         location: "crates/probare-ir/src/predicates.rs:192",
-        killer_suite: "conformance:220",
+        killer_suite: "conformance:238",
     },
     MutantInfo {
         id: "M37",
         component: "probare-vcgen",
         description: "Assign to array in-place without Store term",
         location: "crates/probare-vcgen/src/generator.rs:330",
-        killer_suite: "conformance:222",
+        killer_suite: "conformance:240",
     },
     MutantInfo {
         id: "M38",
@@ -358,7 +358,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Drop short-circuit guard from || RHS safety",
         location: "crates/probare-vcgen/src/expr.rs:357",
-        killer_suite: "conformance:010",
+        killer_suite: "conformance:239",
     },
     MutantInfo {
         id: "M42",
@@ -372,7 +372,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Skip inner scan_stmts recursion on Stmt::While",
         location: "crates/probare-vcgen/src/generator.rs:92",
-        killer_suite: "conformance:208",
+        killer_suite: "conformance:241",
     },
     MutantInfo {
         id: "M44",

@@ -1,0 +1,5 @@
+fn shift_oob(a: u8, s: u8) -> u8
+requires s == 8;
+{
+    return a << s;
+}
