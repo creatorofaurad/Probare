@@ -172,7 +172,11 @@ impl<'a> VcGenContext<'a> {
                         .ok_or_else(|| VcError::UnknownFunction(name.clone()))?;
 
                     let fid = self.fresh_id();
-                    let r_sym = format!("ret_{}_{}", name, fid);
+                    let r_sym = mutant!(
+                        "M72",
+                        format!("ret_{}", name),
+                        format!("ret_{}_{}", name, fid)
+                    );
                     let r_sort = type_to_sort(&init.ty);
 
                     // Substitute x := r in current checks
@@ -237,8 +241,12 @@ impl<'a> VcGenContext<'a> {
                         assume_g
                     );
 
-                    for check in &mut current_checks {
-                        check.hypotheses.push(assume_g.clone());
+                    for (i, check) in current_checks.iter_mut().enumerate() {
+                        // M80: add the callee ensures assumption to only the first
+                        // continuation check, not all of them.
+                        if !mutant!("M80", true, false) || i == 0 {
+                            check.hypotheses.push(assume_g.clone());
+                        }
                     }
 
                     // Add Pre_g checks
@@ -286,15 +294,31 @@ impl<'a> VcGenContext<'a> {
                         }
 
                         let req_f = mutant!("M06", Formula::True, req_f);
-                        current_checks.insert(
-                            0,
-                            LabeledCheck {
-                                label: "call:pre".into(),
-                                span: *span,
-                                hypotheses: Vec::new(),
-                                goal: req_f,
-                            },
-                        );
+                        // M76: assume the callee precondition instead of proving it.
+                        if mutant!("M76", true, false) {
+                            for check in &mut current_checks {
+                                check.hypotheses.push(req_f.clone());
+                            }
+                            current_checks.insert(
+                                0,
+                                LabeledCheck {
+                                    label: "call:pre".into(),
+                                    span: *span,
+                                    hypotheses: Vec::new(),
+                                    goal: Formula::True,
+                                },
+                            );
+                        } else {
+                            current_checks.insert(
+                                0,
+                                LabeledCheck {
+                                    label: "call:pre".into(),
+                                    span: *span,
+                                    hypotheses: Vec::new(),
+                                    goal: req_f,
+                                },
+                            );
+                        }
                         current_checks.insert(
                             0,
                             LabeledCheck {
@@ -307,17 +331,19 @@ impl<'a> VcGenContext<'a> {
                     }
 
                     // Add safe(args)
-                    for arg in args.iter().rev() {
-                        let s_arg = safe_expr(arg, &self.func.var_table, &self.func.params);
-                        current_checks.insert(
-                            0,
-                            LabeledCheck {
-                                label: "call:arg_safe".into(),
-                                span: arg.span,
-                                hypotheses: Vec::new(),
-                                goal: s_arg,
-                            },
-                        );
+                    if !mutant!("M77", true, false) {
+                        for arg in args.iter().rev() {
+                            let s_arg = safe_expr(arg, &self.func.var_table, &self.func.params);
+                            current_checks.insert(
+                                0,
+                                LabeledCheck {
+                                    label: "call:arg_safe".into(),
+                                    span: arg.span,
+                                    hypotheses: Vec::new(),
+                                    goal: s_arg,
+                                },
+                            );
+                        }
                     }
 
                     Ok(current_checks)

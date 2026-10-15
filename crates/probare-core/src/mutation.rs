@@ -570,4 +570,32 @@ pub const MUTANTS: &[MutantInfo] = &[
         location: "crates/probare-interp/src/eval.rs:125",
         killer_suite: "tests:interp",
     },
+    MutantInfo {
+        id: "M72",
+        component: "probare-vcgen",
+        description: "Reuse the same result symbol name for every call site",
+        location: "crates/probare-vcgen/src/generator.rs:175",
+        killer_suite: "conformance:204",
+    },
+    MutantInfo {
+        id: "M76",
+        component: "probare-vcgen",
+        description: "Assume callee precondition instead of proving it",
+        location: "crates/probare-vcgen/src/generator.rs:293",
+        killer_suite: "conformance:209",
+    },
+    MutantInfo {
+        id: "M77",
+        component: "probare-vcgen",
+        description: "Drop call-argument safety obligations",
+        location: "crates/probare-vcgen/src/generator.rs:328",
+        killer_suite: "conformance:201",
+    },
+    MutantInfo {
+        id: "M80",
+        component: "probare-vcgen",
+        description: "Add callee ensures assumption to only the first continuation",
+        location: "crates/probare-vcgen/src/generator.rs:244",
+        killer_suite: "conformance:206",
+    },
 ];
