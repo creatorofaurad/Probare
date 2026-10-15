@@ -120,10 +120,7 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
         }
         ExprKind::Call(fn_name, args) => {
             // Function call evaluation: acyclic, earlier declared.
-            let callee_opt = ctx
-                .functions
-                .iter()
-                .find(|f| &f.name == fn_name);
+            let callee_opt = ctx.functions.iter().find(|f| &f.name == fn_name);
 
             let callee = match callee_opt {
                 Some(f) => f.clone(),
@@ -182,9 +179,14 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
             let v = eval_expr(inner, ctx)?;
             eval_cast(v, target_ty)
         }
-        ExprKind::Result => ctx.result_val.cloned().ok_or(RuntimeError::Internal("missing result value")),
+        ExprKind::Result => ctx
+            .result_val
+            .cloned()
+            .ok_or(RuntimeError::Internal("missing result value")),
         ExprKind::Old(inner) => {
-            let old_e = ctx.old_env.ok_or(RuntimeError::Internal("missing old environment"))?;
+            let old_e = ctx
+                .old_env
+                .ok_or(RuntimeError::Internal("missing old environment"))?;
             let mut old_ctx = EvalContext {
                 env: old_e,
                 old_env: None,

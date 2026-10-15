@@ -231,7 +231,11 @@ impl<'a> VcGenContext<'a> {
                         assume_conjuncts.push(f);
                     }
                     let mut assume_g = Formula::and(assume_conjuncts);
-                    assume_g = mutant!("M08", Formula::forall(r_sym.clone(), r_sort.clone(), assume_g), assume_g);
+                    assume_g = mutant!(
+                        "M08",
+                        Formula::forall(r_sym.clone(), r_sort.clone(), assume_g),
+                        assume_g
+                    );
 
                     for check in &mut current_checks {
                         check.hypotheses.push(assume_g.clone());
@@ -273,7 +277,8 @@ impl<'a> VcGenContext<'a> {
                         } else {
                             for (p, fresh_p) in callee.params.iter().zip(&fresh_param_names) {
                                 let p_sort = type_to_sort(&p.ty);
-                                req_f = req_f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
+                                req_f =
+                                    req_f.substitute(&p.name, &Term::Var(fresh_p.clone(), p_sort));
                             }
                             for (fresh_p, arg_t) in fresh_param_names.iter().zip(&effective_args) {
                                 req_f = req_f.substitute(fresh_p, arg_t);
@@ -757,8 +762,7 @@ impl<'a> VcGenContext<'a> {
                 let dec_decrease = mutant!("M13", Formula::True, dec_decrease);
 
                 let inv_preserved = mutant!("M11", Formula::True, inv_formula.clone());
-                let loop_post_conjuncts =
-                    vec![inv_preserved, s_dec, dec_nonneg, dec_decrease];
+                let loop_post_conjuncts = vec![inv_preserved, s_dec, dec_nonneg, dec_decrease];
                 let loop_target = Formula::and(loop_post_conjuncts);
 
                 let preserve_target_check = LabeledCheck {
@@ -885,4 +889,3 @@ pub fn generate_vc(func: &FnDecl, functions: &[FnDecl]) -> Result<Vec<Obligation
 
     Ok(obligations)
 }
-

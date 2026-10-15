@@ -211,7 +211,10 @@ pub fn combine(e: &Evidence) -> Outcome {
     if confirmed && any(S::Sat) {
         return Outcome::Refuted;
     }
-    if mutant!("M56", a == S::Unsat, false) || mutant!("M57", b == S::Unsat, false) || (a == S::Unsat && b == S::Unsat) {
+    if mutant!("M56", a == S::Unsat, false)
+        || mutant!("M57", b == S::Unsat, false)
+        || (a == S::Unsat && b == S::Unsat)
+    {
         return Outcome::Proved(ProvedToken { _private: () });
     }
     if any(S::Sat) {

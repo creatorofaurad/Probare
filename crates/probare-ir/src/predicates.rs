@@ -261,4 +261,3 @@ pub fn safe_cast(e: Term, src_signed: bool, src_w: u32, dst_signed: bool, dst_w:
 
     Formula::and(vec![ge_check, le_check])
 }
-
