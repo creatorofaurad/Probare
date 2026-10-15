@@ -1,0 +1,6 @@
+fn div_min(a: i8, b: i8) -> i8
+requires a == -128;
+requires b == -1;
+{
+    return a / b;
+}

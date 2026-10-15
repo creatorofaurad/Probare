@@ -1,0 +1,5 @@
+fn rem_zero(a: u8, b: u8) -> u8
+requires b == 0;
+{
+    return a % b;
+}

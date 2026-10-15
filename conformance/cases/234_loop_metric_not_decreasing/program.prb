@@ -1,0 +1,12 @@
+fn flat_metric(n: u8) -> u8
+requires n == 3;
+{
+    let mut i: u8 = 0;
+    while i < n
+        invariant i <= n;
+        decreases n;
+    {
+        i = i + 1;
+    }
+    return i;
+}

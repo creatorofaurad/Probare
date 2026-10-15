@@ -1,0 +1,10 @@
+fn else_overflow(a: u8, b: u8) -> u8
+{
+    let mut out: u8 = 0;
+    if a >= b {
+        out = a - b;
+    } else {
+        out = b + 200;
+    }
+    return out;
+}

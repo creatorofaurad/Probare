@@ -74,3 +74,20 @@ needs. This relies on the current language: parameters immutable, no aliasing,
 arrays are values, loops summarized only by invariant + negated condition. If
 any of those change (e.g. aliasing, heap, or a richer loop summary), M39 must be
 re-audited and re-tested as a killable mutant.
+
+---
+
+## 4. M23: Drop array index non-negative lower bound check
+
+### Mutant Definition
+In `crates/probare-ir/src/predicates.rs` (`safe_index`):
+- Non-mutated: `safe_index` conjoins `idx >= 0` (lower bound) and `idx < n` (upper).
+- Mutated: the `idx >= 0` lower-bound conjunct is dropped (M23).
+
+### Proof of Equivalence
+The .prb grammar fixes the array index type to `u64` (unsigned; enforced by the
+semantic checker, which rejects signed indices — verified with a signed-index
+program that fails with E0006). For any unsigned `u64` index, `idx >= 0` holds
+identically, so the lower-bound conjunct is a tautology for every well-typed
+program. Dropping it therefore cannot change any verdict. If the grammar ever
+admits signed array indices, M23 becomes a killable mutant and must be re-tested.

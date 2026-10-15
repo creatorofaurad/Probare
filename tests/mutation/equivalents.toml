@@ -1,4 +1,4 @@
 # Mutants reviewed as semantically equivalent. Each id must have a matching
 # justification paragraph in docs/mutation_equivalents.md (spec 3.4/3.6).
 # The harness EXEMPTS these from the killed requirement.
-ids = ["M32", "M45", "M39"]
+ids = ["M32", "M45", "M39", "M23"]

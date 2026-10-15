@@ -1,0 +1,5 @@
+fn get_len(a: [u32; 4], i: u64) -> u32
+requires i == 4;
+{
+    return a[i];
+}
