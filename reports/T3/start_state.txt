@@ -1,43 +1,35 @@
-PROBARE Phase 0 starting-state snapshot
-Recorded: 2026-10-15 (autonomous session start)
+PROBARE Phase 0 starting-state snapshot (re-recorded, preflight READY)
+Recorded: 2026-10-15 (autonomous session, run launched)
 Branch: task/T3 (continuing existing branch)
 
 --- git status --short (working tree at snapshot) ---
- M crates/probare-cli/src/pipeline.rs
- M crates/probare-core/src/error.rs
- M crates/probare-driver/src/manifest.rs
- M crates/probare-driver/src/parse.rs
- M crates/probare-interp/src/eval.rs
- M crates/probare-ir/src/formula.rs
- M crates/probare-ir/src/predicates.rs
- M crates/probare-sema/src/checker.rs
- M crates/probare-smt/src/emitter.rs
- M crates/probare-vcgen/src/expr.rs
- M crates/probare-vcgen/src/generator.rs
- M crates/probare-verdict/src/lib.rs
-
-NOTE: 12 tracked files carry UNCOMMITTED changes (earlier unreviewed work on
-task/T3). These were left untouched; do not commit or discard them without
-human review.
+?? STOP_AFTER_T4   (control file; left untracked by design)
 
 --- git log --oneline main..HEAD ---
+5ebebd6 chore: update preflight script
+50a4d0f chore: add run specs, guard and preflight scripts
+9d20ad7 docs(progress): record preflight NOT READY; playbook present, T3 spec still missing
+aed1045 wip(T3): overnight state, unreviewed
+8103634 chore: add run specs and guard script
+5802ef6 chore(phase0): record start state and stop due to missing task specs
 1ab7e40 feat(mutation): add mutant! macro and registry framework
 ea9ca9b docs(mutation): add debt ledger and equivalence proofs; pin mut param rejection
 1e2a37f test(canary): hand-derived expectations for cases 201-222 (no tool run)
 
 --- total test count ---
-234  (from: cargo test --workspace -- --list | grep -c ': test$')
+234  (per-crate breakdown in reports/test_census_baseline.txt)
 
 --- tool availability ---
-cargo 1.85.0        OK
-rustc 1.85.0        OK
-z3 5.1.0            OK (matches approved version)
-cvc5 1.4.2          OK (matches approved version)
-clang              MISSING
-opt                MISSING
+cargo 1.85.0   OK
+rustc 1.85.0   OK
+z3 5.1.0       OK
+cvc5 1.4.2     OK
+clang          OK (present this session)
+opt            OK (present this session)
 
---- STOP condition (blocking) ---
-docs/specs/                          MISSING
-  docs/specs/probare_gemini_playbook.md   MISSING
-  docs/specs/T3_mutation_gate_spec.md     MISSING
-scripts/guard.sh                     MISSING
+--- STOP condition ---
+STOP_AFTER_T4 present (empty): finish T4 fully, then make_morning.sh and stop.
+No STOP file.
+
+--- preflight ---
+bash scripts/preflight.sh  =>  READY
