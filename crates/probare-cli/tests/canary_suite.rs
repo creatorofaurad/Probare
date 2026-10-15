@@ -332,6 +332,16 @@ fn test_canary_suite_all_cases() {
         .collect();
     entries.sort();
 
+    // Optional single-case filter (used by the mutation harness to run only the
+    // expected killer canary for a mutant).
+    if let Ok(filter) = std::env::var("PROBARE_CANARY_FILTER") {
+        entries.retain(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains(&filter))
+                .unwrap_or(false)
+        });
+    }
+
     assert!(
         !entries.is_empty(),
         "no test cases found in {}",

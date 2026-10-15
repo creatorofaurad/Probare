@@ -575,7 +575,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Reuse the same result symbol name for every call site",
         location: "crates/probare-vcgen/src/generator.rs:175",
-        killer_suite: "conformance:204",
+        killer_suite: "conformance:205",
     },
     MutantInfo {
         id: "M76",
@@ -589,7 +589,7 @@ pub const MUTANTS: &[MutantInfo] = &[
         component: "probare-vcgen",
         description: "Drop call-argument safety obligations",
         location: "crates/probare-vcgen/src/generator.rs:328",
-        killer_suite: "conformance:201",
+        killer_suite: "conformance:224",
     },
     MutantInfo {
         id: "M80",
