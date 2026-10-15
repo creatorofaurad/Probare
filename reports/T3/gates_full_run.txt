@@ -1,0 +1,6 @@
+OK   gate_fast
+OK   test(10)
+OK   determinism
+OK   census
+OK   mutation
+exit=0
