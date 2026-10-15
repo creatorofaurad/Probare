@@ -91,3 +91,17 @@ program that fails with E0006). For any unsigned `u64` index, `idx >= 0` holds
 identically, so the lower-bound conjunct is a tautology for every well-typed
 program. Dropping it therefore cannot change any verdict. If the grammar ever
 admits signed array indices, M23 becomes a killable mutant and must be re-tested.
+
+---
+
+## 5. M70: Sequential substitution in caller return value (dead entry)
+
+### Status
+Registered in `crates/probare-core/src/mutation.rs` but has NO `mutant!` site in
+any source file (verified: `grep -rn '"M70"' crates/` matches only the registry).
+The described class (sequential substitution of the caller return value) is a
+duplicate of the call-substitution class already covered by M01/M02/M03, which
+each have a live site and are killed. A mutant with no code site cannot change
+any verdict, so M70 is exempted from the killed requirement and recorded as a
+finding in reports/T3/coverage_matrix.md. It should be given a real site or
+removed by a human during review.
