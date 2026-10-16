@@ -5,6 +5,7 @@ probare-driver       28
 probare-evidence     3
 probare-interp       10
 probare-ir           22
+probare-llvm         38
 probare-report       5
 probare-sema         62
 probare-smt          10
@@ -12,4 +13,4 @@ probare-syntax       31
 probare-vcgen        27
 probare-verdict      24
 probare-why3         0
-TOTAL 296
+TOTAL 334

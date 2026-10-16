@@ -9,6 +9,14 @@ use crate::mutation::MutantInfo;
 
 /// Lane G registry slice.
 pub const MUTANTS_G: &[MutantInfo] = &[
+    // T6 mutant
+    MutantInfo {
+        id: "M302",
+        component: "probare-llvm",
+        description: "labels: reverse sorting order of obligation labels",
+        location: "crates/probare-llvm/src/labels.rs:48",
+        killer_suite: "tests:probare-llvm",
+    },
     // T13 mutant
     MutantInfo {
         id: "M300",
