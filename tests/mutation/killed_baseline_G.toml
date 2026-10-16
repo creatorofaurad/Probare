@@ -2,4 +2,4 @@
 # far for Lane G (IDs M300..M399). The harness fails if a previously killed id
 # is no longer killed or disappears from the registry. Populated after the
 # first full run.
-ids = ["M300"]
+ids = ["M300", "M301"]
