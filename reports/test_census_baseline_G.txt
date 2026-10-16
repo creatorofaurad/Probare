@@ -1,5 +1,5 @@
 probare-assume       4
-probare-cli          66
+probare-cli          68
 probare-core         8
 probare-driver       28
 probare-evidence     3
@@ -13,4 +13,4 @@ probare-syntax       31
 probare-vcgen        27
 probare-verdict      24
 probare-why3         0
-TOTAL 342
+TOTAL 344
