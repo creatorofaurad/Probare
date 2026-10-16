@@ -25,6 +25,7 @@ probare-driver = { path = "../probare-driver" }
 probare-verdict = { path = "../probare-verdict" }
 probare-report = { path = "../probare-report" }
 probare-evidence = { path = "../probare-evidence" }
+probare-assume = { path = "../probare-assume" }
 
 [lib]
 name = "probare_cli"
@@ -46,4 +47,5 @@ mutation = [
     "probare-driver/mutation",
     "probare-verdict/mutation",
     "probare-evidence/mutation",
+    "probare-assume/mutation",
 ]

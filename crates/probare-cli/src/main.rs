@@ -10,7 +10,7 @@ const USAGE: &str = "\
 usage: probare <command> [options]
 
 commands:
-  check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>]   verify a Probare-core file
+  check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>] [--assume <file>]   verify a Probare-core file
   version                                    print version information";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +50,7 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut format = OutputFormat::Text;
     let mut export_evidence_dir: Option<std::path::PathBuf> = None;
     let mut check_evidence_dir: Option<std::path::PathBuf> = None;
+    let mut assume_file: Option<std::path::PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -103,6 +104,19 @@ fn run_check(args: &[String]) -> ExitCode {
                 check_evidence_dir = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--assume" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --assume");
+                    return ExitCode::from(exit::USAGE);
+                }
+                assume_file = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if arg.starts_with("--assume=") => {
+                let path = &arg["--assume=".len()..];
+                assume_file = Some(std::path::PathBuf::from(path));
+                i += 1;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unrecognized flag '{arg}'");
                 return ExitCode::from(exit::USAGE);
@@ -138,6 +152,24 @@ fn run_check(args: &[String]) -> ExitCode {
             return ExitCode::from(exit::USAGE);
         }
     };
+
+    let mut _active_assumptions = Vec::new();
+    if let Some(ref af) = assume_file {
+        let toml_str = match fs::read_to_string(af) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading assumptions file '{}': {e}", af.display());
+                return ExitCode::from(exit::ERROR);
+            }
+        };
+        match probare_assume::parse_assumptions(&toml_str) {
+            Ok(a) => _active_assumptions = a,
+            Err(e) => {
+                eprintln!("assumption_file_invalid: {e}");
+                return ExitCode::from(exit::ERROR);
+            }
+        }
+    }
 
     let source = match fs::read_to_string(&path_str) {
         Ok(s) => s,
