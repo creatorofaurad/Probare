@@ -10,7 +10,7 @@ const USAGE: &str = "\
 usage: probare <command> [options]
 
 commands:
-  check <file> [--format text|json|sarif]   verify a Probare-core file
+  check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>]   verify a Probare-core file
   version                                    print version information";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub fn main() -> ExitCode {
 fn run_check(args: &[String]) -> ExitCode {
     let mut file_path = None;
     let mut format = OutputFormat::Text;
+    let mut export_evidence_dir: Option<std::path::PathBuf> = None;
+    let mut check_evidence_dir: Option<std::path::PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -85,6 +87,22 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
+            "--export-evidence" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --export-evidence");
+                    return ExitCode::from(exit::USAGE);
+                }
+                export_evidence_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--check-evidence" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --check-evidence");
+                    return ExitCode::from(exit::USAGE);
+                }
+                check_evidence_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unrecognized flag '{arg}'");
                 return ExitCode::from(exit::USAGE);
@@ -96,6 +114,19 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
                 file_path = Some(path.to_string());
                 i += 1;
+            }
+        }
+    }
+
+    if let Some(ev_dir) = check_evidence_dir {
+        match probare_evidence::check_evidence(&ev_dir) {
+            Ok(()) => {
+                println!("CHECK OK: evidence valid");
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("evidence check failed: {e:?}");
+                return ExitCode::from(exit::ERROR);
             }
         }
     }
@@ -159,6 +190,29 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
             }
         }
+    }
+
+    if let Some(ev_dir) = export_evidence_dir {
+        let mut results_items = Vec::new();
+        for f in &report.functions {
+            for ob in &f.obligations {
+                results_items.push(probare_evidence::ResultItem {
+                    function: f.name.clone(),
+                    label: ob.obligation.label.clone(),
+                    verdict: ob.outcome.code().to_string(),
+                    solver_outcome: ob.outcome.code().to_string(),
+                });
+            }
+        }
+        let agg_verdict = report.outcome.code().to_string();
+        let _ = probare_evidence::export_evidence(
+            &ev_dir,
+            &std::path::PathBuf::from(&path_str),
+            &source,
+            &[],
+            &results_items,
+            &agg_verdict,
+        );
     }
 
     ExitCode::from(exit::exit_code_for(&report.outcome))

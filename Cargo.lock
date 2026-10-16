@@ -8,6 +8,7 @@ version = "0.0.0"
 dependencies = [
  "probare-core",
  "probare-driver",
+ "probare-evidence",
  "probare-interp",
  "probare-ir",
  "probare-report",
@@ -28,6 +29,15 @@ name = "probare-driver"
 version = "0.0.0"
 dependencies = [
  "probare-core",
+]
+
+[[package]]
+name = "probare-evidence"
+version = "0.0.0"
+dependencies = [
+ "probare-core",
+ "probare-report",
+ "probare-verdict",
 ]
 
 [[package]]
