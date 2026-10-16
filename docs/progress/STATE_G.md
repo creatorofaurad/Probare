@@ -2,7 +2,7 @@
 
 | Task | Status | Branch | Notes |
 |------|--------|--------|-------|
-| T13 | IN_PROGRESS | task/T13 | starting T13 evidence pack implementation |
+| T13 | DONE_UNREVIEWED | task/T13 | T13 evidence pack complete with 0 surviving mutants |
 | T10 | TODO | - | - |
 | T6  | TODO | - | - |
 | T11 | TODO | - | - |
