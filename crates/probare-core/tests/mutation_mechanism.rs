@@ -39,7 +39,7 @@ fn mutant_off_never_evaluates_buggy_arm() {
 #[cfg(feature = "mutation")]
 #[test]
 fn every_registry_id_has_exactly_one_site() {
-    use probare_core::MUTANTS;
+    use probare_core::all_mutants;
 
     let equivalents: std::collections::HashSet<&str> = ["M32", "M45"].iter().copied().collect();
 
@@ -49,7 +49,7 @@ fn every_registry_id_has_exactly_one_site() {
     // Whitespace-normalized so multi-line `mutant!(...)` calls still match.
     let normalized: String = src.chars().filter(|c| !c.is_whitespace()).collect();
 
-    for m in MUTANTS {
+    for m in all_mutants() {
         if equivalents.contains(m.id) {
             continue;
         }

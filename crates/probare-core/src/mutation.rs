@@ -71,7 +71,9 @@ macro_rules! mutant {
     }};
 }
 
-/// Master registry of all known verifier mutants M01..M71.
+/// Master registry of all known verifier mutants M01..M299 (Lane H slice,
+/// including the shared M01..M71 base). Lane G's M300..M399 slice lives in
+/// `mutation_g.rs`; use `all_mutants()` for the unified view.
 pub const MUTANTS: &[MutantInfo] = &[
     MutantInfo {
         id: "M01",
@@ -592,3 +594,10 @@ pub const MUTANTS: &[MutantInfo] = &[
         killer_suite: "conformance:206",
     },
 ];
+
+/// Unified iterator over every registered mutant across both lanes' slices.
+/// Consumers that must not miss a mutant (the mutation harness, the
+/// anti-dead-entry mechanism test) should iterate with this, not `MUTANTS`.
+pub fn all_mutants() -> impl Iterator<Item = &'static MutantInfo> {
+    MUTANTS.iter().chain(crate::mutation_g::MUTANTS_G.iter())
+}
