@@ -61,3 +61,12 @@ This ledger tracks verified architectural limitations, deferred mutant classific
   refuted case to PROVED when the obligation is dropped).
 - **Mutants:** M118 (drop Oob), M119 (drop Uninit), M120 (drop OobGep).
 - **Status:** All killed. No equivalent mutants.
+
+## 8. Lane G Feature Mutants (M300..M303)
+
+- **M300:** `crates/probare-evidence/src/lib.rs` (skip writing results.json). Killed in `crates/probare-cli/tests/g_t13_evidence.rs`.
+- **M301:** `crates/probare-assume/src/lib.rs` (bypass min > max range check). Killed in `crates/probare-cli/tests/g_t10_assumptions.rs`.
+- **M302:** `crates/probare-llvm/src/labels.rs` (reverse sorting order of obligation labels). Killed in `crates/probare-llvm/tests/g_t6_labels.rs`.
+- **M303:** `crates/probare-llvm/src/debuginfo.rs` (fabricate fake location when missing). Killed in `crates/probare-llvm/tests/g_t11_debuginfo.rs`.
+- **Status:** All killed, 0 survivors.
+

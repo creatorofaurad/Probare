@@ -89,7 +89,7 @@ pub fn find_modified_outer_vars(
                     scan_stmts(else_block, declared_inside, modified);
                 }
                 Stmt::While { body, .. } => {
-                    if !mutant!("M43", true, false) {
+                    if !mutant!("M43", true, false) && !mutant!("M87", true, false) {
                         scan_stmts(body, declared_inside, modified);
                     }
                 }
@@ -177,7 +177,11 @@ impl<'a> VcGenContext<'a> {
                         format!("ret_{}", name),
                         format!("ret_{}_{}", name, fid)
                     );
-                    let r_sort = type_to_sort(&init.ty);
+                    let r_sort = mutant!(
+                        "M78",
+                        Sort::BitVec(1),
+                        type_to_sort(&init.ty)
+                    );
 
                     // Substitute x := r in current checks
                     for check in &mut current_checks {
@@ -374,19 +378,22 @@ impl<'a> VcGenContext<'a> {
 
                 match lhs {
                     LValue::Var(var, _) => {
-                        let x_name = var_symbol(*var, &self.func.params, &self.func.var_table);
+                        let orig_x_name = var_symbol(*var, &self.func.params, &self.func.var_table);
+                        let x_name = mutant!("M73", format!("{}_wrong", orig_x_name), orig_x_name);
                         for check in &mut current_checks {
                             check.substitute(&x_name, &rhs_t);
                         }
-                        current_checks.insert(
-                            0,
-                            LabeledCheck {
-                                label: "assign:expr_safe".into(),
-                                span: rhs.span,
-                                hypotheses: Vec::new(),
-                                goal: s_rhs,
-                            },
-                        );
+                        if !mutant!("M81", true, false) {
+                            current_checks.insert(
+                                0,
+                                LabeledCheck {
+                                    label: "assign:expr_safe".into(),
+                                    span: rhs.span,
+                                    hypotheses: Vec::new(),
+                                    goal: s_rhs,
+                                },
+                            );
+                        }
                         Ok(current_checks)
                     }
                     LValue::Index(var, idx, lhs_span) => {
@@ -410,6 +417,12 @@ impl<'a> VcGenContext<'a> {
 
                         let store_term = if mutant!("M37", true, false) {
                             Term::Var(a_name.clone(), arr_sort)
+                        } else if mutant!("M82", true, false) {
+                            Term::Store(
+                                Box::new(Term::Var(a_name.clone(), arr_sort)),
+                                Box::new(rhs_t.clone()),
+                                Box::new(idx_64.clone()),
+                            )
                         } else {
                             Term::Store(
                                 Box::new(Term::Var(a_name.clone(), arr_sort)),
@@ -437,15 +450,17 @@ impl<'a> VcGenContext<'a> {
                                 goal: bounds_goal,
                             },
                         );
-                        current_checks.insert(
-                            0,
-                            LabeledCheck {
-                                label: "assign:rhs_safe".into(),
-                                span: rhs.span,
-                                hypotheses: Vec::new(),
-                                goal: s_rhs,
-                            },
-                        );
+                        if !mutant!("M81", true, false) {
+                            current_checks.insert(
+                                0,
+                                LabeledCheck {
+                                    label: "assign:rhs_safe".into(),
+                                    span: rhs.span,
+                                    hypotheses: Vec::new(),
+                                    goal: s_rhs,
+                                },
+                            );
+                        }
                         current_checks.insert(
                             0,
                             LabeledCheck {
@@ -477,8 +492,10 @@ impl<'a> VcGenContext<'a> {
                 };
 
                 let mut then_checks = self.wp_block(then_block, current_checks.clone())?;
-                for check in &mut then_checks {
-                    check.hypotheses.insert(0, then_cond.clone());
+                if !mutant!("M84", true, false) {
+                    for check in &mut then_checks {
+                        check.hypotheses.insert(0, then_cond.clone());
+                    }
                 }
 
                 let else_checks = if mutant!("M20", true, false) {
@@ -492,12 +509,14 @@ impl<'a> VcGenContext<'a> {
                 };
 
                 let mut result = Vec::new();
-                result.push(LabeledCheck {
-                    label: "if:cond_safe".into(),
-                    span: cond.span,
-                    hypotheses: Vec::new(),
-                    goal: s_cond,
-                });
+                if !mutant!("M83", true, false) {
+                    result.push(LabeledCheck {
+                        label: "if:cond_safe".into(),
+                        span: cond.span,
+                        hypotheses: Vec::new(),
+                        goal: s_cond,
+                    });
+                }
                 result.extend(then_checks);
                 result.extend(else_checks);
 
@@ -553,8 +572,16 @@ impl<'a> VcGenContext<'a> {
                         });
 
                         for (ens_span, s_ens, f_ens) in &self.post_f {
-                            let s_subst = s_ens.substitute("result", &t_e);
-                            let f_subst = f_ens.substitute("result", &t_e);
+                            let s_subst = if mutant!("M74", true, false) {
+                                s_ens.clone()
+                            } else {
+                                s_ens.substitute("result", &t_e)
+                            };
+                            let f_subst = if mutant!("M74", true, false) {
+                                f_ens.clone()
+                            } else {
+                                f_ens.substitute("result", &t_e)
+                            };
 
                             return_checks.push(LabeledCheck {
                                 label: "ensures:safe".into(),
@@ -801,7 +828,9 @@ impl<'a> VcGenContext<'a> {
                 let b_checks = self.wp_block(body, vec![preserve_target_check])?;
 
                 let v_eq_v0 = Formula::eq(t_dec, v0_term);
-                let preserve_pre = Formula::and(vec![inv_formula.clone(), f_cond, v_eq_v0]);
+                let inv_assumed = mutant!("M85", Formula::True, inv_formula.clone());
+                let cond_assumed = mutant!("M86", Formula::True, f_cond);
+                let preserve_pre = Formula::and(vec![inv_assumed, cond_assumed, v_eq_v0]);
 
                 for b_check in b_checks {
                     let mut goal = Formula::implies(
@@ -888,14 +917,30 @@ pub fn generate_vc(func: &FnDecl, functions: &[FnDecl]) -> Result<Vec<Obligation
         };
         hyps.extend(check.hypotheses);
 
+        let final_goal = if mutant!("M75", true, false) {
+            Formula::and(vec![check.goal, Formula::and(pre_f.clone())])
+        } else {
+            check.goal
+        };
+
+        let label = if mutant!("M97", obl_id == 1, false) {
+            "swapped:label".to_string()
+        } else {
+            check.label
+        };
+
         obligations.push(Obligation {
             id: ObligationId(obl_id),
-            label: check.label,
+            label,
             span: check.span,
             hypotheses: hyps,
-            goal: check.goal,
+            goal: final_goal,
         });
         obl_id += 1;
+    }
+
+    if mutant!("M96", obligations.len() > 1, false) {
+        obligations.pop();
     }
 
     if obligations.is_empty() {

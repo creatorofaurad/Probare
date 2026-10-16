@@ -3,11 +3,21 @@
 version = 4
 
 [[package]]
-name = "probare-cli"
+name = "probare-assume"
 version = "0.0.0"
 dependencies = [
  "probare-core",
+ "probare-verdict",
+]
+
+[[package]]
+name = "probare-cli"
+version = "0.0.0"
+dependencies = [
+ "probare-assume",
+ "probare-core",
  "probare-driver",
+ "probare-evidence",
  "probare-interp",
  "probare-ir",
  "probare-llvm",
@@ -29,6 +39,15 @@ name = "probare-driver"
 version = "0.0.0"
 dependencies = [
  "probare-core",
+]
+
+[[package]]
+name = "probare-evidence"
+version = "0.0.0"
+dependencies = [
+ "probare-core",
+ "probare-report",
+ "probare-verdict",
 ]
 
 [[package]]

@@ -1,0 +1,4 @@
+Z.Z2 | author the pilot-readiness corpus: 30 small embedded-style C functions in conformance-c/cases/900-949
+Z.Z3 | docs/ARCHITECTURE_DELTA.md from commands only (cargo metadata, probare --help, exit.rs, report schema)
+Z.Z4 | docs/progress/CLAIMS_DELTA.md: claims now ESTABLISHED with test names and report files; spec rows without a test as OPEN
+Z.Z5 | docs/mutation_debt.md rows updated

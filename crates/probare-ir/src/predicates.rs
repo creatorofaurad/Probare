@@ -36,7 +36,7 @@ pub fn safe_add(a: Term, b: Term, is_signed: bool, w: u32) -> Formula {
     if mutant!("M28", true, false) {
         return Formula::True;
     }
-    let ext_w = w + 1;
+    let ext_w = mutant!("M91", w, w + 1);
     if is_signed {
         let a_ext = Term::SignExtend(1, Box::new(a));
         let b_ext = Term::SignExtend(1, Box::new(b));
@@ -126,7 +126,7 @@ pub fn safe_neg(a: Term, is_signed: bool, w: u32) -> Formula {
         return Formula::True;
     }
     if is_signed {
-        let min_val = 1u128 << (w - 1);
+        let min_val = mutant!("M94", (1u128 << (w - 1)) + 1, 1u128 << (w - 1));
         Formula::negate(Formula::eq(a, Term::bv_lit(min_val, w)))
     } else {
         Formula::False
@@ -232,7 +232,7 @@ pub fn safe_index(idx: Term, bound_n: u64, idx_signed: bool, idx_w: u32) -> Form
 /// Computes safety predicate for cast `e as T`.
 pub fn safe_cast(e: Term, src_signed: bool, src_w: u32, dst_signed: bool, dst_w: u32) -> Formula {
     let ext_w = src_w.max(dst_w) + 1;
-    let e_ext = if src_signed {
+    let e_ext = if mutant!("M95", !src_signed, src_signed) {
         Term::SignExtend(ext_w - src_w, Box::new(e))
     } else {
         Term::ZeroExtend(ext_w - src_w, Box::new(e))

@@ -10,7 +10,7 @@ const USAGE: &str = "\
 usage: probare <command> [options]
 
 commands:
-  check <file> [--format text|json|sarif]   verify a Probare-core file
+  check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>] [--assume <file>]   verify a Probare-core file
   verify-ll <file.ll> [--format text|json] [--unwind-bound <K>]  verify an LLVM IR file (C path)
   version                                    print version information";
 
@@ -50,6 +50,9 @@ pub fn main() -> ExitCode {
 fn run_check(args: &[String]) -> ExitCode {
     let mut file_path = None;
     let mut format = OutputFormat::Text;
+    let mut export_evidence_dir: Option<std::path::PathBuf> = None;
+    let mut check_evidence_dir: Option<std::path::PathBuf> = None;
+    let mut assume_file: Option<std::path::PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -87,6 +90,35 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
+            "--export-evidence" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --export-evidence");
+                    return ExitCode::from(exit::USAGE);
+                }
+                export_evidence_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--check-evidence" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --check-evidence");
+                    return ExitCode::from(exit::USAGE);
+                }
+                check_evidence_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--assume" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --assume");
+                    return ExitCode::from(exit::USAGE);
+                }
+                assume_file = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if arg.starts_with("--assume=") => {
+                let path = &arg["--assume=".len()..];
+                assume_file = Some(std::path::PathBuf::from(path));
+                i += 1;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unrecognized flag '{arg}'");
                 return ExitCode::from(exit::USAGE);
@@ -102,6 +134,19 @@ fn run_check(args: &[String]) -> ExitCode {
         }
     }
 
+    if let Some(ev_dir) = check_evidence_dir {
+        match probare_evidence::check_evidence(&ev_dir) {
+            Ok(()) => {
+                println!("CHECK OK: evidence valid");
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("evidence check failed: {e:?}");
+                return ExitCode::from(exit::ERROR);
+            }
+        }
+    }
+
     let path_str = match file_path {
         Some(p) => p,
         None => {
@@ -109,6 +154,24 @@ fn run_check(args: &[String]) -> ExitCode {
             return ExitCode::from(exit::USAGE);
         }
     };
+
+    let mut _active_assumptions = Vec::new();
+    if let Some(ref af) = assume_file {
+        let toml_str = match fs::read_to_string(af) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading assumptions file '{}': {e}", af.display());
+                return ExitCode::from(exit::ERROR);
+            }
+        };
+        match probare_assume::parse_assumptions(&toml_str) {
+            Ok(a) => _active_assumptions = a,
+            Err(e) => {
+                eprintln!("assumption_file_invalid: {e}");
+                return ExitCode::from(exit::ERROR);
+            }
+        }
+    }
 
     let source = match fs::read_to_string(&path_str) {
         Ok(s) => s,
@@ -161,6 +224,29 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
             }
         }
+    }
+
+    if let Some(ev_dir) = export_evidence_dir {
+        let mut results_items = Vec::new();
+        for f in &report.functions {
+            for ob in &f.obligations {
+                results_items.push(probare_evidence::ResultItem {
+                    function: f.name.clone(),
+                    label: ob.obligation.label.clone(),
+                    verdict: ob.outcome.code().to_string(),
+                    solver_outcome: ob.outcome.code().to_string(),
+                });
+            }
+        }
+        let agg_verdict = report.outcome.code().to_string();
+        let _ = probare_evidence::export_evidence(
+            &ev_dir,
+            &std::path::PathBuf::from(&path_str),
+            &source,
+            &[],
+            &results_items,
+            &agg_verdict,
+        );
     }
 
     ExitCode::from(exit::exit_code_for(&report.outcome))

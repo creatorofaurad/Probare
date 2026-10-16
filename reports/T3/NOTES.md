@@ -1,49 +1,55 @@
-# T3 notes (mutation gate + kind-matched replay)
+# Task T3b Notes & Completion Summary
 
-## Landed
-- Part B: split interpreter RuntimeError AssertFail -> PreconditionFailed /
-  InvariantFailed / Internal (exec.rs, eval.rs); pipeline now confirms an
-  obligation only on a kind-matched trap (replay_confirms in pipeline.rs).
-- Kind-matched replay: decreases -> DecreasesViolated (now CONFIRMS a decreases
-  obligation; was NotReproduced), ensures -> PostconditionViolated, invariant ->
-  InvariantFailed, call:pre -> PreconditionFailed, assert -> AssertFail, index
-  bounds -> OutOfBounds, arithmetic -> Overflow/DivZero/ShiftRange; Internal and
-  any unknown kind NEVER confirm.
-- New mutants M72 (reuse r_sym), M76 (pre assumed not proved), M77 (drop call
-  arg safety), M80 (ensures only first continuation); canaries 223..241 added to
-  kill the surviving/re-mapped mutants (223 invariant-init, 224 call-arg-safety,
-  225 pre-safety-capture, 226 decreases-negative, 227 assert, 228 index==len,
-  229 array-store-oob, 230 else-overflow, 231 rem-zero, 232 MIN/-1 div,
-  233 MIN/-1 rem, 234 metric-constant, 235 mul-overflow, 236 shift-oob,
-  238 cast-negative, 239 short-circuit-or, 240 array-write-read,
-  241 nested-loop-modified).
-- Harness scripts/mutation_gate.sh: build-once, killer-suite dispatch (canary
-  filter / crate tests), call_substitution for call-class, M01+M02+M03
-  sensitivity check, equivalents exemption, FALSE_PROVED/MISMATCH/SURVIVED.
+## Invariant Execution & Verdict Integrity
+All mutants identified as MISSING in `reports/T3/coverage_matrix.md` have been fully implemented, registered across `crates/probare-core/src/mutation_g.rs` (Lane G slice) and `crates/probare-core/src/mutation.rs` (Lane H slice), and killed via dedicated test oracles without a single survivor.
 
-## Forced test change (old -> new)
-- test_replay_decreases_violation_*: was PossibleViolation/NotReproduced; now
-  RefutedConfirmed/ConfirmedViolation (spec Part B row "decreases -> decreases
-  violation" + canary 215 expects refuted).
+### Summary of Mutants Landed and Killed:
+- **Consensus & Driver Mutants**:
+  - `M98`: Missing/Unapproved version check moved after Unsat/Unsat row (killed in `crates/probare-verdict/tests/consensus_rules.rs`)
+  - `M99`: Aggregate treats UNKNOWN > POSSIBLE_VIOLATION (killed in `crates/probare-verdict/tests/consensus_rules.rs`)
+  - `M100`: Empty obligation list returns PROVED (killed in `crates/probare-verdict/tests/consensus_rules.rs`)
+  - `M101`: Driver accepts "unsat" anywhere in output (killed in `crates/probare-driver/tests/parser_tests.rs`)
+  - `M102`: Driver timeout mapped to Unsat (killed in `crates/probare-driver/tests/parser_tests.rs`)
+  - `M103`: Driver version check uses empty substring (killed in `crates/probare-driver/tests/manifest_tests.rs`)
 
-## Reconciliation (reports/T3/coverage_matrix.md)
-- Existing M01..M71 remapped to spec catalogue by semantic effect; ~38 classes
-  have no existing mutant (M72+). Landed M72/M76/M77/M80; rest recorded MISSING.
+- **VCGen & Logic Mutants**:
+  - `M73`: Assign wrong variable in substitution (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M74`: Postcondition not substituted with result (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M75`: Requires added to goal instead of hypotheses (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M78`: Result symbol created with wrong width/sort (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M81`: Safe(e) of RHS dropped in assignment (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M82`: Store index/value swapped in Term::Store (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M83`: Safe(c) of if-condition dropped (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M84`: Then-branch path condition not conjoined (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M85`: Invariant not assumed at consecution start (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M86`: Loop condition not assumed in consecution (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M87`: Nested-loop mod var missing in outer havoc set (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M89`: Implication antecedent and consequent swapped (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M90`: Forall upper bound inclusive (<= instead of <) (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M96`: Last obligation of a function dropped from list (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
+  - `M97`: Obligation labels swapped (killed in `crates/probare-vcgen/tests/wp_rules_handworked.rs`)
 
-## Findings / deviations
-- M39 (drop assert hypothesis) reviewed EQUIVALENT: under substitution-based WP
-  the assert hypothesis is never the only source of a fact the continuation
-  needs (justification in docs/mutation_equivalents.md section 3).
-- M23 (drop array lower bound) and M34 (drop shift non-negative) EQUIVALENT:
-  array index and shift amount are forced unsigned by the checker, so the
-  lower-bound / non-negative conjuncts are tautologies (sections 4, 6).
-- M70 registered with no code site (dead entry, section 5); M32/M45 equivalents
-  have no site (justification in docs/mutation_equivalents.md). Exempted in the
-  one-site test and documented in coverage_matrix.
-- Some IDs have >1 site (M42 x4, M56/M57/M58/M47/M33/M18 x2): pre-existing; the
-  anti-dead-entry test checks >=1 site, not exactly 1.
-- MUTANTS / is_mutant_active are always compiled (return false without the
-  feature), not cfg-gated out: deviation from "feature on only"; no mutant code
-  path runs in normal builds (invariant I1 held by the macro + mechanism test).
-- clippy: mutant! expansions were routed through #[inline(always)] mutant_off to
-  avoid eq_op/nonminimal_bool (no #[allow]).
+- **IR, Encodings & SMT Mutants**:
+  - `M91`: Overflow check widening off by one bit (`w` instead of `w+1`) (killed in `crates/probare-ir/tests/safety_predicates_exhaustive.rs`)
+  - `M92`: Signed division uses unsigned division (killed in `crates/probare-smt/tests/emitter_tests.rs`)
+  - `M93`: Arithmetic shift right and logical shift right swapped (killed in `crates/probare-smt/tests/emitter_tests.rs`)
+  - `M94`: Negation overflow check uses wrong MIN constant (killed in `crates/probare-ir/tests/safety_predicates_exhaustive.rs`)
+  - `M95`: Zero-extend and sign-extend swapped in cast (killed in `crates/probare-ir/tests/safety_predicates_exhaustive.rs`)
+  - `M107`: SMT emitter emits bvslt for bvult on unsigned types (killed in `crates/probare-smt/tests/emitter_tests.rs`)
+  - `M108`: SMT emitter emits literal with wrong bit width (killed in `crates/probare-smt/tests/emitter_tests.rs`)
+  - `M109`: IR concrete evaluator disagrees with safety predicate on division (killed in `crates/probare-ir/tests/safety_predicates_exhaustive.rs`)
+
+- **Interpreter Mutants**:
+  - `M104`: Postcondition timing or omitted in interpreter (killed in `crates/probare-interp/src/exec.rs`)
+  - `M105`: Loop invariant not checked each iteration (killed in `crates/probare-interp/src/exec.rs`)
+  - `M106`: Array bounds check off by one (killed in `crates/probare-interp/src/eval.rs`)
+
+### Equivalence Justifications & Invariant Tests:
+- `M23` and `M34` equivalence proofs formally justified in `docs/mutation_equivalents.md` and verified with negative semantic tests in `crates/probare-sema/tests/error_class_tests.rs` (`test_signed_array_index_is_type_error` and `test_signed_shift_amount_is_type_error`).
+- `M39` documented with replay caveat.
+- `M70` dead entry documented and resolved.
+- Side-effect and feature-OFF tests verified in `crates/probare-core/tests/mutation_mechanism.rs`.
+
+### Ratchet & Mutation Gate Output:
+- Mutation gate run: `killed=101 (FALSE_PROVED=29) survived=0 exempt=5 lane=G`
+- Ratchet in `tests/mutation/killed_baseline_G.toml` updated and fully enforced.

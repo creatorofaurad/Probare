@@ -1,0 +1,7 @@
+T14.H1 | verdict fuzz: random SolverResult pairs + replay results into consensus; PROVED iff A=Unsat, B=Unsat, versions approved
+T14.H2 | aggregation fuzz: random obligation verdict lists; PROVED iff non-empty and all PROVED; UNSUPPORTED/ERROR implies not PROVED
+T14.H3 | parser fuzz: random bytes and mutated valid .ll files into probare-llvm; assert no panic and result is verdict or explicit error
+T14.H4 | solver output fuzz: random and truncated stdout into model/answer parser; Malformed (never Unsat/Sat) for invalid format
+T14.H5 | differential sweep: fixed-seed random expression trees over integer arithmetic
+T14.H6 | kill-switch test: kill solver process mid-run -> result ERROR or UNKNOWN, never PROVED
+T14.H7 | timeout test: query exceeding timeout -> UNKNOWN, never PROVED

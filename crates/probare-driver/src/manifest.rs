@@ -22,7 +22,8 @@ pub fn is_version_approved_in(
         return true;
     }
     for (name, ver) in approved_list {
-        if *name == solver_name && version_output.contains(ver) {
+        let expected_sub = probare_core::mutant!("M103", "", *ver);
+        if *name == solver_name && version_output.contains(expected_sub) {
             return true;
         }
     }

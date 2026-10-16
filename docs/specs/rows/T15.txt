@@ -1,0 +1,9 @@
+T15.R001 | probare repro subcommand: --finding <label> --out <DIR>
+T15.R002 | bundle contains: README.md, harness.c, source.c, run.sh, expected.txt
+T15.R003 | run.sh contains exact clang command with UBSan flags and runs ./replay.bin
+T15.R004 | run.sh exits 0 iff the sanitizer message in expected.txt appears
+T15.R005 | refuses with ERROR if finding is not REFUTED_CONFIRMED natively
+T15.R006 | flow: finding -> check Confirmed native -> write 5 files -> run run.sh itself to verify reproduction -> report success
+T15.R007 | invariant I1: repro folder content is deterministic
+T15.R008 | invariant I2: tool runs run.sh once before declaring success; failure -> ERROR
+T15.R009 | tests required: end-to-end on T5 fixture 2 and 4; run.sh reproduces on clean temp dir

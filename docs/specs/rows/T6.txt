@@ -1,0 +1,9 @@
+T6.R001 | label format: <function>:<block>:<instr_index>:<kind>
+T6.R002 | labels are unique within a run; collision -> ERROR, not a silent rename
+T6.R003 | ordering of obligations in all outputs is lexicographic by label (determinism)
+T6.R004 | two obligations with identical (PC, Def) formula at different labels are both kept (never deduplicate silently)
+T6.R005 | report carries per obligation: label, kind, verdict, solver results (A,B), replay result, and (if debug info exists) file:line:col
+T6.R006 | flow: obligations -> assign labels -> sort -> check uniqueness -> emit
+T6.R007 | invariant I1: same input twice -> identical label list
+T6.R008 | invariant I2: no empty labels
+T6.R009 | test required: uniqueness property, ordering property, collision -> ERROR test

@@ -1,6 +1,7 @@
 //! Probare pipeline and CLI library.
 
 pub mod pipeline;
+pub mod repro;
 
 pub use pipeline::{
     driver_to_verdict_answer, model_value_to_interp_value, report_to_data, verify_function,

@@ -1,0 +1,7 @@
+fn add_guarded(a: u8, b: u8) -> u8
+requires a <= 100;
+requires b <= 100;
+ensures result == a + b;
+{
+    return a + b;
+}

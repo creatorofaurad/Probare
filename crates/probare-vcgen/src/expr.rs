@@ -199,10 +199,15 @@ pub fn expr_to_formula(expr: &Expr, var_table: &VarTable, params: &[Param]) -> F
             expr_to_formula(lhs, var_table, params),
             expr_to_formula(rhs, var_table, params),
         ]),
-        ExprKind::Implies(lhs, rhs) => Formula::implies(
-            expr_to_formula(lhs, var_table, params),
-            expr_to_formula(rhs, var_table, params),
-        ),
+        ExprKind::Implies(lhs, rhs) => {
+            let fl = expr_to_formula(lhs, var_table, params);
+            let fr = expr_to_formula(rhs, var_table, params);
+            if mutant!("M89", true, false) {
+                Formula::implies(fr, fl)
+            } else {
+                Formula::implies(fl, fr)
+            }
+        }
         ExprKind::Binary(BinOp::Eq, lhs, rhs) => {
             if lhs.ty == Type::Bool {
                 Formula::Iff(
@@ -298,7 +303,13 @@ pub fn expr_to_formula(expr: &Expr, var_table: &VarTable, params: &[Param]) -> F
             } else {
                 Formula::BvUGe(Box::new(bound_term.clone()), Box::new(t_lo))
             };
-            let upper_bound = if is_signed {
+            let upper_bound = if mutant!("M90", true, false) {
+                if is_signed {
+                    Formula::BvSLe(Box::new(bound_term), Box::new(t_hi))
+                } else {
+                    Formula::BvULe(Box::new(bound_term), Box::new(t_hi))
+                }
+            } else if is_signed {
                 Formula::BvSLt(Box::new(bound_term), Box::new(t_hi))
             } else {
                 Formula::BvULt(Box::new(bound_term), Box::new(t_hi))

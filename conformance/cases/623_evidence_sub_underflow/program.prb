@@ -1,0 +1,7 @@
+fn sub_bad(a: u8, b: u8) -> u8
+requires a == 10;
+requires b == 20;
+ensures result == a - b;
+{
+    return a - b;
+}
