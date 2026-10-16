@@ -129,7 +129,11 @@ fn test_killer_m92_sdiv_uses_bvsdiv() {
     let b = Term::Var("b".into(), Sort::BitVec(8));
     let div = Term::BVSDiv(Box::new(a), Box::new(b));
     let s = emit_term(&div);
-    assert!(s.starts_with("(bvsdiv "), "BVSDiv must emit (bvsdiv ...), got: {}", s);
+    assert!(
+        s.starts_with("(bvsdiv "),
+        "BVSDiv must emit (bvsdiv ...), got: {}",
+        s
+    );
 }
 
 #[test]
@@ -140,8 +144,16 @@ fn test_killer_m93_shifts_correct() {
     let ashr = Term::BVAshr(Box::new(a), Box::new(b));
     let s_lshr = emit_term(&lshr);
     let s_ashr = emit_term(&ashr);
-    assert!(s_lshr.starts_with("(bvlshr "), "BVLshr must emit (bvlshr ...), got: {}", s_lshr);
-    assert!(s_ashr.starts_with("(bvashr "), "BVAshr must emit (bvashr ...), got: {}", s_ashr);
+    assert!(
+        s_lshr.starts_with("(bvlshr "),
+        "BVLshr must emit (bvlshr ...), got: {}",
+        s_lshr
+    );
+    assert!(
+        s_ashr.starts_with("(bvashr "),
+        "BVAshr must emit (bvashr ...), got: {}",
+        s_ashr
+    );
 }
 
 #[test]
@@ -151,7 +163,11 @@ fn test_killer_m107_bvult_emits_bvult() {
     let b = Term::Var("b".into(), Sort::BitVec(8));
     let f = Formula::BvULt(Box::new(a), Box::new(b));
     let s = emit_formula(&f);
-    assert!(s.starts_with("(bvult "), "BvULt must emit (bvult ...), got: {}", s);
+    assert!(
+        s.starts_with("(bvult "),
+        "BvULt must emit (bvult ...), got: {}",
+        s
+    );
 }
 
 #[test]
@@ -160,4 +176,3 @@ fn test_killer_m108_bv_lit_width() {
     let s = emit_term(&t);
     assert_eq!(s, "(_ bv42 8)", "Literal width must be exact");
 }
-

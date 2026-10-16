@@ -34,7 +34,11 @@ fn test_t15_repro_bundle_end_to_end_success() {
     };
 
     let res = generate_repro_bundle(&config, &out_dir);
-    assert!(res.is_ok(), "Reproduction bundle generation failed: {:?}", res);
+    assert!(
+        res.is_ok(),
+        "Reproduction bundle generation failed: {:?}",
+        res
+    );
 
     assert!(out_dir.join("README.md").exists());
     assert!(out_dir.join("source.c").exists());
@@ -42,7 +46,8 @@ fn test_t15_repro_bundle_end_to_end_success() {
     assert!(out_dir.join("run.sh").exists());
     assert!(out_dir.join("expected.txt").exists());
 
-    let exp_content = fs::read_to_string(out_dir.join("expected.txt")).unwrap();
+    let exp_content =
+        fs::read_to_string(out_dir.join("expected.txt")).expect("read expected.txt failed");
     assert_eq!(exp_content.trim(), "signed integer overflow");
 
     let _ = fs::remove_dir_all(&out_dir);
@@ -50,7 +55,8 @@ fn test_t15_repro_bundle_end_to_end_success() {
 
 #[test]
 fn test_t15_repro_refuses_unconfirmed_finding() {
-    let out_dir = std::env::temp_dir().join(format!("repro_bundle_unconfirmed_{}", std::process::id()));
+    let out_dir =
+        std::env::temp_dir().join(format!("repro_bundle_unconfirmed_{}", std::process::id()));
     let _ = fs::remove_dir_all(&out_dir);
 
     let config = ReproBundleConfig {

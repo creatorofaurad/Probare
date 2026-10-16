@@ -177,11 +177,7 @@ impl<'a> VcGenContext<'a> {
                         format!("ret_{}", name),
                         format!("ret_{}_{}", name, fid)
                     );
-                    let r_sort = mutant!(
-                        "M78",
-                        Sort::BitVec(1),
-                        type_to_sort(&init.ty)
-                    );
+                    let r_sort = mutant!("M78", Sort::BitVec(1), type_to_sort(&init.ty));
 
                     // Substitute x := r in current checks
                     for check in &mut current_checks {

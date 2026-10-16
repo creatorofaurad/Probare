@@ -269,4 +269,3 @@ fn test_killer_m109_eval_sdiv() {
     let val = probare_ir::eval_term(&term, &empty_env).unwrap();
     assert_eq!(val, probare_ir::ModelValue::BitVec(3, 8));
 }
-

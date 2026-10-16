@@ -270,9 +270,13 @@ fn test_killer_m82_store_index_value_swapped() {
     // When M82 is active, idx and val are swapped: Term::Store(arr, rhs, idx)
     // where rhs has bit_width 8 and idx has bit_width 64.
     // In goal_str, Term::Store has Box(Var("arr")), Box(rhs), Box(idx)
-    assert!(goal_str.contains("Store(Var(\"arr\""), "Must contain Store on arr");
+    assert!(
+        goal_str.contains("Store(Var(\"arr\""),
+        "Must contain Store on arr"
+    );
     // Under correct code, Store second argument is idx (bit-width 64)
-    assert!(!goal_str.contains("Store(Var(\"arr\", Array(BitVec(64), BitVec(8))), Var(\"v\", BitVec(8))"));
+    assert!(!goal_str
+        .contains("Store(Var(\"arr\", Array(BitVec(64), BitVec(8))), Var(\"v\", BitVec(8))"));
 }
 
 #[test]
@@ -308,7 +312,10 @@ fn test_killer_m84_then_path_cond_dropped() {
     let func = &prog.functions[0];
     let vcs = gen_vc(func, &prog);
     let assert_vc = vcs.iter().find(|o| o.label == "assert:cond").unwrap();
-    assert!(!assert_vc.hypotheses.is_empty(), "then branch must assume path condition c");
+    assert!(
+        !assert_vc.hypotheses.is_empty(),
+        "then branch must assume path condition c"
+    );
 }
 
 #[test]
@@ -330,16 +337,26 @@ fn test_killer_m85_loop_invariant_not_assumed_consecution() {
     let prog = parse_and_check(src);
     let func = &prog.functions[0];
     let vcs = gen_vc(func, &prog);
-    let preserve = vcs.iter().find(|o| o.label == "loop:preserve_and_decrease").unwrap();
+    let preserve = vcs
+        .iter()
+        .find(|o| o.label == "loop:preserve_and_decrease")
+        .unwrap();
     // In goal: forall M. forall v0. implies(preserve_pre, ...)
     // preserve_pre is Formula::and(vec![inv_assumed, cond_assumed, v_eq_v0])
     // If M85 is active, inv_assumed is Formula::True.
     if let probare_ir::Formula::Forall { body, .. } = &preserve.goal {
-        if let probare_ir::Formula::Forall { body: inner_body, .. } = &**body {
+        if let probare_ir::Formula::Forall {
+            body: inner_body, ..
+        } = &**body
+        {
             if let probare_ir::Formula::Implies(ant, _) = &**inner_body {
                 if let probare_ir::Formula::And(conjuncts) = &**ant {
                     // conjunct 0 is inv_formula (which contains BvULe)
-                    assert_ne!(conjuncts[0], probare_ir::Formula::True, "M85: Invariant must not be True in consecution antecedent");
+                    assert_ne!(
+                        conjuncts[0],
+                        probare_ir::Formula::True,
+                        "M85: Invariant must not be True in consecution antecedent"
+                    );
                     assert!(format!("{:?}", conjuncts[0]).contains("BvULe"));
                 }
             }
@@ -366,13 +383,23 @@ fn test_killer_m86_loop_cond_not_assumed_consecution() {
     let prog = parse_and_check(src);
     let func = &prog.functions[0];
     let vcs = gen_vc(func, &prog);
-    let preserve = vcs.iter().find(|o| o.label == "loop:preserve_and_decrease").unwrap();
+    let preserve = vcs
+        .iter()
+        .find(|o| o.label == "loop:preserve_and_decrease")
+        .unwrap();
     if let probare_ir::Formula::Forall { body, .. } = &preserve.goal {
-        if let probare_ir::Formula::Forall { body: inner_body, .. } = &**body {
+        if let probare_ir::Formula::Forall {
+            body: inner_body, ..
+        } = &**body
+        {
             if let probare_ir::Formula::Implies(ant, _) = &**inner_body {
                 if let probare_ir::Formula::And(conjuncts) = &**ant {
                     // conjunct 1 is cond_assumed (which contains BvULt)
-                    assert_ne!(conjuncts[1], probare_ir::Formula::True, "M86: Loop cond must not be True in consecution antecedent");
+                    assert_ne!(
+                        conjuncts[1],
+                        probare_ir::Formula::True,
+                        "M86: Loop cond must not be True in consecution antecedent"
+                    );
                     assert!(format!("{:?}", conjuncts[1]).contains("BvULt"));
                 }
             }
@@ -404,10 +431,16 @@ fn test_killer_m87_nested_loop_mod_var() {
     let prog = parse_and_check(src);
     let func = &prog.functions[0];
     let vcs = gen_vc(func, &prog);
-    let preserve = vcs.iter().find(|o| o.label == "loop:preserve_and_decrease").unwrap();
+    let preserve = vcs
+        .iter()
+        .find(|o| o.label == "loop:preserve_and_decrease")
+        .unwrap();
     let goal_str = format!("{:?}", preserve.goal);
     // Outer loop must quantify outer modified var j_1 modified in nested loop
-    assert!(goal_str.contains("Forall { var: \"j_"), "Outer loop must quantify modified var j from nested loop");
+    assert!(
+        goal_str.contains("Forall { var: \"j_"),
+        "Outer loop must quantify modified var j from nested loop"
+    );
 }
 
 #[test]
@@ -444,7 +477,10 @@ fn test_killer_m90_forall_upper_bound_inclusive() {
     let vcs = gen_vc(func, &prog);
     let post = vcs.iter().find(|o| o.label == "ensures:post").unwrap();
     let hyp_str = format!("{:?}", post.hypotheses);
-    assert!(hyp_str.contains("BvULt(Var(\"i\", BitVec(64)), BitVecLit(4, 64))"), "Upper bound must be strictly less than hi");
+    assert!(
+        hyp_str.contains("BvULt(Var(\"i\", BitVec(64)), BitVecLit(4, 64))"),
+        "Upper bound must be strictly less than hi"
+    );
     assert!(!hyp_str.contains("BvULe(Var(\"i\", BitVec(64)), BitVecLit(4, 64))"));
 }
 
@@ -463,7 +499,10 @@ fn test_killer_m96_m97_obligations_dropped_or_swapped() {
     let func = &prog.functions[0];
     let vcs = gen_vc(func, &prog);
     assert!(vcs.len() >= 3, "Expected multiple obligations");
-    assert!(vcs.iter().any(|o| o.label == "ensures:post"), "Last obligation must not be dropped");
+    assert!(
+        vcs.iter().any(|o| o.label == "ensures:post"),
+        "Last obligation must not be dropped"
+    );
     assert_ne!(vcs[0].label, "swapped:label");
 }
 
@@ -483,7 +522,8 @@ fn test_killer_m78_result_symbol_width() {
     let vcs = gen_vc(func, &prog);
     let post = vcs.iter().find(|o| o.label == "ensures:post").unwrap();
     let hyp_str = format!("{:?}", post.hypotheses);
-    assert!(!hyp_str.contains("BitVec(1)"), "Return symbol sort must match function return type (BitVec 8), not 1");
+    assert!(
+        !hyp_str.contains("BitVec(1)"),
+        "Return symbol sort must match function return type (BitVec 8), not 1"
+    );
 }
-
-

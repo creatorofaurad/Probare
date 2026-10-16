@@ -19,9 +19,13 @@ pub enum ReproError {
 impl std::fmt::Display for ReproError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ReproError::NotRefutedConfirmed(msg) => write!(f, "finding is not REFUTED_CONFIRMED: {msg}"),
+            ReproError::NotRefutedConfirmed(msg) => {
+                write!(f, "finding is not REFUTED_CONFIRMED: {msg}")
+            }
             ReproError::Io(e) => write!(f, "I/O error: {e}"),
-            ReproError::VerificationFailed(msg) => write!(f, "reproduction self-test failed: {msg}"),
+            ReproError::VerificationFailed(msg) => {
+                write!(f, "reproduction self-test failed: {msg}")
+            }
         }
     }
 }
@@ -52,7 +56,10 @@ pub struct ReproBundleConfig<'a> {
 
 /// Generates a self-contained reproduction bundle in `out_dir`.
 /// SPEC: T15.R001..T15.R008
-pub fn generate_repro_bundle(config: &ReproBundleConfig<'_>, out_dir: &Path) -> Result<(), ReproError> {
+pub fn generate_repro_bundle(
+    config: &ReproBundleConfig<'_>,
+    out_dir: &Path,
+) -> Result<(), ReproError> {
     if !config.is_confirmed {
         return Err(ReproError::NotRefutedConfirmed(config.label.to_string()));
     }

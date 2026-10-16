@@ -788,14 +788,26 @@ mod tests {
             ensures: vec![Expr {
                 kind: ExprKind::Binary(
                     BinOp::Eq,
-                    Box::new(Expr { kind: ExprKind::Result, ty: u8_ty.clone(), span: sp }),
-                    Box::new(Expr { kind: ExprKind::IntLit(100), ty: u8_ty.clone(), span: sp }),
+                    Box::new(Expr {
+                        kind: ExprKind::Result,
+                        ty: u8_ty.clone(),
+                        span: sp,
+                    }),
+                    Box::new(Expr {
+                        kind: ExprKind::IntLit(100),
+                        ty: u8_ty.clone(),
+                        span: sp,
+                    }),
                 ),
                 ty: Type::Bool,
                 span: sp,
             }],
             body: vec![Stmt::Return {
-                val: Some(Expr { kind: ExprKind::IntLit(42), ty: u8_ty.clone(), span: sp }),
+                val: Some(Expr {
+                    kind: ExprKind::IntLit(42),
+                    ty: u8_ty.clone(),
+                    span: sp,
+                }),
                 span: sp,
             }],
             var_table: vt,
@@ -805,7 +817,11 @@ mod tests {
         let mut env = Env::new();
         env.insert("x".into(), Value::new_int(IntTy::U8, 0).unwrap());
         let res = exec_fn(&func, env, &[]);
-        assert_eq!(res, Err(RuntimeError::AssertFail), "Postcondition violation must be checked");
+        assert_eq!(
+            res,
+            Err(RuntimeError::AssertFail),
+            "Postcondition violation must be checked"
+        );
     }
 
     #[test]
@@ -828,15 +844,27 @@ mod tests {
                     var: vx,
                     ty: u8_ty.clone(),
                     is_mut: true,
-                    init: Expr { kind: ExprKind::IntLit(0), ty: u8_ty.clone(), span: sp },
+                    init: Expr {
+                        kind: ExprKind::IntLit(0),
+                        ty: u8_ty.clone(),
+                        span: sp,
+                    },
                     span: sp,
                 },
                 Stmt::While {
                     cond: Expr {
                         kind: ExprKind::Binary(
                             BinOp::Lt,
-                            Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
-                            Box::new(Expr { kind: ExprKind::IntLit(2), ty: u8_ty.clone(), span: sp }),
+                            Box::new(Expr {
+                                kind: ExprKind::Var(vx),
+                                ty: u8_ty.clone(),
+                                span: sp,
+                            }),
+                            Box::new(Expr {
+                                kind: ExprKind::IntLit(2),
+                                ty: u8_ty.clone(),
+                                span: sp,
+                            }),
                         ),
                         ty: Type::Bool,
                         span: sp,
@@ -844,8 +872,16 @@ mod tests {
                     invariants: vec![Expr {
                         kind: ExprKind::Binary(
                             BinOp::Eq,
-                            Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
-                            Box::new(Expr { kind: ExprKind::IntLit(0), ty: u8_ty.clone(), span: sp }),
+                            Box::new(Expr {
+                                kind: ExprKind::Var(vx),
+                                ty: u8_ty.clone(),
+                                span: sp,
+                            }),
+                            Box::new(Expr {
+                                kind: ExprKind::IntLit(0),
+                                ty: u8_ty.clone(),
+                                span: sp,
+                            }),
                         ),
                         ty: Type::Bool,
                         span: sp,
@@ -853,8 +889,16 @@ mod tests {
                     decreases: Expr {
                         kind: ExprKind::Binary(
                             BinOp::Sub,
-                            Box::new(Expr { kind: ExprKind::IntLit(2), ty: u8_ty.clone(), span: sp }),
-                            Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
+                            Box::new(Expr {
+                                kind: ExprKind::IntLit(2),
+                                ty: u8_ty.clone(),
+                                span: sp,
+                            }),
+                            Box::new(Expr {
+                                kind: ExprKind::Var(vx),
+                                ty: u8_ty.clone(),
+                                span: sp,
+                            }),
                         ),
                         ty: u8_ty.clone(),
                         span: sp,
@@ -864,8 +908,16 @@ mod tests {
                         rhs: Expr {
                             kind: ExprKind::Binary(
                                 BinOp::Add,
-                                Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
-                                Box::new(Expr { kind: ExprKind::IntLit(1), ty: u8_ty.clone(), span: sp }),
+                                Box::new(Expr {
+                                    kind: ExprKind::Var(vx),
+                                    ty: u8_ty.clone(),
+                                    span: sp,
+                                }),
+                                Box::new(Expr {
+                                    kind: ExprKind::IntLit(1),
+                                    ty: u8_ty.clone(),
+                                    span: sp,
+                                }),
                             ),
                             ty: u8_ty.clone(),
                             span: sp,
@@ -881,7 +933,10 @@ mod tests {
 
         let env = Env::new();
         let res = exec_fn(&func, env, &[]);
-        assert_eq!(res, Err(RuntimeError::InvariantFailed), "Invariant must fail on second iteration");
+        assert_eq!(
+            res,
+            Err(RuntimeError::InvariantFailed),
+            "Invariant must fail on second iteration"
+        );
     }
 }
-

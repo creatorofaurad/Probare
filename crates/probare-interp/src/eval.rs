@@ -112,7 +112,8 @@ pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, Runtim
                         if uidx < elems.len() {
                             Ok(elems[uidx].clone())
                         } else {
-                            Ok(Value::new_int(probare_core::IntTy::U8, 0).unwrap_or(Value::Bool(false)))
+                            Ok(Value::new_int(probare_core::IntTy::U8, 0)
+                                .unwrap_or(Value::Bool(false)))
                         }
                     } else if mutant!("M66", true, false) && !elems.is_empty() {
                         Ok(elems[uidx % elems.len()].clone())
@@ -587,14 +588,25 @@ mod tests {
         // a[1] is out of bounds for an array of len 1!
         let idx_expr = Expr {
             kind: ExprKind::Index(
-                Box::new(Expr { kind: ExprKind::Var(VarId(0)), ty: Type::Array(Box::new(Type::Int(IntTy::U8)), 1), span: dummy }),
-                Box::new(Expr { kind: ExprKind::IntLit(1), ty: Type::Int(IntTy::U64), span: dummy }),
+                Box::new(Expr {
+                    kind: ExprKind::Var(VarId(0)),
+                    ty: Type::Array(Box::new(Type::Int(IntTy::U8)), 1),
+                    span: dummy,
+                }),
+                Box::new(Expr {
+                    kind: ExprKind::IntLit(1),
+                    ty: Type::Int(IntTy::U64),
+                    span: dummy,
+                }),
             ),
             ty: Type::Int(IntTy::U8),
             span: dummy,
         };
         let mut vt_env = Env::new();
-        vt_env.insert_var(VarId(0), Value::Array(vec![Value::new_int(IntTy::U8, 10).unwrap()]));
+        vt_env.insert_var(
+            VarId(0),
+            Value::Array(vec![Value::new_int(IntTy::U8, 10).unwrap()]),
+        );
         let mut ctx_vt = EvalContext {
             env: &vt_env,
             old_env: None,
@@ -602,7 +614,10 @@ mod tests {
             functions: &fns,
         };
         let res = eval_expr(&idx_expr, &mut ctx_vt);
-        assert_eq!(res, Err(RuntimeError::OutOfBounds), "a[1] must fail bounds check for len 1");
+        assert_eq!(
+            res,
+            Err(RuntimeError::OutOfBounds),
+            "a[1] must fail bounds check for len 1"
+        );
     }
 }
-

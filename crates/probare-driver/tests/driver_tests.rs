@@ -448,4 +448,3 @@ fn test_killer_m103_version_check_empty_substring() {
         "Z3 version 4.8.8"
     ));
 }
-

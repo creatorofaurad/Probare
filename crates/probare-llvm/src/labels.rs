@@ -7,7 +7,6 @@
 //! <function>:<block>:<instr>:<kind>
 //! ```
 
-
 /// Builds the canonical obligation label from its four components.
 ///
 /// SPEC: T6.R001
@@ -41,7 +40,10 @@ impl std::error::Error for LabelError {}
 /// ensuring uniqueness.
 ///
 /// SPEC: T6.R002, T6.R003, T6.R006, T6.R007, T6.R008
-pub fn sort_and_verify_unique_labels<T, F>(items: &mut [T], mut get_label: F) -> Result<(), LabelError>
+pub fn sort_and_verify_unique_labels<T, F>(
+    items: &mut [T],
+    mut get_label: F,
+) -> Result<(), LabelError>
 where
     F: FnMut(&T) -> &str,
 {
@@ -106,11 +108,7 @@ mod tests {
         sort_and_verify_unique_labels(&mut labels, |s| s.as_str()).unwrap();
         assert_eq!(
             labels,
-            vec![
-                "bar:a:1:AddNsw",
-                "foo:a:1:AddNsw",
-                "foo:b:2:DivZero",
-            ]
+            vec!["bar:a:1:AddNsw", "foo:a:1:AddNsw", "foo:b:2:DivZero",]
         );
     }
 
@@ -122,7 +120,10 @@ mod tests {
             "foo:a:1:AddNsw".to_string(),
         ];
         let res = sort_and_verify_unique_labels(&mut labels, |s| s.as_str());
-        assert_eq!(res, Err(LabelError::DuplicateLabel("foo:a:1:AddNsw".to_string())));
+        assert_eq!(
+            res,
+            Err(LabelError::DuplicateLabel("foo:a:1:AddNsw".to_string()))
+        );
     }
 
     #[test]
