@@ -1,0 +1,10 @@
+T11.R001 | parse DILocation entries (!dbg !N and metadata nodes) into file, line, col for instructions
+T11.R002 | obligation location equals location of originating instruction
+T11.R003 | missing debug info yields location unknown (never fabricate one)
+T11.R004 | text output for finding shows [<VERDICT>] <label> <kind> \n --> <file>:<line>:<col> \n = inputs: ... \n = replay: ...
+T11.R005 | SARIF physicalLocation with artifactLocation.uri, region startLine/startColumn
+T11.R006 | SARIF location unknown sets property probare.locationUnknown = true
+T11.R007 | counterexample values formatted as signed for signed, unsigned for unsigned, hex in parentheses
+T11.R008 | invariant I1: no location is ever fabricated
+T11.R009 | invariant I2: SARIF validates against 2.1.0 schema in a test
+T11.R010 | tests required: fixtures with and without -g; snapshot tests for text and SARIF
