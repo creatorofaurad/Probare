@@ -3,6 +3,7 @@ probare-core         8
 probare-driver       25
 probare-interp       7
 probare-ir           18
+probare-llvm         31
 probare-report       5
 probare-sema         62
 probare-smt          6
@@ -10,4 +11,4 @@ probare-syntax       31
 probare-vcgen        13
 probare-verdict      21
 probare-why3         0
-TOTAL 248
+TOTAL 279
