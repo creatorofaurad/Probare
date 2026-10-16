@@ -11,13 +11,17 @@ cd "$(git rev-parse --show-toplevel)" || exit 1
 your_tip="${1:?usage: integrate.sh <your-tip> <gemini-tip>}"
 gemini_tip="${2:?}"
 
-out="docs/progress/INTEGRATION.md"
-mkdir -p docs/progress
+report_tmp="$(mktemp)"
 
-git branch -D integ/auto 2>/dev/null || true
-git checkout -q -b integ/auto lane-base 2>/dev/null || {
-    echo "integrate: FAIL (cannot branch from lane-base)" | tee -a "$out"
-    exit 1
+finish() { # $1 = exit code
+    local code="$1"
+    git merge --abort 2>/dev/null || true
+    git checkout -q lane/base 2>/dev/null || git checkout -q task/T5 2>/dev/null || true
+    git branch -D integ/auto 2>/dev/null || true
+    mkdir -p docs/progress
+    cp "$report_tmp" docs/progress/INTEGRATION.md
+    rm -f "$report_tmp"
+    exit "$code"
 }
 
 {
@@ -26,34 +30,29 @@ git checkout -q -b integ/auto lane-base 2>/dev/null || {
     echo "your tip:   $your_tip"
     echo "gemini tip: $gemini_tip"
     echo
-} > "$out"
+} > "$report_tmp"
 
-if ! git merge -q --no-edit "$your_tip" >> "$out" 2>&1; then
-    echo "CONFLICT merging your tip $your_tip (not resolved)" | tee -a "$out"
-    git merge --abort 2>/dev/null || true
-    git checkout -q lane/base 2>/dev/null || git checkout -q - 2>/dev/null
-    git branch -D integ/auto 2>/dev/null || true
-    exit 1
-fi
-
-if ! git merge -q --no-edit "$gemini_tip" >> "$out" 2>&1; then
-    echo "CONFLICT merging gemini tip $gemini_tip (not resolved)" | tee -a "$out"
-    git merge --abort 2>/dev/null || true
-    git checkout -q lane/base 2>/dev/null || git checkout -q - 2>/dev/null
-    git branch -D integ/auto 2>/dev/null || true
-    exit 1
-fi
-
-# Clean merge: run the fast gate on the combined tree.
-echo "CLEAN merge; running fast gate" | tee -a "$out"
-if bash scripts/gate_fast.sh T5 >> "$out" 2>&1; then
-    echo "integrate: CLEAN + fast gate OK" | tee -a "$out"
-    status=0
-else
-    echo "integrate: CLEAN merge but fast gate FAILED" | tee -a "$out"
-    status=1
-fi
-
-git checkout -q lane/base 2>/dev/null || git checkout -q - 2>/dev/null
 git branch -D integ/auto 2>/dev/null || true
-exit "$status"
+git checkout -q -b integ/auto lane-base 2>/dev/null || {
+    echo "integrate: FAIL (cannot branch from lane-base)" | tee -a "$report_tmp"
+    finish 1
+}
+
+if ! git merge -q --no-edit "$your_tip" >> "$report_tmp" 2>&1; then
+    echo "CONFLICT merging your tip $your_tip (not resolved)" | tee -a "$report_tmp"
+    finish 1
+fi
+
+if ! git merge -q --no-edit "$gemini_tip" >> "$report_tmp" 2>&1; then
+    echo "CONFLICT merging gemini tip $gemini_tip (not resolved)" | tee -a "$report_tmp"
+    finish 1
+fi
+
+echo "CLEAN merge; running fast gate" | tee -a "$report_tmp"
+if bash scripts/gate_fast.sh T5 >> "$report_tmp" 2>&1; then
+    echo "integrate: CLEAN + fast gate OK" | tee -a "$report_tmp"
+    finish 0
+else
+    echo "integrate: CLEAN merge but fast gate FAILED" | tee -a "$report_tmp"
+    finish 1
+fi
