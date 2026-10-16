@@ -2,6 +2,7 @@
 
 | Task | Status | Branch | Notes |
 |------|--------|--------|-------|
+| T3b | IN_PROGRESS | task/T3b | implementing T3b mutation coverage (M73..M109) |
 | T13 | TODO | - | - |
 | T10 | TODO | - | - |
 | T6  | TODO | - | - |
