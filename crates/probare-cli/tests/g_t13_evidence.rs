@@ -4,6 +4,7 @@
 
 use std::process::Command;
 use std::fs;
+use std::env;
 
 #[test]
 fn test_t13_export_evidence_flag_recognized() {
@@ -26,8 +27,10 @@ fn test_t13_export_evidence_flag_recognized() {
 
 #[test]
 fn test_t13_export_and_check_evidence_proved_case() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let ev_dir = tmp.path().join("evidence");
+    let tmp = env::temp_dir().join(format!("probare_ev_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+    let ev_dir = tmp.join("evidence");
 
     // 1. Export evidence on a known proved canary
     let out = Command::new(env!("CARGO_BIN_EXE_probare"))
@@ -67,4 +70,5 @@ fn test_t13_export_and_check_evidence_proved_case() {
         .expect("run probare check-evidence on tampered");
 
     assert_ne!(chk_tampered.status.code(), Some(0), "SPEC: T13.R038: tampered evidence must fail");
+    let _ = fs::remove_dir_all(&tmp);
 }
