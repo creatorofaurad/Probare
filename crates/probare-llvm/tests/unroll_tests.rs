@@ -146,7 +146,7 @@ fn nested_loop_unrolls_inner_per_outer() {
                 && b.name
                     .split('.')
                     .nth(1)
-                    .map_or(false, |s| s.chars().all(|c| c.is_ascii_digit()))
+                    .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit()))
         })
         .count();
     assert_eq!(inner_copies, 9, "3x3 inner copies");
