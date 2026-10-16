@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use probare_core::mutant;
+
 use crate::formula::Formula;
 use crate::predicates::{from_twos_complement, to_twos_complement};
 use crate::sort::Sort;
@@ -120,7 +122,11 @@ pub fn eval_term(term: &Term, env: &HashMap<String, ModelValue>) -> Result<Model
             if sb == 0 {
                 return Err(EvalError::DivZero);
             }
-            let res = sa.wrapping_div(sb);
+            let res = if mutant!("M109", true, false) {
+                sa.wrapping_mul(sb)
+            } else {
+                sa.wrapping_div(sb)
+            };
             Ok(ModelValue::BitVec(to_twos_complement(res, wa), wa))
         }
         Term::BVURem(a, b) => {

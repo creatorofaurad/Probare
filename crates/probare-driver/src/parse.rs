@@ -54,6 +54,9 @@ pub fn parse_answer(
         if probare_core::mutant!("M62", true, false) {
             return SolverAnswer::Sat(Model::default());
         }
+        if probare_core::mutant!("M102", true, false) {
+            return SolverAnswer::Unsat;
+        }
         return SolverAnswer::Timeout;
     }
 
@@ -63,6 +66,10 @@ pub fn parse_answer(
         } else {
             return SolverAnswer::Crash;
         }
+    }
+
+    if probare_core::mutant!("M101", stdout.contains("unsat"), false) {
+        return SolverAnswer::Unsat;
     }
 
     // Filter out comment lines and find meaningful tokens
