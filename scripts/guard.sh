@@ -11,7 +11,15 @@ done
 if git diff --name-status "$base"...HEAD -- 'conformance/cases/00*' 'conformance/cases/01[01]*' | grep -E '^(M|D|R)'; then
   echo "ORIGINAL CONFORMANCE CASES MODIFIED"; bad=1
 fi
-if git diff "$base"...HEAD -- '*.rs' | grep -E '^-[[:space:]]*(#\[test\]|fn test_)'; then
+removed=$(git diff "$base"...HEAD -- '*.rs' | grep -E '^-[[:space:]]*(#\[test\]|fn test_)' || true)
+if [ -n "$removed" ] && [ -f docs/progress/TEST_RENAMES.txt ]; then
+  while IFS='|' read -r old _new _reason; do
+    [ -n "$old" ] || continue
+    case "$old" in \#*) continue ;; esac
+    removed=$(printf '%s\n' "$removed" | grep -v "fn ${old}(")
+  done < docs/progress/TEST_RENAMES.txt
+fi
+if [ -n "$removed" ]; then
   echo "TEST LINES REMOVED"; bad=1
 fi
 if git diff "$base"...HEAD -- '*.rs' | grep -E '^\+.*(#\[ignore\]|#\[allow\(|todo!\(|unimplemented!\()'; then

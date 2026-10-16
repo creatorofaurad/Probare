@@ -1,8 +1,8 @@
-probare-cli          50
-probare-core         6
-probare-driver       24
-probare-interp       6
-probare-ir           12
+probare-cli          52
+probare-core         7
+probare-driver       25
+probare-interp       7
+probare-ir           18
 probare-report       5
 probare-sema         60
 probare-smt          6
@@ -10,4 +10,4 @@ probare-syntax       31
 probare-vcgen        13
 probare-verdict      21
 probare-why3         0
-TOTAL 234
+TOTAL 245
