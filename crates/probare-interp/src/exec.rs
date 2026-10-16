@@ -75,16 +75,18 @@ pub fn exec_fn(
     };
 
     // Check postconditions
-    for ens in &func.ensures {
-        let mut ctx = EvalContext {
-            env: &final_env,
-            old_env: Some(&old_env),
-            result_val: res_val.as_ref(),
-            functions,
-        };
-        let passed = eval_expr(ens, &mut ctx)?.as_bool()?;
-        if !passed {
-            return Err(RuntimeError::AssertFail);
+    if !mutant!("M104", true, false) {
+        for ens in &func.ensures {
+            let mut ctx = EvalContext {
+                env: &final_env,
+                old_env: Some(&old_env),
+                result_val: res_val.as_ref(),
+                functions,
+            };
+            let passed = eval_expr(ens, &mut ctx)?.as_bool()?;
+            if !passed {
+                return Err(RuntimeError::AssertFail);
+            }
         }
     }
 
@@ -347,15 +349,17 @@ fn exec_block_fueled(
                     }
 
                     // Check invariants hold after iteration
-                    for inv in invariants {
-                        let mut ctx = EvalContext {
-                            env: &env,
-                            old_env: Some(old_env),
-                            result_val: None,
-                            functions,
-                        };
-                        if !eval_expr(inv, &mut ctx)?.as_bool()? {
-                            return Err(StepError::Runtime(RuntimeError::InvariantFailed));
+                    if !mutant!("M105", true, false) {
+                        for inv in invariants {
+                            let mut ctx = EvalContext {
+                                env: &env,
+                                old_env: Some(old_env),
+                                result_val: None,
+                                functions,
+                            };
+                            if !eval_expr(inv, &mut ctx)?.as_bool()? {
+                                return Err(StepError::Runtime(RuntimeError::InvariantFailed));
+                            }
                         }
                     }
 
@@ -763,4 +767,121 @@ mod tests {
         let res = replay_fn(&func, ce_env, &[]);
         assert_eq!(res, ReplayOutcome::Error(RuntimeError::Overflow));
     }
+
+    #[test]
+    fn test_killer_m104_postcondition_checked() {
+        let sp = Span::new(0, 0);
+        let u8_ty = Type::Int(IntTy::U8);
+        let mut vt = VarTable::new();
+        let vx = vt.insert("x".into(), u8_ty.clone(), false);
+
+        let func = FnDecl {
+            name: "f".into(),
+            params: vec![Param {
+                name: "x".into(),
+                var: vx,
+                ty: u8_ty.clone(),
+                span: sp,
+            }],
+            ret_ty: Some(u8_ty.clone()),
+            requires: vec![],
+            ensures: vec![Expr {
+                kind: ExprKind::Binary(
+                    BinOp::Eq,
+                    Box::new(Expr { kind: ExprKind::Result, ty: u8_ty.clone(), span: sp }),
+                    Box::new(Expr { kind: ExprKind::IntLit(100), ty: u8_ty.clone(), span: sp }),
+                ),
+                ty: Type::Bool,
+                span: sp,
+            }],
+            body: vec![Stmt::Return {
+                val: Some(Expr { kind: ExprKind::IntLit(42), ty: u8_ty.clone(), span: sp }),
+                span: sp,
+            }],
+            var_table: vt,
+            span: sp,
+        };
+
+        let mut env = Env::new();
+        env.insert("x".into(), Value::new_int(IntTy::U8, 0).unwrap());
+        let res = exec_fn(&func, env, &[]);
+        assert_eq!(res, Err(RuntimeError::AssertFail), "Postcondition violation must be checked");
+    }
+
+    #[test]
+    fn test_killer_m105_loop_invariant_checked() {
+        let sp = Span::new(0, 0);
+        let u8_ty = Type::Int(IntTy::U8);
+        let mut vt = VarTable::new();
+        let vx = vt.insert("x".into(), u8_ty.clone(), true);
+
+        // while x < 2 inv x == 0 dec 2 - x { x = x + 1; } -> inv fails after 1st iter!
+        let func = FnDecl {
+            name: "f".into(),
+            params: vec![],
+            ret_ty: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![
+                Stmt::Let {
+                    name: "x".into(),
+                    var: vx,
+                    ty: u8_ty.clone(),
+                    is_mut: true,
+                    init: Expr { kind: ExprKind::IntLit(0), ty: u8_ty.clone(), span: sp },
+                    span: sp,
+                },
+                Stmt::While {
+                    cond: Expr {
+                        kind: ExprKind::Binary(
+                            BinOp::Lt,
+                            Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
+                            Box::new(Expr { kind: ExprKind::IntLit(2), ty: u8_ty.clone(), span: sp }),
+                        ),
+                        ty: Type::Bool,
+                        span: sp,
+                    },
+                    invariants: vec![Expr {
+                        kind: ExprKind::Binary(
+                            BinOp::Eq,
+                            Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
+                            Box::new(Expr { kind: ExprKind::IntLit(0), ty: u8_ty.clone(), span: sp }),
+                        ),
+                        ty: Type::Bool,
+                        span: sp,
+                    }],
+                    decreases: Expr {
+                        kind: ExprKind::Binary(
+                            BinOp::Sub,
+                            Box::new(Expr { kind: ExprKind::IntLit(2), ty: u8_ty.clone(), span: sp }),
+                            Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
+                        ),
+                        ty: u8_ty.clone(),
+                        span: sp,
+                    },
+                    body: vec![Stmt::Assign {
+                        lhs: LValue::Var(vx, sp),
+                        rhs: Expr {
+                            kind: ExprKind::Binary(
+                                BinOp::Add,
+                                Box::new(Expr { kind: ExprKind::Var(vx), ty: u8_ty.clone(), span: sp }),
+                                Box::new(Expr { kind: ExprKind::IntLit(1), ty: u8_ty.clone(), span: sp }),
+                            ),
+                            ty: u8_ty.clone(),
+                            span: sp,
+                        },
+                        span: sp,
+                    }],
+                    span: sp,
+                },
+            ],
+            var_table: vt,
+            span: sp,
+        };
+
+        let env = Env::new();
+        let res = exec_fn(&func, env, &[]);
+        assert_eq!(res, Err(RuntimeError::InvariantFailed), "Invariant must fail on second iteration");
+    }
 }
+

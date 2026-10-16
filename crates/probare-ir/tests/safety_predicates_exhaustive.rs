@@ -228,3 +228,45 @@ fn test_exhaustive_safe_cast_8bit() {
         assert_eq!(result, v >= 0);
     }
 }
+
+#[test]
+fn test_killer_m91_widening_ext_w() {
+    let empty_env = HashMap::new();
+    // 255 + 1 overflows u8, safe_add must report false
+    let f = safe_add(Term::bv_lit(255, 8), Term::bv_lit(1, 8), false, 8);
+    let res = eval_ok(eval_formula(&f, &empty_env));
+    assert_eq!(res, false, "255 + 1 must not be safe for u8");
+}
+
+#[test]
+fn test_killer_m94_neg_min() {
+    let empty_env = HashMap::new();
+    // -(-128) overflows i8, safe_neg must report false
+    let f = safe_neg(Term::bv_lit(to_twos_complement(-128, 8), 8), true, 8);
+    let res = eval_ok(eval_formula(&f, &empty_env));
+    assert_eq!(res, false, "-(-128) must not be safe for i8");
+
+    // -(-127) is safe
+    let f_ok = safe_neg(Term::bv_lit(to_twos_complement(-127, 8), 8), true, 8);
+    let res_ok = eval_ok(eval_formula(&f_ok, &empty_env));
+    assert_eq!(res_ok, true, "-(-127) must be safe for i8");
+}
+
+#[test]
+fn test_killer_m95_cast_sign_extension() {
+    let empty_env = HashMap::new();
+    // 200u8 as i16: if zero-extended, fits in i16 (200 <= 32767). If mistakenly sign-extended, it would be negative!
+    let f = safe_cast(Term::bv_lit(200, 8), false, 8, true, 16);
+    let res = eval_ok(eval_formula(&f, &empty_env));
+    assert_eq!(res, true, "200u8 as i16 is safe and positive");
+}
+
+#[test]
+fn test_killer_m109_eval_sdiv() {
+    let empty_env = HashMap::new();
+    // 6 / 2 == 3, not 12
+    let term = Term::BVSDiv(Box::new(Term::bv_lit(6, 8)), Box::new(Term::bv_lit(2, 8)));
+    let val = probare_ir::eval_term(&term, &empty_env).unwrap();
+    assert_eq!(val, probare_ir::ModelValue::BitVec(3, 8));
+}
+

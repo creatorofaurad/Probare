@@ -467,3 +467,23 @@ fn test_killer_m96_m97_obligations_dropped_or_swapped() {
     assert_ne!(vcs[0].label, "swapped:label");
 }
 
+#[test]
+fn test_killer_m78_result_symbol_width() {
+    let src = r#"
+        fn id(x: u8) -> u8 { return x; }
+        fn f() -> u8
+            ensures result == 5;
+        {
+            let y: u8 = id(5);
+            return y;
+        }
+    "#;
+    let prog = parse_and_check(src);
+    let func = &prog.functions[1];
+    let vcs = gen_vc(func, &prog);
+    let post = vcs.iter().find(|o| o.label == "ensures:post").unwrap();
+    let hyp_str = format!("{:?}", post.hypotheses);
+    assert!(!hyp_str.contains("BitVec(1)"), "Return symbol sort must match function return type (BitVec 8), not 1");
+}
+
+

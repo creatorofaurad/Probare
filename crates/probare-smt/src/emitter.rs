@@ -62,7 +62,10 @@ pub fn emit_term(term: &Term) -> String {
         Term::Var(name, _) => format_symbol(name),
         Term::BoolLit(true) => "true".to_string(),
         Term::BoolLit(false) => "false".to_string(),
-        Term::BitVecLit(v, w) => format!("(_ bv{v} {w})"),
+        Term::BitVecLit(v, w) => {
+            let width = mutant!("M108", w + 1, *w);
+            format!("(_ bv{v} {width})")
+        }
 
         Term::BVAdd(a, b) => {
             if mutant!("M49", true, false) {
@@ -74,7 +77,13 @@ pub fn emit_term(term: &Term) -> String {
         Term::BVSub(a, b) => format!("(bvsub {} {})", emit_term(a), emit_term(b)),
         Term::BVMul(a, b) => format!("(bvmul {} {})", emit_term(a), emit_term(b)),
         Term::BVUDiv(a, b) => format!("(bvudiv {} {})", emit_term(a), emit_term(b)),
-        Term::BVSDiv(a, b) => format!("(bvsdiv {} {})", emit_term(a), emit_term(b)),
+        Term::BVSDiv(a, b) => {
+            if mutant!("M92", true, false) {
+                format!("(bvudiv {} {})", emit_term(a), emit_term(b))
+            } else {
+                format!("(bvsdiv {} {})", emit_term(a), emit_term(b))
+            }
+        }
         Term::BVURem(a, b) => format!("(bvurem {} {})", emit_term(a), emit_term(b)),
         Term::BVSRem(a, b) => format!("(bvsrem {} {})", emit_term(a), emit_term(b)),
         Term::BVNeg(a) => format!("(bvneg {})", emit_term(a)),
@@ -84,8 +93,20 @@ pub fn emit_term(term: &Term) -> String {
         Term::BVXor(a, b) => format!("(bvxor {} {})", emit_term(a), emit_term(b)),
         Term::BVNot(a) => format!("(bvnot {})", emit_term(a)),
         Term::BVShl(a, b) => format!("(bvshl {} {})", emit_term(a), emit_term(b)),
-        Term::BVLshr(a, b) => format!("(bvlshr {} {})", emit_term(a), emit_term(b)),
-        Term::BVAshr(a, b) => format!("(bvashr {} {})", emit_term(a), emit_term(b)),
+        Term::BVLshr(a, b) => {
+            if mutant!("M93", true, false) {
+                format!("(bvashr {} {})", emit_term(a), emit_term(b))
+            } else {
+                format!("(bvlshr {} {})", emit_term(a), emit_term(b))
+            }
+        }
+        Term::BVAshr(a, b) => {
+            if mutant!("M93", true, false) {
+                format!("(bvlshr {} {})", emit_term(a), emit_term(b))
+            } else {
+                format!("(bvashr {} {})", emit_term(a), emit_term(b))
+            }
+        }
 
         Term::ZeroExtend(k, a) => format!("((_ zero_extend {k}) {})", emit_term(a)),
         Term::SignExtend(k, a) => format!("((_ sign_extend {k}) {})", emit_term(a)),
@@ -153,6 +174,8 @@ pub fn emit_formula(formula: &Formula) -> String {
         Formula::BvULt(a, b) => {
             if mutant!("M50", true, false) {
                 format!("(bvule {} {})", emit_term(a), emit_term(b))
+            } else if mutant!("M107", true, false) {
+                format!("(bvslt {} {})", emit_term(a), emit_term(b))
             } else {
                 format!("(bvult {} {})", emit_term(a), emit_term(b))
             }
