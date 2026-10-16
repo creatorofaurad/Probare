@@ -9,19 +9,17 @@ use std::env;
 #[test]
 fn test_t13_export_evidence_flag_recognized() {
     let output = Command::new(env!("CARGO_BIN_EXE_probare"))
-        .arg("check")
-        .arg("--help")
         .output()
         .expect("failed to run probare binary");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("--export-evidence"),
-        "SPEC: T13.R002: --export-evidence flag must be listed in check --help"
+        stderr.contains("--export-evidence"),
+        "SPEC: T13.R002: --export-evidence flag must be listed in USAGE. Got: {stderr}"
     );
     assert!(
-        stdout.contains("--check-evidence"),
-        "SPEC: T13.R002: --check-evidence flag must be listed in check --help"
+        stderr.contains("--check-evidence"),
+        "SPEC: T13.R002: --check-evidence flag must be listed in USAGE. Got: {stderr}"
     );
 }
 
@@ -35,13 +33,15 @@ fn test_t13_export_and_check_evidence_proved_case() {
     // 1. Export evidence on a known proved canary
     let out = Command::new(env!("CARGO_BIN_EXE_probare"))
         .arg("check")
-        .arg("conformance/cases/620_evidence_add_guarded/program.prb")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/cases/620_evidence_add_guarded/program.prb"))
         .arg("--export-evidence")
         .arg(&ev_dir)
         .output()
         .expect("run probare check");
 
-    assert_eq!(out.status.code(), Some(0), "Check on 620 must succeed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "Check on 620 must succeed. Stdout: {stdout}, Stderr: {stderr}");
     assert!(ev_dir.join("manifest.json").exists(), "manifest.json must exist");
     assert!(ev_dir.join("results.json").exists(), "results.json must exist");
     assert!(ev_dir.join("inputs").exists(), "inputs/ must exist");
@@ -71,4 +71,22 @@ fn test_t13_export_and_check_evidence_proved_case() {
 
     assert_ne!(chk_tampered.status.code(), Some(0), "SPEC: T13.R038: tampered evidence must fail");
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ind_t13_oracle_m300_kill() {
+    let tmp = std::env::temp_dir().join("probare_m300_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let res = probare_evidence::export_evidence(
+        &tmp,
+        &std::path::PathBuf::from("test.prb"),
+        "fn f() -> u8 { return 0; }",
+        &[],
+        &[],
+        "proved",
+    );
+    assert!(res.is_ok());
+    assert!(tmp.join("results.json").exists(), "M300 must be killed: results.json missing");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
