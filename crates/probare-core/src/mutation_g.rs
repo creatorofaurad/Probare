@@ -6,6 +6,7 @@ use crate::mutation::MutantInfo;
 
 /// Lane G registry slice.
 pub const MUTANTS_G: &[MutantInfo] = &[
+    // T13 mutant
     MutantInfo {
         id: "M300",
         component: "probare-evidence",

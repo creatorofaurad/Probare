@@ -113,7 +113,10 @@ pub fn export_evidence(
     let mut results_items = Vec::new();
     for r in results {
         let mut obj = BTreeMap::new();
-        obj.insert("function".to_string(), JsonValue::String(r.function.clone()));
+        obj.insert(
+            "function".to_string(),
+            JsonValue::String(r.function.clone()),
+        );
         obj.insert("label".to_string(), JsonValue::String(r.label.clone()));
         obj.insert(
             "solver_outcome".to_string(),
@@ -191,7 +194,9 @@ pub fn check_evidence(ev_dir: &Path) -> Result<(), EvidenceError> {
 
     // SPEC: T13.R016: manifest must be valid canonical JSON without trailing bytes
     if manifest_str.ends_with(' ') || manifest_str.contains("  ") {
-        return Err(EvidenceError::ManifestInvalid("Manifest contains non-canonical whitespace".into()));
+        return Err(EvidenceError::ManifestInvalid(
+            "Manifest contains non-canonical whitespace".into(),
+        ));
     }
 
     // Hygiene invariant: no absolute paths or timestamps
