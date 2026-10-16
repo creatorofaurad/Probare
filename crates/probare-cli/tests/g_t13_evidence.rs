@@ -1,0 +1,70 @@
+//! Tests for T13: Content-addressed verification record
+//!
+//! SPEC: T13.R001..T13.R041
+
+use std::process::Command;
+use std::fs;
+
+#[test]
+fn test_t13_export_evidence_flag_recognized() {
+    let output = Command::new(env!("CARGO_BIN_EXE_probare"))
+        .arg("check")
+        .arg("--help")
+        .output()
+        .expect("failed to run probare binary");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--export-evidence"),
+        "SPEC: T13.R002: --export-evidence flag must be listed in check --help"
+    );
+    assert!(
+        stdout.contains("--check-evidence"),
+        "SPEC: T13.R002: --check-evidence flag must be listed in check --help"
+    );
+}
+
+#[test]
+fn test_t13_export_and_check_evidence_proved_case() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ev_dir = tmp.path().join("evidence");
+
+    // 1. Export evidence on a known proved canary
+    let out = Command::new(env!("CARGO_BIN_EXE_probare"))
+        .arg("check")
+        .arg("conformance/cases/620_evidence_add_guarded/program.prb")
+        .arg("--export-evidence")
+        .arg(&ev_dir)
+        .output()
+        .expect("run probare check");
+
+    assert_eq!(out.status.code(), Some(0), "Check on 620 must succeed");
+    assert!(ev_dir.join("manifest.json").exists(), "manifest.json must exist");
+    assert!(ev_dir.join("results.json").exists(), "results.json must exist");
+    assert!(ev_dir.join("inputs").exists(), "inputs/ must exist");
+    assert!(ev_dir.join("smt").exists(), "smt/ must exist");
+
+    // 2. Offline verify via --check-evidence
+    let chk = Command::new(env!("CARGO_BIN_EXE_probare"))
+        .arg("check")
+        .arg("--check-evidence")
+        .arg(&ev_dir)
+        .output()
+        .expect("run probare check-evidence");
+
+    assert_eq!(chk.status.code(), Some(0), "--check-evidence on unmodified dir must succeed");
+
+    // 3. Tamper test: flip byte in manifest.json -> must fail
+    let manifest_path = ev_dir.join("manifest.json");
+    let manifest_str = fs::read_to_string(&manifest_path).expect("read manifest");
+    fs::write(&manifest_path, manifest_str + " ").expect("tamper manifest");
+
+    let chk_tampered = Command::new(env!("CARGO_BIN_EXE_probare"))
+        .arg("check")
+        .arg("--check-evidence")
+        .arg(&ev_dir)
+        .output()
+        .expect("run probare check-evidence on tampered");
+
+    assert_ne!(chk_tampered.status.code(), Some(0), "SPEC: T13.R038: tampered evidence must fail");
+}
