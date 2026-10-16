@@ -2,11 +2,9 @@
 
 | Task | Status | Branch | Notes |
 |------|--------|--------|-------|
-| L0  | IN_PROGRESS | lane/base | lane setup |
-| T3b | TODO | - | - |
-| T5  | TODO | - | - |
+| L0 | DONE_UNREVIEWED | lane/base | lane setup |
+| T5 | DONE_UNREVIEWED | - | - |
 | T7  | TODO | - | - |
 | T8  | TODO | - | - |
-| T8b | TODO | - | - |
-| T9  | TODO | - | - |
 | T12 | TODO | - | - |
+| ZH  | TODO | - | - |

@@ -1,0 +1,22 @@
+# T5 spec rows — LLVM IR frontend (probare-llvm)
+# Format: <ID> <one-line description>
+
+T5.R001 Parser accepts the supported subset and produces a Module.
+T5.R002 Unknown opcode, type or attribute yields Unsupported (never ignored).
+T5.R003 add nsw yields an AddNsw obligation PC => c_add_nsw.
+T5.R004 add nuw yields an AddNuw obligation.
+T5.R005 sub nsw yields SubNsw; sub nsw 0, x yields NegMin.
+T5.R006 sdiv/srem/udiv/urem yield a DivZero obligation.
+T5.R007 shl/lshr/ashr yield a ShiftRange obligation.
+T5.R008 icmp/select/trunc/zext/sext lower to the corresponding logic IR.
+T5.R009 phi lowers to nested ite over incoming-edge conditions.
+T5.R010 Path conditions: PC(B) is the disjunction of incoming edge conditions.
+T5.R011 unreachable yields PC => false (kind Unreachable).
+T5.R012 llvm.assume conjoins its condition into the path condition.
+T5.R013 A back-edge (loop) yields Unsupported loop_requires_T7.
+T5.R014 Floating-point type or opcode yields Unsupported.
+T5.R015 A function with no obligations yields Unknown no_obligations.
+T5.R016 Same-file non-recursive calls are inlined by substitution.
+T5.R017 Recursion yields Unsupported.
+T5.R018 The parser never panics on arbitrary or truncated input.
+T5.R019 The ten spike functions produce their stated verdicts.
