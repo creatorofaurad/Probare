@@ -607,11 +607,9 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                 }
             };
             match inst {
-                Inst::Ret { value } => {
-                    if let Some((v, _)) = value {
-                        add(v);
-                    }
-                }
+                Inst::Ret {
+                    value: Some((v, _)),
+                } => add(v),
                 Inst::BinOp { lhs, rhs, .. } => {
                     add(lhs);
                     add(rhs);

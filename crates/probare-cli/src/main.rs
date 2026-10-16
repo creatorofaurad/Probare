@@ -343,3 +343,44 @@ fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
     out.push('}');
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // SPEC: T7.R016
+    #[test]
+    fn unwind_bound_flag_is_validated() {
+        let usage = ExitCode::from(exit::USAGE);
+        // Out-of-range and non-integer bounds are rejected before any file is
+        // read (USAGE), never silently accepted.
+        for bad in ["0", "65", "999", "abc", "-1", "8x"] {
+            let code = run_verify_ll(&[
+                "--unwind-bound".to_string(),
+                bad.to_string(),
+                "x.ll".to_string(),
+            ]);
+            assert_eq!(code, usage, "bound '{bad}' must be rejected");
+        }
+        // A missing value is also a usage error.
+        let code = run_verify_ll(&["--unwind-bound".to_string()]);
+        assert_eq!(code, usage);
+        // Valid bounds (inclusive 1..=64) are accepted: the call proceeds to
+        // read the (nonexistent) file, yielding ERROR rather than USAGE.
+        for ok in ["1", "8", "64"] {
+            let code = run_verify_ll(&[
+                "--unwind-bound".to_string(),
+                ok.to_string(),
+                "/nonexistent/x.ll".to_string(),
+            ]);
+            assert_eq!(
+                code,
+                ExitCode::from(exit::ERROR),
+                "bound '{ok}' must be accepted"
+            );
+        }
+        // The default bound is the playbook value 8.
+        assert_eq!(probare_llvm::DEFAULT_UNWIND_BOUND, 8);
+        assert_eq!(probare_llvm::MAX_UNWIND_BOUND, 64);
+    }
+}
