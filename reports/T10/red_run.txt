@@ -1,0 +1,26 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/g_t10_assumptions.rs (target/debug/deps/g_t10_assumptions-578640a4ded4b1bc)
+
+running 1 test
+test test_t10_assume_flag_recognized ... FAILED
+
+failures:
+
+---- test_t10_assume_flag_recognized stdout ----
+
+thread 'test_t10_assume_flag_recognized' panicked at crates/probare-cli/tests/g_t10_assumptions.rs:19:5:
+SPEC: T10.R002: --assume flag must be listed in USAGE. Got: usage: probare <command> [options]
+
+commands:
+  check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>]   verify a Probare-core file
+  version                                    print version information
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    test_t10_assume_flag_recognized
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p probare-cli --test g_t10_assumptions`
