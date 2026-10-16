@@ -75,6 +75,16 @@ arrays are values, loops summarized only by invariant + negated condition. If
 any of those change (e.g. aliasing, heap, or a richer loop summary), M39 must be
 re-audited and re-tested as a killable mutant.
 
+### Caveat (Q0c)
+This argument establishes equivalence for the PROVED vs REFUTED split only. It
+does not rule out a change in the REPLAY confirmation path: if a continuation
+fact that only the assert provides were needed to satisfy a replay model, the
+drop could change a RefutedConfirmed into PossibleViolation (or vice versa).
+No such case exists in the current corpus (the mutation gate reports M39
+EXEMPT with zero surviving canaries), but the claim is conditional on the
+substitution-based WP and the current replay kind-matching; re-verify if replay
+or the WP engine changes.
+
 ---
 
 ## 4. M23: Drop array index non-negative lower bound check

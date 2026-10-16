@@ -10,18 +10,38 @@ fn mutation_feature_is_off_in_normal_build() {
     );
 }
 
+// Feature-OFF: `mutant!` must evaluate ONLY the correct arm. The buggy arm
+// must never run (proven with a side-effect counter) and `is_mutant_active`
+// must be a pure constant false with no dependence on PROBARE_MUTANT (the
+// off-path contains no `std::env::var` call at all).
+#[cfg(not(feature = "mutation"))]
+#[test]
+fn mutant_off_never_evaluates_buggy_arm() {
+    use std::cell::Cell;
+    let side_effects = Cell::new(0u32);
+    let value = probare_core::mutant!(
+        "M01",
+        {
+            side_effects.set(side_effects.get() + 1);
+            1u32
+        },
+        42u32
+    );
+    assert_eq!(value, 42, "off build must return the correct arm");
+    assert_eq!(side_effects.get(), 0, "buggy arm must not be evaluated off");
+    assert!(!probare_core::is_mutant_active("M01"));
+}
+
 // Feature-ON: every registry ID must be referenced by exactly one `mutant!`
 // site (whitespace-insensitive grep), so nothing in the registry is dead.
 // Exemptions: equivalents (M32, M45) have a reviewed justification in
-// docs/mutation_equivalents.md; M70 is a pre-existing registry entry with no
-// site (recorded as a finding in reports/T3/coverage_matrix.md).
+// docs/mutation_equivalents.md.
 #[cfg(feature = "mutation")]
 #[test]
 fn every_registry_id_has_exactly_one_site() {
     use probare_core::MUTANTS;
 
-    let equivalents: std::collections::HashSet<&str> =
-        ["M32", "M45", "M70"].iter().copied().collect();
+    let equivalents: std::collections::HashSet<&str> = ["M32", "M45"].iter().copied().collect();
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut src = String::new();

@@ -225,3 +225,21 @@ fn test_e0022_decreases_not_int() {
         .message()
         .contains("loop decreases measure must be an integer"));
 }
+
+#[test]
+fn test_signed_array_index_is_type_error() {
+    // M23 equivalence evidence: a signed array index is a type error, so the
+    // array-index lower-bound check is a tautology for every well-typed program.
+    let src = "fn get(a: [u32; 4], i: i8) -> u32 { return a[i]; }";
+    let err = get_err(src);
+    assert_eq!(err.code(), "E0006");
+}
+
+#[test]
+fn test_signed_shift_amount_is_type_error() {
+    // M34 equivalence evidence: a signed shift amount is a type error, so the
+    // shift non-negative check is unreachable for every well-typed program.
+    let src = "fn sh(a: u8, s: i8) -> u8 { return a << s; }";
+    let err = get_err(src);
+    assert_eq!(err.code(), "E0006");
+}

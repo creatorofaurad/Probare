@@ -557,13 +557,6 @@ pub const MUTANTS: &[MutantInfo] = &[
         killer_suite: "tests:sema",
     },
     MutantInfo {
-        id: "M70",
-        component: "probare-vcgen",
-        description: "Sequential substitution in caller return value",
-        location: "crates/probare-vcgen/src/generator.rs:214",
-        killer_suite: "conformance:004",
-    },
-    MutantInfo {
         id: "M71",
         component: "probare-interp",
         description: "Confirm violation on internal interpreter lookup failure",
