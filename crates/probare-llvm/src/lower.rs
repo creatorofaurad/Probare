@@ -1218,19 +1218,25 @@ fn lower_body(
                                 msg: format!("object {obj} has no memory state"),
                             })?;
                     let label = obligation_label(&func.name, bname, result, "Oob");
-                    obligations.push(Obligation {
-                        label,
-                        kind: "Oob".to_string(),
-                        hypotheses: running_pc.clone(),
-                        goal: oob_goal(&off, obj_size, bytes),
-                    });
+                    // M118 drops the load bounds obligation entirely.
+                    if mutant!("M118", false, true) {
+                        obligations.push(Obligation {
+                            label,
+                            kind: "Oob".to_string(),
+                            hypotheses: running_pc.clone(),
+                            goal: oob_goal(&off, obj_size, bytes),
+                        });
+                    }
                     let label = obligation_label(&func.name, bname, result, "Uninit");
-                    obligations.push(Obligation {
-                        label,
-                        kind: "Uninit".to_string(),
-                        hypotheses: running_pc.clone(),
-                        goal: uninit_goal(&cur_w, &off, bytes),
-                    });
+                    // M119 drops the uninitialized-read obligation.
+                    if mutant!("M119", false, true) {
+                        obligations.push(Obligation {
+                            label,
+                            kind: "Uninit".to_string(),
+                            hypotheses: running_pc.clone(),
+                            goal: uninit_goal(&cur_w, &off, bytes),
+                        });
+                    }
                     ssa.insert(result.clone(), Val::Bv(load_bytes(&cur_m, &off, bytes, w)));
                 }
                 Inst::Store { ty, val, ptr } => {
@@ -1251,12 +1257,15 @@ fn lower_body(
                                 msg: format!("object {obj} has no memory state"),
                             })?;
                     let label = obligation_label(&func.name, bname, "store", "Oob");
-                    obligations.push(Obligation {
-                        label,
-                        kind: "Oob".to_string(),
-                        hypotheses: running_pc.clone(),
-                        goal: oob_goal(&off, obj_size, bytes),
-                    });
+                    // M118 drops the store bounds obligation entirely.
+                    if mutant!("M118", false, true) {
+                        obligations.push(Obligation {
+                            label,
+                            kind: "Oob".to_string(),
+                            hypotheses: running_pc.clone(),
+                            goal: oob_goal(&off, obj_size, bytes),
+                        });
+                    }
                     let new_m = store_bytes(&cur_m, &off, &vterm, bytes, w);
                     let new_w = store_written(&cur_w, &off, bytes);
                     cur_mem.insert(obj, (new_m, new_w));
@@ -1271,7 +1280,8 @@ fn lower_body(
                     let (obj, base_off) = operand_to_ptr(base, &ssa)?;
                     let (delta, oobs) = gep_offset(ty, indices, module, &ssa)?;
                     let new_off = bv_add64(&base_off, &delta);
-                    if *inbounds {
+                    // M120 drops the in-bounds gep obligation.
+                    if mutant!("M120", false, *inbounds) {
                         for g in oobs {
                             let label = obligation_label(&func.name, bname, result, "OobGep");
                             obligations.push(Obligation {

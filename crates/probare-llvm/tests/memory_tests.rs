@@ -193,3 +193,26 @@ fn reading_unwritten_byte_is_refuted() {
     let rep = verify(src);
     assert_eq!(rep.outcome.code(), "refuted", "report: {rep:#?}");
 }
+
+// SPEC: T8.R003
+// A non-inbounds gep emits no OobGep, so the store's Oob is the sole bounds
+// check; this is the M118 killer (dropping Oob would prove an out-of-bounds
+// store).
+#[test]
+fn non_inbounds_gep_store_refuted_by_oob() {
+    let src = "define void @f(i32 %i) {\n\
+  %a = alloca [4 x i32]\n\
+  %p = getelementptr [4 x i32], ptr %a, i64 0, i32 %i\n\
+  store i32 0, ptr %p\n\
+  ret void\n\
+}\n";
+    let rep = verify(src);
+    assert_eq!(rep.outcome.code(), "refuted", "report: {rep:#?}");
+    let kinds: Vec<&str> = rep.functions[0]
+        .obligations
+        .iter()
+        .filter(|o| !o.outcome.is_proved())
+        .map(|o| o.kind.as_str())
+        .collect();
+    assert_eq!(kinds, vec!["Oob"], "only Oob refutes a non-inbounds gep");
+}

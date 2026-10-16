@@ -649,6 +649,27 @@ pub const MUTANTS: &[MutantInfo] = &[
         location: "crates/probare-llvm/src/verify.rs:207",
         killer_suite: "tests:probare-llvm",
     },
+    MutantInfo {
+        id: "M118",
+        component: "probare-llvm",
+        description: "Drop the Oob (bounds) obligation for loads and stores",
+        location: "crates/probare-llvm/src/lower.rs:1220",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M119",
+        component: "probare-llvm",
+        description: "Drop the Uninit (uninitialized-read) obligation for loads",
+        location: "crates/probare-llvm/src/lower.rs:1229",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M120",
+        component: "probare-llvm",
+        description: "Drop the OobGep (in-bounds) obligation for getelementptr",
+        location: "crates/probare-llvm/src/lower.rs:1284",
+        killer_suite: "tests:probare-llvm",
+    },
 ];
 
 /// Unified iterator over every registered mutant across both lanes' slices.

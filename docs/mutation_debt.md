@@ -52,3 +52,12 @@ This ledger tracks verified architectural limitations, deferred mutant classific
 - **Mutants:** M115 (drop the Unwind obligation), M116 (Unwind goal `True`),
   M117 (drop the bound_insufficient cap for an unproved Unwind).
 - **Status:** All killed. No equivalent mutants.
+
+## 7. T8 memory-model mutants (M118..M120)
+
+- **Mechanism:** `mutant!` wrappers in `crates/probare-llvm/src/lower.rs`
+  (Oob on load/store, Uninit on load, OobGep on inbounds gep).
+- **Killer suite:** `tests:probare-llvm` (conformance-c 460/462 flip a
+  refuted case to PROVED when the obligation is dropped).
+- **Mutants:** M118 (drop Oob), M119 (drop Uninit), M120 (drop OobGep).
+- **Status:** All killed. No equivalent mutants.
