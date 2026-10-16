@@ -1,12 +1,6 @@
-# Integration report (2026-10-16T19:22:46+05:30)
+# Integration report (2026-10-16T23:20:51+05:30)
 
-your tip:   task/T5
-gemini tip: gemini/work
+your tip:   task/T8
+gemini tip: task/Z
 
-CLEAN merge; running fast gate
-OK   fmt
-OK   clippy
-OK   test(1)
-OK   guard
-OK   rows
-integrate: CLEAN + fast gate OK
+integrate: FAIL (cannot branch from lane-base)
