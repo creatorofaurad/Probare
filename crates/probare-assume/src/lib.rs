@@ -334,9 +334,10 @@ reason = "buffer length"
 param = "buf"
 points_to_bytes = 64
 "#;
-        let res = parse_assumptions(toml);
-        assert!(res.is_ok());
-        let list = res.unwrap();
+        let list = match parse_assumptions(toml) {
+            Ok(l) => l,
+            Err(e) => panic!("parse error: {e}"),
+        };
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "A-001");
         assert_eq!(list[0].min, Some(-400));
