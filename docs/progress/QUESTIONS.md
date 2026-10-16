@@ -3,6 +3,7 @@
 ## BLOCKING (blocks all tasks T3..T15)
 
 ### Q1: The T3 mutation-gate spec is missing — docs/specs/T3_mutation_gate_spec.md
+RESOLVED (commit 50a4d0f): docs/specs/T3_mutation_gate_spec.md now present.
 RESOLVED IN PART. The playbook is now present (commit 8103634 "chore: add run
 specs and guard script" added docs/specs/probare_gemini_playbook.md, 968 lines,
 Part C T0..T15 present). Thank you.
@@ -25,6 +26,7 @@ version with the 'DECISION (from the code audit...' text and the
 source for T3's catalogue, mechanism rules, and killer suites.
 
 ### Q2: scripts/guard.sh is missing
+RESOLVED (commit 50a4d0f): scripts/guard.sh added; now honours docs/progress/TEST_RENAMES.txt.
 Its content was pasted verbatim at the end of the original task prompt (the
 "these are the tests ->" block), but the file is not in the repo and the
 `scripts/` directory does not exist. The human's commit message said "add run
