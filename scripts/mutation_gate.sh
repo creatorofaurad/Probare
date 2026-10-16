@@ -2,13 +2,19 @@
 # scripts/mutation_gate.sh [Tn] — run every registered mutant against its
 # designated killer suite (canary filter or crate tests), fail on any survivor
 # (unless reviewed equivalent). Build-once; a killed mutant is recorded by ID.
+# Lane-aware: reads tests/mutation/equivalents_${LANE}.toml and
+# tests/mutation/killed_baseline_${LANE}.toml (ratchet); LANE defaults to H.
+# Registry spans both lane slices: mutation.rs (H) + mutation_g.rs (G).
 set -uo pipefail
+LANE="${LANE:-H}"
 cd "$(git rev-parse --show-toplevel)" || exit 1
 Tn="${1:-T3}"
 R="reports/${Tn}"
 mkdir -p "$R"
 table="$R/mutation_kill_table.txt"
 : > "$table"
+
+REG_FILES="crates/probare-core/src/mutation.rs crates/probare-core/src/mutation_g.rs"
 
 # 1. Build ONCE (mutation feature): canary suite + call_substitution tests.
 build() {
@@ -32,11 +38,15 @@ PROBARE_CANARY_JSON="$tmp/base.json" "$canary_bin" test_canary_suite_all_cases -
 PROBARE_MUTANT="M01,M02,M03" "$call_bin" --nocapture >/dev/null 2>&1
 [ $? -ne 0 ] || { echo "FAIL: M01+M02+M03 combined did not flip the colliding-name family"; exit 1; }
 
-# 3. Equivalents.
-eq_ids=$(grep -oE '"[A-Z][0-9]+"' tests/mutation/equivalents.toml 2>/dev/null | tr -d '"' | sort)
+# 3. Equivalents (per-lane) + ratchet (per-lane killed-set).
+eq_file="tests/mutation/equivalents_${LANE}.toml"
+ratchet_file="tests/mutation/killed_baseline_${LANE}.toml"
+[ -f "$eq_file" ] || { echo "FAIL: missing $eq_file"; exit 1; }
+[ -f "$ratchet_file" ] || { echo "FAIL: missing $ratchet_file"; exit 1; }
+eq_ids=$(grep -oE '"[A-Z][0-9]+"' "$eq_file" 2>/dev/null | tr -d '"' | sort)
 # Call-class mutants (killer conformance 004/005/006) also run call_substitution.
 call_ids=$(awk '/id: "M/{gsub(/[",]/,"",$2); id=$2} /conformance:00[456]/{print id}' \
-  crates/probare-core/src/mutation.rs | sort -u)
+  $REG_FILES | sort -u)
 
 run_canary() { # $1=id $2=filter(optional)
   local id="$1" f="${2:-}" out="$tmp/${id}.json"
@@ -86,8 +96,19 @@ while read -r id suite; do
     echo "$id | SURVIVED" >> "$table"; survived=$((survived+1))
   fi
 done < <(awk '/^        id: "/{gsub(/[",]/,"",$2); id=$2} /^        killer_suite: "/{gsub(/[",]/,"",$2); print id, $2}' \
-  crates/probare-core/src/mutation.rs)
+  $REG_FILES)
 
-echo "killed=$killed (FALSE_PROVED=$fp) survived=$survived exempt=$(echo "$eq_ids" | grep -c .)"
+# 4. Ratchet: every previously-killed id must still be killed this run.
+killed_ids=$(grep -E '^[A-Z][0-9]+ \| (MISMATCH|FALSE_PROVED)' "$table" | awk '{print $1}')
+ratchet_ids=$(grep -oE '"[A-Z][0-9]+"' "$ratchet_file" 2>/dev/null | tr -d '"' | sort)
+ratchet_bad=0
+for id in $ratchet_ids; do
+  if ! echo "$killed_ids" | grep -qx "$id"; then
+    echo "RATCHET VIOLATION: $id previously killed but not killed now" >> "$table"
+    ratchet_bad=1
+  fi
+done
+
+echo "killed=$killed (FALSE_PROVED=$fp) survived=$survived exempt=$(echo "$eq_ids" | grep -c .) lane=$LANE"
 cat "$table"
-[ "$survived" -eq 0 ]
+[ "$survived" -eq 0 ] && [ "$ratchet_bad" -eq 0 ]
