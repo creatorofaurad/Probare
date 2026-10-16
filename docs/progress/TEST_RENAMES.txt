@@ -1,3 +1,0 @@
-# Test renames (guard.sh ignores removed `fn test_<old>` lines listed here)
-# Format: old_name|new_name|reason
-test_replay_decreases_violation_yields_not_reproduced_and_unknown|test_replay_decreases_violation_confirms_decreases_obligation|T3 Part B: DecreasesViolated now confirms decreases obligations (was NotReproduced); forced by spec row "decreases -> decreases violation" + canary 215

@@ -1,8 +1,0 @@
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s
-     Running `target/debug/probare --help`
-usage: probare <command> [options]
-
-commands:
-  check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>] [--assume <file>]   verify a Probare-core file
-  verify-ll <file.ll> [--format text|json]  verify an LLVM IR file (C path)
-  version                                    print version information

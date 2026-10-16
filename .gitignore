@@ -3,3 +3,16 @@ lean/.lake/
 lean/build/
 *.swp
 .DS_Store
+
+# Private agent orchestrations, prompts, and runbooks
+hermes_builder_prompt.txt
+AI_CODEGEN_RULES.md
+STOP_AFTER_T4
+ACTIVE_LOG.md
+MORNING_REPORT.md
+
+# Private specifications & playbooks
+docs/specs/probare_gemini_playbook.md
+docs/handoff/
+docs/progress/
+reports/
