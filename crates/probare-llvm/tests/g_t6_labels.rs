@@ -1,6 +1,8 @@
 //! Lane G integration and oracle tests for Task T6 (label hygiene).
 //! SPEC: T6.R001..T6.R009
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use probare_llvm::labels::{sort_and_verify_unique_labels, LabelError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

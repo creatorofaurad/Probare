@@ -1,6 +1,8 @@
 //! Task T15: Reproduction bundle generation and validation.
 //! SPEC: T15.R001..T15.R009
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use probare_cli::repro::{generate_repro_bundle, ReproBundleConfig, ReproError};
 use std::fs;
 

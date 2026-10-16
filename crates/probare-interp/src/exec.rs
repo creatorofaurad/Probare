@@ -435,6 +435,7 @@ fn exec_block_fueled(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use probare_core::{IntTy, Span};

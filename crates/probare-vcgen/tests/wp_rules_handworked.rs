@@ -1,5 +1,7 @@
 //! Hand-worked weakest-precondition unit tests per construct from spec section 4.3.
 
+#![allow(clippy::unwrap_used, clippy::single_match)]
+
 use probare_sema::{check_source, FnDecl, Program};
 use probare_vcgen::{generate_vc, Obligation};
 

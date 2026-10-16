@@ -165,6 +165,7 @@ fn extract_int_field(s: &str, field: &str) -> Option<u32> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

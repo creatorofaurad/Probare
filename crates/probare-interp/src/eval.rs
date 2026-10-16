@@ -429,6 +429,7 @@ fn eval_cast(val: Value, target_ty: &Type) -> Result<Value, RuntimeError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use probare_core::{IntTy, Span};
