@@ -1,0 +1,7 @@
+fn mul_guarded(a: u8, b: u8) -> u8
+requires a <= 15;
+requires b <= 15;
+ensures result == a * b;
+{
+    return a * b;
+}

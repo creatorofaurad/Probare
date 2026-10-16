@@ -1,0 +1,41 @@
+T13.R001 | TASK T13: Content-addressed verification record
+T13.R002 | CRATES: probare-report, probare-cli (flags --export-evidence <DIR>, --check-evidence <DIR>)
+T13.R003 | GOAL: A directory whose contents are fully determined by inputs and tool versions,
+T13.R004 | re-checkable offline.
+T13.R005 | DECISIONS: D6 (SHA-256). Names below are fixed.
+T13.R006 | <DIR>/manifest.json
+T13.R007 | <DIR>/inputs/<sha256>.c         (sources, named by hash)
+T13.R008 | <DIR>/inputs/<sha256>.ll
+T13.R009 | <DIR>/smt/<label-sanitized>.smt2  (every query sent to a solver)
+T13.R010 | <DIR>/results.json              (per-obligation verdicts, solver answers, replay)
+T13.R011 | MANIFEST FIELDS (sorted keys, no timestamps, no absolute paths, no hostnames):
+T13.R012 | schema_version, probare_version, git_commit (or "unknown"), config (K, timeout,
+T13.R013 | assumptions_file_sha256 or null), compiler {path_basename, version_string},
+T13.R014 | solvers [{name, version_string, binary_sha256}], files [{path_relative, sha256}],
+T13.R015 | obligations_count, aggregate_verdict, canonical_json_sha256_of_results
+T13.R016 | Canonical JSON: UTF-8, keys sorted, no insignificant whitespace, LF line endings,
+T13.R017 | numbers as integers or strings (no floats).
+T13.R018 | Everything sorted lexicographically by label or path.
+T13.R019 | `--check-evidence <DIR>`: recompute every hash; re-run the SMT files through
+T13.R020 | both solvers (approved versions); compare answers with results.json;
+T13.R021 | mismatch -> exit with ERROR code and list differences.
+T13.R022 | It does NOT re-run the frontend.
+T13.R023 | ```mermaid
+T13.R024 | flowchart TD
+T13.R025 | RUN[verification run] --> CAN[canonicalize results]
+T13.R026 | CAN --> HASH[hash all files]
+T13.R027 | HASH --> MAN[manifest.json]
+T13.R028 | MAN --> OUT[evidence dir]
+T13.R029 | OUT --> CHK[--check-evidence]
+T13.R030 | CHK --> H{hashes match?}
+T13.R031 | H -- no --> ERR[ERROR]
+T13.R032 | H -- yes --> RS[re-run smt with both solvers]
+T13.R033 | RS --> CMP{answers equal results.json?}
+T13.R034 | CMP -- yes --> OK[CHECK OK]
+T13.R035 | CMP -- no --> ERR
+T13.R036 | INVARIANTS: I1 running the same verification twice yields byte-identical directories
+T13.R037 | (test with `diff -r`). I2 no timestamps, usernames, absolute paths anywhere.
+T13.R038 | I3 tampering with any file makes --check-evidence fail (test flips one byte).
+T13.R039 | TESTS REQUIRED: I1-I3 plus a golden-file test of manifest.json.
+T13.R040 | OUT OF SCOPE: signing, DO-330 documents.
+T13.R041 | DONE WHEN: gates pass.

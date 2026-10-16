@@ -1,0 +1,12 @@
+fn branch_guarded(a: u8, cond: bool) -> u8
+requires a <= 100;
+ensures result <= 101;
+{
+    let mut res: u8 = 0;
+    if cond {
+        res = a + 1;
+    } else {
+        res = a;
+    }
+    return res;
+}
