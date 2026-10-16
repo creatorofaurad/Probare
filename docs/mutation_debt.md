@@ -42,3 +42,13 @@ This ledger tracks verified architectural limitations, deferred mutant classific
 - **Status:** All killed by the spike canaries (341/343/345/347 refuted, and
   342/344/346 proved, flip when the corresponding mutant is active). No
   equivalent mutants.
+
+## 6. T7 loop unwinding mutants (M115..M117)
+
+- **Mechanism:** `mutant!` wrappers in `crates/probare-llvm/src/lower.rs` (Unwind
+  obligation) and `crates/probare-llvm/src/verify.rs` (bound_insufficient cap).
+- **Killer suite:** `tests:probare-llvm` (C-path conformance `348_loop` and the
+  `unroll_tests` I1 property both flip a parameter loop to PROVED / REFUTED).
+- **Mutants:** M115 (drop the Unwind obligation), M116 (Unwind goal `True`),
+  M117 (drop the bound_insufficient cap for an unproved Unwind).
+- **Status:** All killed. No equivalent mutants.

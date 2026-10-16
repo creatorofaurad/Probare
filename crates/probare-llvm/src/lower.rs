@@ -755,12 +755,18 @@ fn lower_body(
                 }
                 Inst::Unwind => {
                     let label = obligation_label(&func.name, bname, "unwind", "Unwind");
-                    obligations.push(Obligation {
-                        label,
-                        kind: "Unwind".to_string(),
-                        hypotheses: running_pc.clone(),
-                        goal: Formula::False,
-                    });
+                    // M115 drops the unwinding assertion entirely (a loop can
+                    // then reach PROVED without the Unwind obligation). M116
+                    // weakens its goal to `True` (always proved), which has the
+                    // same unsound effect.
+                    if mutant!("M115", false, true) {
+                        obligations.push(Obligation {
+                            label,
+                            kind: "Unwind".to_string(),
+                            hypotheses: running_pc.clone(),
+                            goal: mutant!("M116", Formula::True, Formula::False),
+                        });
+                    }
                 }
                 Inst::Unsupported { .. } => {
                     // Rejected up front; unreachable here.

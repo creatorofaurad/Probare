@@ -628,6 +628,27 @@ pub const MUTANTS: &[MutantInfo] = &[
         location: "crates/probare-llvm/src/lower.rs:688",
         killer_suite: "tests:probare-llvm",
     },
+    MutantInfo {
+        id: "M115",
+        component: "probare-llvm",
+        description: "Drop the Unwind (unwinding assertion) obligation entirely",
+        location: "crates/probare-llvm/src/lower.rs:756",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M116",
+        component: "probare-llvm",
+        description: "Weaken the Unwind goal to True (always proved)",
+        location: "crates/probare-llvm/src/lower.rs:762",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M117",
+        component: "probare-llvm",
+        description: "Drop the bound_insufficient cap for unproved Unwind",
+        location: "crates/probare-llvm/src/verify.rs:207",
+        killer_suite: "tests:probare-llvm",
+    },
 ];
 
 /// Unified iterator over every registered mutant across both lanes' slices.

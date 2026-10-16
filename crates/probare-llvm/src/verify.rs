@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use probare_core::mutant;
 use probare_core::ReplayResult as CoreReplay;
 use probare_driver::{is_available, run_solver, Model, SolverAnswer, SolverConfig};
 use probare_smt::{emit_get_value, emit_query};
@@ -200,11 +201,14 @@ fn verify_lowered(
         if let Some(r) = refuted {
             r
         } else {
-            // (2) Unwind not proved -> bound insufficient.
+            // (2) Unwind not proved -> bound insufficient. M117 drops this cap:
+            // an unproved unwinding assertion then falls through to normal
+            // aggregation and is reported as a refutation, violating "an
+            // unwinding assertion that fails SAT is NOT reported as a bug".
             let unwind_ok = ob_reports
                 .iter()
                 .all(|ob| ob.kind != "Unwind" || ob.outcome.is_proved());
-            if !unwind_ok {
+            if !unwind_ok && mutant!("M117", false, true) {
                 Outcome::Unknown(probare_verdict::UnknownReason::BoundInsufficient)
             } else {
                 // (3) aggregate normally.
