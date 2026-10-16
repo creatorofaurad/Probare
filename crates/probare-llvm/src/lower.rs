@@ -86,7 +86,7 @@ fn build_cfg(func: &Function) -> LlvmResult<Cfg> {
             Inst::BrUncond { dest } => {
                 targets.push(dest.clone());
             }
-            Inst::Ret { .. } | Inst::Unreachable => {}
+            Inst::Ret { .. } | Inst::Unreachable | Inst::Unwind => {}
             other => {
                 return Err(LlvmError::Lowering {
                     msg: format!(
@@ -446,7 +446,11 @@ fn lower_inst(
                 msg: "unexpected instruction in lower_inst".to_string(),
             });
         }
-        Inst::Ret { .. } | Inst::BrCond { .. } | Inst::BrUncond { .. } | Inst::Unreachable => {
+        Inst::Ret { .. }
+        | Inst::BrCond { .. }
+        | Inst::BrUncond { .. }
+        | Inst::Unreachable
+        | Inst::Unwind => {
             return Err(LlvmError::Lowering {
                 msg: "terminator in lower_inst".to_string(),
             });
@@ -745,6 +749,15 @@ fn lower_body(
                     obligations.push(Obligation {
                         label,
                         kind: "Unreachable".to_string(),
+                        hypotheses: running_pc.clone(),
+                        goal: Formula::False,
+                    });
+                }
+                Inst::Unwind => {
+                    let label = obligation_label(&func.name, bname, "unwind", "Unwind");
+                    obligations.push(Obligation {
+                        label,
+                        kind: "Unwind".to_string(),
                         hypotheses: running_pc.clone(),
                         goal: Formula::False,
                     });

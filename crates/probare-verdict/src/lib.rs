@@ -94,6 +94,9 @@ pub enum UnknownReason {
     NoObligations,
     /// One solver answered Unsat, the other Unknown or Timeout (Row 5).
     NoConsensus,
+    /// A loop's unwinding assertion was not proved: the unwind bound is
+    /// insufficient to establish termination within K iterations (T7).
+    BoundInsufficient,
 }
 
 /// Why the outcome is `Error`. These indicate a bug somewhere, not a verdict.

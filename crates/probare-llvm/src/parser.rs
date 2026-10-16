@@ -394,7 +394,10 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
 
     // Parse blocks until the matching '}'.
     let mut blocks = Vec::new();
-    let mut cur_name = "entry".to_string();
+    // clang numbers the (unnamed) entry block as the first number after the
+    // parameters (params are %0..%N-1, entry block is %N). Match that so phi
+    // incoming edges that reference the entry block resolve correctly.
+    let mut cur_name = params.len().to_string();
     let mut cur_insts: Vec<Inst> = Vec::new();
     let mut i = start + 1;
     let mut closed = false;

@@ -11,7 +11,7 @@ usage: probare <command> [options]
 
 commands:
   check <file> [--format text|json|sarif]   verify a Probare-core file
-  verify-ll <file.ll> [--format text|json]  verify an LLVM IR file (C path)
+  verify-ll <file.ll> [--format text|json] [--unwind-bound <K>]  verify an LLVM IR file (C path)
   version                                    print version information";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +169,7 @@ fn run_check(args: &[String]) -> ExitCode {
 fn run_verify_ll(args: &[String]) -> ExitCode {
     let mut file_path = None;
     let mut format = OutputFormat::Text;
+    let mut unwind_bound = probare_llvm::DEFAULT_UNWIND_BOUND;
 
     let mut i = 0;
     while i < args.len() {
@@ -183,6 +184,25 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
                     "json" => format = OutputFormat::Json,
                     other => {
                         eprintln!("error: unsupported format '{other}'. Choose text or json.");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 2;
+            }
+            "--unwind-bound" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --unwind-bound");
+                    return ExitCode::from(exit::USAGE);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(k) if (1..=probare_llvm::MAX_UNWIND_BOUND).contains(&k) => {
+                        unwind_bound = k;
+                    }
+                    _ => {
+                        eprintln!(
+                            "error: --unwind-bound must be an integer in 1..={}",
+                            probare_llvm::MAX_UNWIND_BOUND
+                        );
                         return ExitCode::from(exit::USAGE);
                     }
                 }
@@ -219,7 +239,7 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
         }
     };
 
-    let report = probare_llvm::verify_ll(&source);
+    let report = probare_llvm::verify_module_with_bound(&source, unwind_bound);
 
     match format {
         OutputFormat::Json => {
@@ -227,6 +247,7 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
         }
         OutputFormat::Text | OutputFormat::Sarif => {
             println!("{}: {}", report.outcome.code(), path_str);
+            println!("  unwind_bound: {}", report.unwind_bound);
             for f in &report.functions {
                 println!("  function {}: {}", f.name, f.outcome.code());
                 for ob in &f.obligations {
@@ -266,6 +287,7 @@ fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
         "  \"replay_engine\": \"{}\",\n",
         escape_json(&report.replay_engine)
     ));
+    out.push_str(&format!("  \"unwind_bound\": {},\n", report.unwind_bound));
     out.push_str("  \"functions\": [\n");
     for (i, f) in report.functions.iter().enumerate() {
         out.push_str("    {\n");
@@ -274,6 +296,9 @@ fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
             "      \"outcome\": \"{}\",\n",
             escape_json(f.outcome.code())
         ));
+        if let Some(k) = f.unwind_bound {
+            out.push_str(&format!("      \"unwind_bound\": {k},\n"));
+        }
         out.push_str("      \"obligations\": [\n");
         for (j, ob) in f.obligations.iter().enumerate() {
             out.push_str("        {\n");

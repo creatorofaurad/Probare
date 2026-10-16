@@ -10,13 +10,18 @@ pub mod labels;
 pub mod lower;
 pub mod parser;
 pub mod replay;
+pub mod unroll;
 pub mod verify;
 
 pub use error::{LlvmError, LlvmResult};
 pub use ir::{Module, Type};
 pub use lower::{lower_function, lower_module, LoweredFunction, Obligation, ParamInfo};
 pub use parser::parse_module;
-pub use verify::{verify_ll, LlvmFunctionReport, LlvmObligationReport, LlvmVerificationReport};
+pub use unroll::{has_loop, unroll_function, MAX_UNROLL_COPIES};
+pub use verify::{
+    verify_ll, verify_module_with_bound, LlvmFunctionReport, LlvmObligationReport,
+    LlvmVerificationReport, DEFAULT_UNWIND_BOUND, MAX_UNWIND_BOUND,
+};
 
 /// What replay engine produced the model replay result for this report.
 /// The `.prb` path uses `interp`; the C path uses the concrete IR evaluator.

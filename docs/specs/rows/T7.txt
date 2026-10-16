@@ -1,0 +1,19 @@
+# T7 spec rows — loops via bounded unwinding (probare-llvm)
+# Format: <ID> <one-line description>
+
+T7.R001 A back-edge to a dominating header identifies a natural loop.
+T7.R002 Unrolling K times produces K body copies with fresh SSA names.
+T7.R003 After the K-th copy the back-edge becomes an Unwind assertion PC => false (kind Unwind).
+T7.R004 A refuted non-Unwind obligation inside the bound is that verdict (a real bug).
+T7.R005 An unproved Unwind obligation caps the result at UNKNOWN bound_insufficient.
+T7.R006 PROVED only if every obligation including Unwind is PROVED.
+T7.R007 K^depth over 4096 copies yields UNSUPPORTED loop_nest_too_large.
+T7.R008 Nested loops are unrolled inner-per-outer at K each level.
+T7.R009 I1: a loop function never reaches PROVED unless Unwind is PROVED.
+T7.R010 I2: K is recorded in the report (unwind_bound) for every loop function.
+T7.R011 I3: unrolled copies preserve SSA uniqueness (no name collision).
+T7.R012 for(i=0;i<4;i++) s+=i with K>=5 is PROVED.
+T7.R013 The same loop with K=2 is UNKNOWN bound_insufficient.
+T7.R014 A loop over a free parameter with an nsw accumulator is refuted-or-unknown, never proved.
+T7.R015 A nested 2-level loop is never PROVED unless both Unwind obligations are PROVED.
+T7.R016 --unwind-bound is a CLI value, default 8, max 64, validated.

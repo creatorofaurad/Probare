@@ -338,6 +338,9 @@ pub enum Inst {
     },
     /// `unreachable`.
     Unreachable,
+    /// Unwinding assertion (T7): the loop would iterate more than the unwind
+    /// bound. Lowers to `PC => false` with kind `Unwind`.
+    Unwind,
     /// A known but unsupported opcode (float, memory, control flow, etc.).
     /// Parsed so the surrounding function structure survives; the lowering
     /// rejects the whole function as `Unsupported` with this opcode name.
@@ -364,6 +367,7 @@ impl Inst {
             | Inst::BrCond { .. }
             | Inst::BrUncond { .. }
             | Inst::Unreachable
+            | Inst::Unwind
             | Inst::Unsupported { .. } => None,
         }
     }

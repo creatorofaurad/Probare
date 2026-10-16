@@ -15,6 +15,7 @@ use crate::error::{LlvmError, LlvmResult};
 use crate::lower::{lower_function, LoweredFunction, Obligation};
 use crate::parser::parse_module;
 use crate::replay::replay_confirms;
+use crate::unroll::{has_loop, unroll_function};
 use crate::REPLAY_ENGINE;
 
 /// Default per-obligation per-solver timeout.
@@ -48,6 +49,8 @@ pub struct LlvmFunctionReport {
     pub outcome: Outcome,
     /// Obligation results.
     pub obligations: Vec<LlvmObligationReport>,
+    /// The unwind bound used, if the function contains a loop (T7).
+    pub unwind_bound: Option<u64>,
 }
 
 /// Whole-module verification report.
@@ -59,6 +62,8 @@ pub struct LlvmVerificationReport {
     pub outcome: Outcome,
     /// Replay engine used (`concrete_ir_eval`).
     pub replay_engine: String,
+    /// The unwind bound `K` this run used (T7).
+    pub unwind_bound: u64,
 }
 
 /// Maps a frontend error to a top-level outcome.
@@ -150,7 +155,11 @@ fn solve_obligation(
 }
 
 /// Verifies one lowered function.
-fn verify_lowered(func: &LoweredFunction, timeout: Duration) -> LlvmFunctionReport {
+fn verify_lowered(
+    func: &LoweredFunction,
+    timeout: Duration,
+    unwind_bound: Option<u64>,
+) -> LlvmFunctionReport {
     let mut ob_reports = Vec::new();
     let mut outcomes = Vec::new();
 
@@ -168,26 +177,63 @@ fn verify_lowered(func: &LoweredFunction, timeout: Duration) -> LlvmFunctionRepo
         });
     }
 
+    // Verdict combination with the loop unwinding rule (T7):
+    //  1. any non-Unwind obligation refuted -> that verdict (a real bug).
+    //  2. the Unwind obligation not proved -> Unknown(bound_insufficient).
+    //  3. otherwise aggregate normally (Proved only if all proved).
     let outcome = if func.obligations.is_empty() {
         Outcome::Unknown(probare_verdict::UnknownReason::NoObligations)
     } else {
-        aggregate(&outcomes)
+        // (1) any non-Unwind refuted takes precedence.
+        let mut refuted: Option<Outcome> = None;
+        for ob in &ob_reports {
+            if ob.kind != "Unwind"
+                && matches!(
+                    ob.outcome,
+                    Outcome::RefutedConfirmed { .. } | Outcome::Refuted
+                )
+            {
+                refuted = Some(ob.outcome.clone());
+                break;
+            }
+        }
+        if let Some(r) = refuted {
+            r
+        } else {
+            // (2) Unwind not proved -> bound insufficient.
+            let unwind_ok = ob_reports
+                .iter()
+                .all(|ob| ob.kind != "Unwind" || ob.outcome.is_proved());
+            if !unwind_ok {
+                Outcome::Unknown(probare_verdict::UnknownReason::BoundInsufficient)
+            } else {
+                // (3) aggregate normally.
+                aggregate(&outcomes)
+            }
+        }
     };
 
     LlvmFunctionReport {
         name: func.name.clone(),
         outcome,
         obligations: ob_reports,
+        unwind_bound,
     }
 }
 
-/// Verifies a whole `.ll` module from source text.
+/// Default unwind bound (playbook T7, D8).
+pub const DEFAULT_UNWIND_BOUND: u64 = 8;
+
+/// Maximum permitted unwind bound (playbook T7: `max 64`).
+pub const MAX_UNWIND_BOUND: u64 = 64;
+
+/// Verifies a whole `.ll` module with the given unwind bound `k`.
 ///
 /// Never returns `Err` for a parse/lowering failure; those are surfaced as the
 /// report's aggregate outcome (`Unsupported`/`Error`), which maps to a
-/// non-`Proved` exit code. Each function is lowered and verified independently;
-/// a function that is unsupported does not stop the others.
-pub fn verify_module(source: &str) -> LlvmVerificationReport {
+/// non-`Proved` exit code. Each function is unrolled, lowered, and verified
+/// independently; a function that is unsupported does not stop the others.
+pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport {
     let timeout = Duration::from_secs(SOLVER_TIMEOUT_SECS);
     let module = match parse_module(source) {
         Ok(m) => m,
@@ -196,6 +242,7 @@ pub fn verify_module(source: &str) -> LlvmVerificationReport {
                 functions: Vec::new(),
                 outcome: error_to_outcome(&e),
                 replay_engine: REPLAY_ENGINE.to_string(),
+                unwind_bound: k,
             }
         }
     };
@@ -203,13 +250,40 @@ pub fn verify_module(source: &str) -> LlvmVerificationReport {
     let mut func_reports = Vec::new();
     let mut fn_outcomes = Vec::new();
     for func in &module.functions {
-        let fr = match lower_function(func, &module) {
-            Ok(lowered) => verify_lowered(&lowered, timeout),
-            Err(e) => LlvmFunctionReport {
-                name: func.name.clone(),
-                outcome: error_to_outcome(&e),
-                obligations: Vec::new(),
-            },
+        // Unroll loops (T7). Acyclic functions are unchanged.
+        let looped = has_loop(func);
+        let unrolled = match unroll_function(func, k) {
+            Ok(f) => f,
+            Err(e) => {
+                let fr = LlvmFunctionReport {
+                    name: func.name.clone(),
+                    outcome: error_to_outcome(&e),
+                    obligations: Vec::new(),
+                    unwind_bound: if looped { Some(k) } else { None },
+                };
+                fn_outcomes.push(fr.outcome.clone());
+                func_reports.push(fr);
+                continue;
+            }
+        };
+
+        let fr = match lower_function(&unrolled, &module) {
+            Ok(lowered) => verify_lowered(&lowered, timeout, if looped { Some(k) } else { None }),
+            Err(e) => {
+                eprintln!("LOWER_FUNCTION_ERROR: {:?}", e);
+                for b in &unrolled.blocks {
+                    eprintln!("BLOCK: {}", b.name);
+                    for inst in &b.insts {
+                        eprintln!("  {:?}", inst);
+                    }
+                }
+                LlvmFunctionReport {
+                    name: func.name.clone(),
+                    outcome: error_to_outcome(&e),
+                    obligations: Vec::new(),
+                    unwind_bound: if looped { Some(k) } else { None },
+                }
+            }
         };
         fn_outcomes.push(fr.outcome.clone());
         func_reports.push(fr);
@@ -225,12 +299,13 @@ pub fn verify_module(source: &str) -> LlvmVerificationReport {
         functions: func_reports,
         outcome,
         replay_engine: REPLAY_ENGINE.to_string(),
+        unwind_bound: k,
     }
 }
 
 /// Alias kept for the public API: verify an `.ll` source string.
 pub fn verify_ll(source: &str) -> LlvmVerificationReport {
-    verify_module(source)
+    verify_module_with_bound(source, DEFAULT_UNWIND_BOUND)
 }
 
 /// Result alias re-export for callers that want the `Result` form.
