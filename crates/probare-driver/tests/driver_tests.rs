@@ -420,3 +420,32 @@ fn test_mock_runner_endless_output_returns_crash() {
     let result = require_ok(run_solver(&config, "(check-sat)"));
     assert_eq!(result, SolverAnswer::Crash);
 }
+
+#[test]
+fn test_killer_m101_unsat_anywhere() {
+    let stdout = "sat\n(model ...)\n; note: unsat is not here\n";
+    let answer = parse_answer(stdout, "", Some(0), false);
+    assert_ne!(answer, SolverAnswer::Unsat);
+
+    let stdout_with_unsat_word = "syntax error\nsomething unsat inside text\n";
+    let answer2 = parse_answer(stdout_with_unsat_word, "", Some(0), false);
+    assert_ne!(answer2, SolverAnswer::Unsat);
+}
+
+#[test]
+fn test_killer_m102_timeout_not_unsat() {
+    let answer = parse_answer("", "", None, true);
+    assert_eq!(answer, SolverAnswer::Timeout);
+    assert_ne!(answer, SolverAnswer::Unsat);
+}
+
+#[test]
+fn test_killer_m103_version_check_empty_substring() {
+    let list: &[(&str, &str)] = &[("z3", "Z3 version 5.1.0")];
+    assert!(!probare_driver::is_version_approved_in(
+        list,
+        "z3",
+        "Z3 version 4.8.8"
+    ));
+}
+

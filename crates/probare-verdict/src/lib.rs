@@ -263,19 +263,33 @@ pub fn combine_dual_solver(
     use probare_core::ReplayResult as RR;
     use probare_core::SolverResult as SR;
 
+    let is_missing_or_unapproved = matches!(a, SR::Missing | SR::UnapprovedVersion)
+        || matches!(b, SR::Missing | SR::UnapprovedVersion);
+
     // Row 1: A or B is Missing or UnapprovedVersion -> ERROR (reason solver_unavailable)
-    if matches!(a, SR::Missing | SR::UnapprovedVersion)
-        || matches!(b, SR::Missing | SR::UnapprovedVersion)
-    {
+    if is_missing_or_unapproved && !mutant!("M98", true, false) {
         return Outcome::Error(ErrorReason::SolverUnavailable);
     }
 
     // Row 2: A and B both Unsat -> PROVED
+    let both_unsat = if mutant!("M98", true, false) {
+        // If Row 1 check is moved after Row 2, Missing/UnapprovedVersion can reach here
+        // and if treated leniently or matching Unsat, it proves
+        matches!(a, SR::Unsat | SR::Missing | SR::UnapprovedVersion)
+            && matches!(b, SR::Unsat | SR::Missing | SR::UnapprovedVersion)
+    } else {
+        matches!((a, b), (SR::Unsat, SR::Unsat))
+    };
+
     if mutant!("M56", matches!(a, SR::Unsat), false)
         || mutant!("M57", matches!(b, SR::Unsat), false)
-        || matches!((a, b), (SR::Unsat, SR::Unsat))
+        || both_unsat
     {
         return Outcome::Proved(ProvedToken { _private: () });
+    }
+
+    if is_missing_or_unapproved {
+        return Outcome::Error(ErrorReason::SolverUnavailable);
     }
 
     // Row 3: One Unsat and the other Sat(m):
@@ -374,6 +388,9 @@ pub fn combine_dual_solver(
 ///   can then NEVER aggregate to PROVED.
 pub fn aggregate(outcomes: &[Outcome]) -> Outcome {
     if outcomes.is_empty() {
+        if mutant!("M100", true, false) {
+            return Outcome::Proved(ProvedToken { _private: () });
+        }
         return Outcome::Unknown(UnknownReason::NoObligations);
     }
 
@@ -408,17 +425,31 @@ pub fn aggregate(outcomes: &[Outcome]) -> Outcome {
         }
     }
 
-    // 5. POSSIBLE_VIOLATION
-    for o in outcomes {
-        if matches!(o, Outcome::PossibleViolation) {
-            return o.clone();
+    if mutant!("M99", true, false) {
+        // M99: UNKNOWN > POSSIBLE_VIOLATION in aggregate
+        for o in outcomes {
+            if matches!(o, Outcome::Unknown(_)) {
+                return o.clone();
+            }
         }
-    }
+        for o in outcomes {
+            if matches!(o, Outcome::PossibleViolation) {
+                return o.clone();
+            }
+        }
+    } else {
+        // 5. POSSIBLE_VIOLATION
+        for o in outcomes {
+            if matches!(o, Outcome::PossibleViolation) {
+                return o.clone();
+            }
+        }
 
-    // 6. UNKNOWN
-    for o in outcomes {
-        if matches!(o, Outcome::Unknown(_)) {
-            return o.clone();
+        // 6. UNKNOWN
+        for o in outcomes {
+            if matches!(o, Outcome::Unknown(_)) {
+                return o.clone();
+            }
         }
     }
 
@@ -1504,4 +1535,30 @@ mod tests {
                                    // Total evaluations: 49 + 42 + 9 = 100
         assert_eq!(total_evaluations, 100);
     }
+
+    #[test]
+    fn test_killer_m98_unapproved_missing_precedes_unsat() {
+        use probare_core::SolverResult as SR;
+        // If Missing or UnapprovedVersion paired with Unsat, result must be Error(SolverUnavailable), not Proved
+        let out1 = combine_dual_solver(&SR::Missing, &SR::Unsat, None, None);
+        assert_eq!(out1, Outcome::Error(ErrorReason::SolverUnavailable));
+        let out2 = combine_dual_solver(&SR::Unsat, &SR::UnapprovedVersion, None, None);
+        assert_eq!(out2, Outcome::Error(ErrorReason::SolverUnavailable));
+    }
+
+    #[test]
+    fn test_killer_m99_possible_violation_precedes_unknown() {
+        let pv = Outcome::PossibleViolation;
+        let unk = Outcome::Unknown(UnknownReason::SolverUnknown);
+        assert_eq!(aggregate(&[pv.clone(), unk.clone()]), pv);
+        assert_eq!(aggregate(&[unk.clone(), pv.clone()]), pv);
+    }
+
+    #[test]
+    fn test_killer_m100_empty_obligations_is_unknown() {
+        let res = aggregate(&[]);
+        assert_eq!(res, Outcome::Unknown(UnknownReason::NoObligations));
+        assert!(!res.is_proved());
+    }
 }
+
