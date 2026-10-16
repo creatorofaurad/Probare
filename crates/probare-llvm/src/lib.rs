@@ -4,6 +4,7 @@
 //! function against the existing SMT back end. Everything outside the
 //! supported subset is reported as `Unsupported`, never silently ignored.
 
+pub mod debuginfo;
 pub mod error;
 pub mod ir;
 pub mod labels;

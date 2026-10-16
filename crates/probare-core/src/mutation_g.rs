@@ -9,6 +9,14 @@ use crate::mutation::MutantInfo;
 
 /// Lane G registry slice.
 pub const MUTANTS_G: &[MutantInfo] = &[
+    // T11 mutant
+    MutantInfo {
+        id: "M303",
+        component: "probare-llvm",
+        description: "debuginfo: fabricate fake location when missing instead of unknown",
+        location: "crates/probare-llvm/src/debuginfo.rs:114",
+        killer_suite: "tests:probare-llvm",
+    },
     // T6 mutant
     MutantInfo {
         id: "M302",
