@@ -10,6 +10,7 @@ dependencies = [
  "probare-driver",
  "probare-interp",
  "probare-ir",
+ "probare-llvm",
  "probare-report",
  "probare-sema",
  "probare-smt",
@@ -43,6 +44,17 @@ name = "probare-ir"
 version = "0.0.0"
 dependencies = [
  "probare-core",
+]
+
+[[package]]
+name = "probare-llvm"
+version = "0.0.0"
+dependencies = [
+ "probare-core",
+ "probare-driver",
+ "probare-ir",
+ "probare-smt",
+ "probare-verdict",
 ]
 
 [[package]]

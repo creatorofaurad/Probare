@@ -1,0 +1,23 @@
+//! LLVM IR text frontend (playbook T5, decisions D1/D2/D3/D4).
+//!
+//! Reads a textual `.ll` file produced by clang (D2 flags) and verifies each
+//! function against the existing SMT back end. Everything outside the
+//! supported subset is reported as `Unsupported`, never silently ignored.
+
+pub mod error;
+pub mod ir;
+pub mod labels;
+pub mod lower;
+pub mod parser;
+pub mod replay;
+pub mod verify;
+
+pub use error::{LlvmError, LlvmResult};
+pub use ir::{Module, Type};
+pub use lower::{lower_function, lower_module, LoweredFunction, Obligation, ParamInfo};
+pub use parser::parse_module;
+pub use verify::{verify_ll, LlvmFunctionReport, LlvmObligationReport, LlvmVerificationReport};
+
+/// What replay engine produced the model replay result for this report.
+/// The `.prb` path uses `interp`; the C path uses the concrete IR evaluator.
+pub const REPLAY_ENGINE: &str = "concrete_ir_eval";

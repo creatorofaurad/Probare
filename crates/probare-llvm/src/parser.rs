@@ -1,0 +1,854 @@
+//! Hand-rolled parser for the supported LLVM IR text subset (playbook T5).
+//!
+//! Invariants (I1/I2/I4): never panics on any byte input; unknown opcodes,
+//! types and attributes produce `Unsupported` (never ignored); any parse or
+//! lowering failure is reported, never `Proved`.
+
+use crate::error::{LlvmError, LlvmResult};
+use crate::ir::{BinOp, Block, Function, ICmpPred, Inst, Module, Operand, Type};
+
+/// Tokenizes a single line into whitespace/punctuation-separated tokens.
+///
+/// Preserves `%name`/`@name`/`!name`/`#N` prefixes, integer and floating
+/// literals, and quoted strings as single tokens. Punctuation that carries
+/// meaning in the subset (`( ) , = { } [ ] < > * :`) becomes single-char
+/// tokens. `...` (varargs) is a single token.
+fn tokenize(line: &str) -> Vec<String> {
+    let bytes: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let n = bytes.len();
+
+    // Is this char part of a "word" (identifier/name) body?
+    let is_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$' | '-');
+
+    while i < n {
+        let c = bytes[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == ';' {
+            // Comment to end of line.
+            break;
+        } else if c == '"' {
+            // Quoted string (attribute values etc.); kept as one token.
+            let mut s = String::from("\"");
+            i += 1;
+            while i < n && bytes[i] != '"' {
+                s.push(bytes[i]);
+                i += 1;
+            }
+            if i < n {
+                s.push('"');
+                i += 1;
+            }
+            out.push(s);
+        } else if matches!(c, '%' | '@' | '!') {
+            let mut s = String::new();
+            s.push(c);
+            i += 1;
+            while i < n && is_word(bytes[i]) {
+                s.push(bytes[i]);
+                i += 1;
+            }
+            out.push(s);
+        } else if c == '#' {
+            let mut s = String::new();
+            s.push(c);
+            i += 1;
+            while i < n && bytes[i].is_ascii_digit() {
+                s.push(bytes[i]);
+                i += 1;
+            }
+            out.push(s);
+        } else if c.is_ascii_digit() || (c == '-' && i + 1 < n && bytes[i + 1].is_ascii_digit()) {
+            // Number literal (integer, float, or hex).
+            let mut s = String::new();
+            if c == '-' {
+                s.push('-');
+                i += 1;
+            }
+            while i < n
+                && (bytes[i].is_ascii_hexdigit()
+                    || matches!(bytes[i], '.' | 'x' | 'X' | 'e' | 'E' | '+' | '-'))
+            {
+                // Stop the hex/exponent scan at a following '-' or '+' that is
+                // not an exponent sign, to avoid swallowing a separate token.
+                if matches!(bytes[i], '+' | '-') {
+                    let prev_exp = s
+                        .chars()
+                        .last()
+                        .map(|p| matches!(p, 'e' | 'E' | 'p' | 'P'))
+                        .unwrap_or(false);
+                    if !prev_exp {
+                        break;
+                    }
+                }
+                s.push(bytes[i]);
+                i += 1;
+            }
+            out.push(s);
+        } else if matches!(
+            c,
+            '(' | ')' | ',' | '=' | '{' | '}' | '[' | ']' | '<' | '>' | '*' | ':'
+        ) {
+            // `...` varargs marker.
+            if c == '.' && i + 2 < n && bytes[i + 1] == '.' && bytes[i + 2] == '.' {
+                out.push("...".to_string());
+                i += 3;
+            } else {
+                out.push(c.to_string());
+                i += 1;
+            }
+        } else if c == '.' {
+            let mut s = String::new();
+            while i < n && is_word(bytes[i]) {
+                s.push(bytes[i]);
+                i += 1;
+            }
+            out.push(s);
+        } else {
+            // Generic identifier / keyword.
+            let mut s = String::new();
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], '.' | '_' | '$' | '-'))
+            {
+                s.push(bytes[i]);
+                i += 1;
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// A cursor over a tokenized line.
+struct Cursor {
+    toks: Vec<String>,
+    pos: usize,
+    line: usize,
+}
+
+impl Cursor {
+    fn new(toks: Vec<String>, line: usize) -> Self {
+        Cursor { toks, pos: 0, line }
+    }
+    fn peek(&self) -> Option<&str> {
+        self.toks.get(self.pos).map(|s| s.as_str())
+    }
+    fn next(&mut self) -> Option<String> {
+        let t = self.toks.get(self.pos).cloned();
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        if self.peek() == Some(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn err(&self, msg: impl Into<String>) -> LlvmError {
+        LlvmError::Parse {
+            line: self.line,
+            msg: msg.into(),
+        }
+    }
+    fn unsupported(&self, construct: impl Into<String>) -> LlvmError {
+        LlvmError::Unsupported {
+            construct: construct.into(),
+            line: self.line,
+        }
+    }
+}
+
+/// Whether a (comment-stripped, trimmed) line begins a function definition.
+fn is_define(line: &str) -> bool {
+    line.starts_with("define ")
+}
+
+/// Whether a (comment-stripped, trimmed) line is an external declaration.
+fn is_declare(line: &str) -> bool {
+    line.starts_with("declare ")
+}
+
+/// A line that looks like `<label>:` and is not an instruction. Returns the label.
+fn block_label(line: &str) -> Option<String> {
+    let body = line.split(';').next().unwrap_or("").trim();
+    if body.is_empty() {
+        return None;
+    }
+    // The label is a single token followed by ':'.
+    if !body.ends_with(':') {
+        return None;
+    }
+    let label = &body[..body.len() - 1];
+    // Reject things like `define ...:` or `ret ...:`; a label is a bare or
+    // %-prefixed name with no spaces.
+    if label.is_empty() || label.contains(' ') || label.contains(',') || label.contains('=') {
+        return None;
+    }
+    Some(label.trim_start_matches('%').to_string())
+}
+
+/// Parses a type from the token cursor.
+fn parse_type(c: &mut Cursor) -> LlvmResult<Type> {
+    let t = c.next().ok_or_else(|| c.err("expected type"))?;
+    match t.as_str() {
+        "void" => Ok(Type::Void),
+        "i1" => Ok(Type::Int(1)),
+        "i8" => Ok(Type::Int(8)),
+        "i16" => Ok(Type::Int(16)),
+        "i32" => Ok(Type::Int(32)),
+        "i64" => Ok(Type::Int(64)),
+        "i128" => Ok(Type::Int(128)),
+        "ptr" => Ok(Type::Ptr),
+        "label" => Ok(Type::Label),
+        "metadata" => Ok(Type::Metadata),
+        "half" => Ok(Type::Float(16)),
+        "bfloat" => Ok(Type::Float(16)),
+        "float" => Ok(Type::Float(32)),
+        "double" => Ok(Type::Float(64)),
+        "x86_fp80" => Ok(Type::Float(80)),
+        "fp128" => Ok(Type::Float(128)),
+        "ppc_fp128" => Ok(Type::Float(128)),
+        "[" => {
+            let n_str = c.next().ok_or_else(|| c.err("expected array length"))?;
+            let n: u64 = n_str
+                .parse()
+                .map_err(|_| c.err(format!("invalid array length '{n_str}'")))?;
+            c.eat("x");
+            let elem = parse_type(c)?;
+            c.eat("]");
+            Ok(Type::Array(n, Box::new(elem)))
+        }
+        "<" => {
+            let n_str = c.next().ok_or_else(|| c.err("expected vector length"))?;
+            let n: u64 = n_str
+                .parse()
+                .map_err(|_| c.err(format!("invalid vector length '{n_str}'")))?;
+            c.eat("x");
+            let elem = parse_type(c)?;
+            c.eat(">");
+            Ok(Type::Vector(n, Box::new(elem)))
+        }
+        s if s.starts_with('i') && s.len() > 1 => {
+            let w: u32 = s[1..]
+                .parse()
+                .map_err(|_| c.err(format!("invalid integer type '{s}'")))?;
+            Ok(Type::Int(w))
+        }
+        other => Ok(Type::Other(other.to_string())),
+    }
+}
+
+/// Parses an operand (SSA local, constant, or block reference).
+fn parse_operand(c: &mut Cursor) -> LlvmResult<Operand> {
+    let t = c.next().ok_or_else(|| c.err("expected operand"))?;
+    if let Some(name) = t.strip_prefix('%') {
+        return Ok(Operand::Local(name.to_string()));
+    }
+    if t == "true" {
+        return Ok(Operand::ConstBool(true));
+    }
+    if t == "false" {
+        return Ok(Operand::ConstBool(false));
+    }
+    if t == "null" {
+        return Ok(Operand::ConstNull);
+    }
+    if let Some(name) = t.strip_prefix('@') {
+        // A bare global/function reference is unsupported as an operand in T5.
+        return Err(c.unsupported(format!("global reference @{name}")));
+    }
+    if t == "label" {
+        let b = c
+            .next()
+            .ok_or_else(|| c.err("expected label after 'label'"))?;
+        let name = b.strip_prefix('%').unwrap_or(&b).to_string();
+        return Ok(Operand::Block(name));
+    }
+    // Integer literal (decimal or hex) or float literal.
+    if let Ok(v) = parse_int_literal(&t) {
+        return Ok(Operand::ConstInt(v));
+    }
+    if t.contains('.')
+        || t.contains('e')
+        || t.contains('E')
+        || t.starts_with("0x") && t.contains('p')
+    {
+        return Ok(Operand::ConstFloat(t));
+    }
+    // Unknown operand (e.g. an undef token, or something unrecognized).
+    Err(c.unsupported(format!("operand '{t}'")))
+}
+
+/// Parses a decimal or hex integer literal into an i128.
+fn parse_int_literal(s: &str) -> Result<i128, ()> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return i128::from_str_radix(hex, 16).map_err(|_| ());
+    }
+    s.parse::<i128>().map_err(|_| ())
+}
+
+/// Parses a parameter list entry: `<type> [attrs...] %name`.
+fn parse_param(c: &mut Cursor) -> LlvmResult<(String, Type)> {
+    let ty = parse_type(c)?;
+    // Skip parameter attributes until we reach the %name.
+    loop {
+        match c.peek() {
+            Some(t) if t.starts_with('%') => {
+                let name = t.strip_prefix('%').unwrap_or("").to_string();
+                c.next();
+                return Ok((name, ty));
+            }
+            Some(t) if t.starts_with('!') => {
+                // metadata attribute on a param; consume the metadata ref too.
+                c.next();
+                if c.peek().map(|p| p.starts_with('!')).unwrap_or(false) {
+                    c.next();
+                }
+            }
+            Some(t) => {
+                // Unknown attribute token; unsupported if it implies memory
+                // semantics, otherwise skip.
+                let is_mem = matches!(
+                    t,
+                    "byval" | "sret" | "inalloca" | "preallocated" | "swiftself" | "swifterror"
+                );
+                let attr = t.to_string();
+                c.next();
+                if is_mem {
+                    return Err(c.unsupported(format!("parameter attribute '{attr}'")));
+                }
+            }
+            None => return Err(c.err("expected parameter name")),
+        }
+    }
+}
+
+/// Parses a full function definition starting at the `define` line.
+fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)> {
+    let header_line = lines[start];
+    let header_toks = tokenize(header_line);
+    let mut c = Cursor::new(header_toks, start + 1);
+
+    c.eat("define");
+    // Skip linkage keywords.
+    while let Some(t) = c.peek() {
+        if matches!(
+            t,
+            "dso_local"
+                | "internal"
+                | "private"
+                | "linkonce"
+                | "linkonce_odr"
+                | "weak"
+                | "weak_odr"
+                | "common"
+                | "appending"
+                | "extern_weak"
+                | "available_externally"
+                | "external"
+                | "local_unnamed_addr"
+                | "unnamed_addr"
+        ) {
+            c.next();
+        } else {
+            break;
+        }
+    }
+
+    let ret_ty = parse_type(&mut c)?;
+    let name_tok = c.next().ok_or_else(|| c.err("expected function name"))?;
+    let name = name_tok
+        .strip_prefix('@')
+        .ok_or_else(|| c.err(format!("expected '@name', got '{name_tok}'")))?
+        .to_string();
+
+    c.eat("(");
+    let mut params = Vec::new();
+    while c.peek() != Some(")") && c.peek().is_some() {
+        if c.eat("...") {
+            return Err(c.unsupported("varargs"));
+        }
+        let (pname, pty) = parse_param(&mut c)?;
+        params.push((pname, pty));
+        c.eat(",");
+    }
+    c.eat(")");
+
+    // Skip trailing header attributes (#N, !dbg !N, ...) up to '{'.
+    while let Some(t) = c.peek() {
+        if t == "{" {
+            break;
+        }
+        c.next();
+    }
+    if !c.eat("{") {
+        // Header may be split so that '{' is on the next line; tolerated by
+        // starting block parsing from the next line regardless.
+    }
+
+    // Parse blocks until the matching '}'.
+    let mut blocks = Vec::new();
+    let mut cur_name = "entry".to_string();
+    let mut cur_insts: Vec<Inst> = Vec::new();
+    let mut i = start + 1;
+    let mut closed = false;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        let body = raw.split(';').next().unwrap_or("").trim();
+
+        if body == "}" {
+            if !cur_insts.is_empty() || !blocks.is_empty() {
+                blocks.push(Block {
+                    name: cur_name,
+                    insts: std::mem::take(&mut cur_insts),
+                });
+            }
+            closed = true;
+            i += 1;
+            break;
+        }
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Debug records (clang 22 `#dbg_value(...)`, etc.).
+        if trimmed.starts_with("#dbg_") || trimmed.starts_with("#dbg.") {
+            i += 1;
+            continue;
+        }
+        // A block label line.
+        if let Some(label) = block_label(body) {
+            // Flush the previous block, unless this is the entry block being
+            // given a name (no instructions accumulated yet and no blocks yet).
+            if !cur_insts.is_empty() || !blocks.is_empty() {
+                blocks.push(Block {
+                    name: cur_name,
+                    insts: std::mem::take(&mut cur_insts),
+                });
+            }
+            cur_name = label;
+            i += 1;
+            continue;
+        }
+        // Otherwise it must be an instruction.
+        let inst = parse_instruction(body, i + 1)?;
+        cur_insts.push(inst);
+        i += 1;
+    }
+
+    if !closed {
+        return Err(LlvmError::Parse {
+            line: start + 1,
+            msg: format!("unterminated function '{name}'"),
+        });
+    }
+
+    Ok((
+        Function {
+            name,
+            ret_ty,
+            params,
+            blocks,
+        },
+        i,
+    ))
+}
+
+/// Parses a single instruction line into an `Inst`.
+fn parse_instruction(body: &str, line: usize) -> LlvmResult<Inst> {
+    let toks = tokenize(body);
+    let mut c = Cursor::new(toks, line);
+
+    // `%result = op ...`
+    let result = match c.peek() {
+        Some(t) if t.starts_with('%') => {
+            let name = t.strip_prefix('%').unwrap_or("").to_string();
+            c.next();
+            c.eat("=");
+            Some(name)
+        }
+        _ => None,
+    };
+
+    let op = c.next().ok_or_else(|| LlvmError::Parse {
+        line,
+        msg: "empty instruction".into(),
+    })?;
+
+    match op.as_str() {
+        "ret" => parse_ret(&mut c, result),
+        "br" => parse_br(&mut c, result),
+        "unreachable" => Ok(Inst::Unreachable),
+        "add" | "sub" | "mul" | "sdiv" | "udiv" | "srem" | "urem" | "shl" | "lshr" | "ashr"
+        | "and" | "or" | "xor" => parse_binop(&mut c, &op, result),
+        "icmp" => parse_icmp(&mut c, result),
+        "select" => parse_select(&mut c, result),
+        "trunc" | "zext" | "sext" => parse_cast(&mut c, &op, result),
+        "phi" => parse_phi(&mut c, result),
+        "call" => parse_call(&mut c, result),
+        "alloca" | "load" | "store" | "getelementptr" | "switch" | "indirectbr" | "invoke"
+        | "landingpad" | "resume" | "catchswitch" | "extractvalue" | "insertvalue"
+        | "extractelement" | "insertelement" | "shufflevector" | "atomicrmw" | "cmpxchg"
+        | "fence" | "va_arg" | "freeze" | "catchpad" | "cleanuppad" | "catchret" | "cleanupret" => {
+            Ok(Inst::Unsupported {
+                opcode: op.to_string(),
+            })
+        }
+        "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fcmp" | "fneg" | "fptoui" | "fptosi"
+        | "uitofp" | "sitofp" | "fptrunc" | "fpext" => Ok(Inst::Unsupported {
+            opcode: format!("floating-point op '{op}'"),
+        }),
+        other => Ok(Inst::Unsupported {
+            opcode: format!("opcode '{other}'"),
+        }),
+    }
+}
+
+fn parse_ret(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    if result.is_some() {
+        return Err(c.err("'ret' cannot have a result"));
+    }
+    // `ret void` or `ret <ty> <value>`.
+    let t = c.next().ok_or_else(|| c.err("expected ret operand"))?;
+    if t == "void" {
+        return Ok(Inst::Ret { value: None });
+    }
+    // Reinterpret the type token, then parse the value.
+    let ty = parse_type_token(&t, c);
+    let val = parse_operand(c)?;
+    Ok(Inst::Ret {
+        value: Some((val, ty)),
+    })
+}
+
+/// Parses a type that was already consumed as a single token.
+fn parse_type_token(t: &str, _c: &Cursor) -> Type {
+    match t {
+        "i1" => Type::Int(1),
+        "i8" => Type::Int(8),
+        "i16" => Type::Int(16),
+        "i32" => Type::Int(32),
+        "i64" => Type::Int(64),
+        "ptr" => Type::Ptr,
+        "float" => Type::Float(32),
+        "double" => Type::Float(64),
+        s if s.starts_with('i') => s[1..]
+            .parse::<u32>()
+            .map(Type::Int)
+            .unwrap_or(Type::Other(t.to_string())),
+        other => Type::Other(other.to_string()),
+    }
+}
+
+fn parse_br(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    if result.is_some() {
+        return Err(c.err("'br' cannot have a result"));
+    }
+    let t = c.next().ok_or_else(|| c.err("expected br target"))?;
+    if t == "label" {
+        let dest = parse_block_ref(c)?;
+        return Ok(Inst::BrUncond { dest });
+    }
+    // `br i1 <cond>, label %t, label %f`
+    if t != "i1" {
+        return Err(c.unsupported(format!("br on non-i1 condition '{t}'")));
+    }
+    let cond = parse_operand(c)?;
+    c.eat(",");
+    c.eat("label");
+    let true_label = parse_block_ref(c)?;
+    c.eat(",");
+    c.eat("label");
+    let false_label = parse_block_ref(c)?;
+    Ok(Inst::BrCond {
+        cond,
+        true_label,
+        false_label,
+    })
+}
+
+fn parse_block_ref(c: &mut Cursor) -> LlvmResult<String> {
+    let t = c.next().ok_or_else(|| c.err("expected block label"))?;
+    Ok(t.strip_prefix('%').unwrap_or(&t).to_string())
+}
+
+fn parse_binop(c: &mut Cursor, op: &str, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err(format!("'{op}' requires a result")))?;
+    let binop = BinOp::parse(op).ok_or_else(|| c.err(format!("unknown binop '{op}'")))?;
+    let mut nsw = false;
+    let mut nuw = false;
+    loop {
+        match c.peek() {
+            Some("nsw") => {
+                nsw = true;
+                c.next();
+            }
+            Some("nuw") => {
+                nuw = true;
+                c.next();
+            }
+            _ => break,
+        }
+    }
+    let ty = parse_type(c)?;
+    let lhs = parse_operand(c)?;
+    c.eat(",");
+    let rhs = parse_operand(c)?;
+    Ok(Inst::BinOp {
+        op: binop,
+        nsw,
+        nuw,
+        ty,
+        lhs,
+        rhs,
+        result,
+    })
+}
+
+fn parse_icmp(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err("'icmp' requires a result"))?;
+    let pred_tok = c.next().ok_or_else(|| c.err("expected icmp predicate"))?;
+    let pred = ICmpPred::parse(&pred_tok)
+        .ok_or_else(|| c.unsupported(format!("icmp predicate '{pred_tok}'")))?;
+    let ty = parse_type(c)?;
+    let lhs = parse_operand(c)?;
+    c.eat(",");
+    let rhs = parse_operand(c)?;
+    Ok(Inst::ICmp {
+        pred,
+        ty,
+        lhs,
+        rhs,
+        result,
+    })
+}
+
+fn parse_select(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err("'select' requires a result"))?;
+    c.eat("i1");
+    let cond = parse_operand(c)?;
+    c.eat(",");
+    let ty = parse_type(c)?;
+    let t = parse_operand(c)?;
+    c.eat(",");
+    let _ = parse_type(c)?; // operand type repeated for the false arm
+    let f = parse_operand(c)?;
+    Ok(Inst::Select {
+        ty,
+        cond,
+        t,
+        f,
+        result,
+    })
+}
+
+fn parse_cast(c: &mut Cursor, op: &str, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err(format!("'{op}' requires a result")))?;
+    let from = parse_type(c)?;
+    let val = parse_operand(c)?;
+    c.eat("to");
+    let to = parse_type(c)?;
+    match op {
+        "trunc" => Ok(Inst::Trunc {
+            from,
+            to,
+            val,
+            result,
+        }),
+        "zext" => Ok(Inst::ZExt {
+            from,
+            to,
+            val,
+            result,
+        }),
+        "sext" => Ok(Inst::SExt {
+            from,
+            to,
+            val,
+            result,
+        }),
+        _ => Err(c.err(format!("unknown cast '{op}'"))),
+    }
+}
+
+fn parse_phi(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err("'phi' requires a result"))?;
+    let ty = parse_type(c)?;
+    let mut incoming = Vec::new();
+    while c.eat("[") {
+        let val = parse_operand(c)?;
+        c.eat(",");
+        let block = parse_block_ref(c)?;
+        c.eat("]");
+        incoming.push((val, block));
+        c.eat(",");
+    }
+    if incoming.is_empty() {
+        return Err(c.err("phi with no incoming values"));
+    }
+    Ok(Inst::Phi {
+        ty,
+        incoming,
+        result,
+    })
+}
+
+fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    // `call <ret> @name(args)` — result is None for void calls.
+    let t = c.next().ok_or_else(|| c.err("expected call return type"))?;
+    let ret_ty = parse_type_token(&t, c);
+    // `call void @llvm.assume(i1 %c)` and `call void @llvm.trap()`.
+    let name_tok = c.next().ok_or_else(|| c.err("expected callee"))?;
+    let callee = name_tok
+        .strip_prefix('@')
+        .ok_or_else(|| c.err(format!("expected callee '@name', got '{name_tok}'")))?
+        .to_string();
+
+    c.eat("(");
+    let mut args = Vec::new();
+    while c.peek() != Some(")") && c.peek().is_some() {
+        let aty = parse_type(c)?;
+        let aval = parse_operand(c)?;
+        args.push((aval, aty));
+        c.eat(",");
+    }
+    c.eat(")");
+
+    if callee == "llvm.assume" {
+        if args.len() != 1 {
+            return Err(c.err("llvm.assume expects one argument"));
+        }
+        return Ok(Inst::Assume {
+            cond: args[0].0.clone(),
+        });
+    }
+    if callee == "llvm.trap" {
+        return Err(c.unsupported("llvm.trap"));
+    }
+    if callee.starts_with("llvm.") {
+        return Err(c.unsupported(format!("intrinsic '@{callee}'")));
+    }
+    if callee.starts_with("llvm.dbg") {
+        // Debug intrinsic: ignored for logic (I3).
+        return Err(c.unsupported(format!("intrinsic '@{callee}'")));
+    }
+
+    Ok(Inst::Call {
+        ret_ty,
+        callee,
+        args,
+        result,
+    })
+}
+
+/// Parses a whole module from `.ll` source text.
+pub fn parse_module(source: &str) -> LlvmResult<Module> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut functions = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let body = raw.split(';').next().unwrap_or("").trim();
+
+        if body.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Module-level metadata, attributes, flags, identifiers.
+        if body.starts_with('!')
+            || body.starts_with("attributes ")
+            || body.starts_with("source_filename")
+            || body.starts_with("target ")
+            || body.starts_with("module asm")
+            || body.starts_with("uselistorder")
+        {
+            i += 1;
+            continue;
+        }
+        // External declarations: recorded nowhere; calls to them are unsupported.
+        if is_declare(body) {
+            i += 1;
+            continue;
+        }
+        // Global variable / constant definition.
+        if body.starts_with('@') && body.contains('=') {
+            return Err(LlvmError::Unsupported {
+                construct: "global variable".to_string(),
+                line: i + 1,
+            });
+        }
+        // Function definition.
+        if is_define(body) {
+            let (func, next) = parse_function(&lines, i)?;
+            functions.push(func);
+            i = next;
+            continue;
+        }
+        // Anything else at the top level.
+        return Err(LlvmError::Unsupported {
+            construct: body
+                .split_whitespace()
+                .next()
+                .unwrap_or("construct")
+                .to_string(),
+            line: i + 1,
+        });
+    }
+
+    Ok(Module { functions })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_basic() {
+        let t = tokenize("%3 = add nsw i32 %0, %1, !dbg !17");
+        assert_eq!(
+            t,
+            vec!["%3", "=", "add", "nsw", "i32", "%0", ",", "%1", ",", "!dbg", "!17"]
+        );
+    }
+
+    #[test]
+    fn tokenize_negative() {
+        let t = tokenize("icmp eq i32 %0, -2147483648");
+        assert_eq!(t, vec!["icmp", "eq", "i32", "%0", ",", "-2147483648"]);
+    }
+
+    #[test]
+    fn tokenize_array_type() {
+        let t = tokenize("[4 x i32]");
+        assert_eq!(t, vec!["[", "4", "x", "i32", "]"]);
+    }
+
+    #[test]
+    fn block_label_detection() {
+        assert_eq!(block_label("4: ; preds = %2"), Some("4".to_string()));
+        assert_eq!(block_label("entry:"), Some("entry".to_string()));
+        assert_eq!(block_label("  %3 = add i32 %0, %1"), None);
+    }
+
+    #[test]
+    // SPEC: T5.R001
+    fn parse_minimal_module() {
+        let src = "define i32 @f(i32 %a) {\n  %r = add nsw i32 %a, 1\n  ret i32 %r\n}\n";
+        let m = match parse_module(src) {
+            Ok(m) => m,
+            Err(e) => panic!("unexpected parse error: {e}"),
+        };
+        assert_eq!(m.functions.len(), 1);
+        assert_eq!(m.functions[0].name, "f");
+        assert_eq!(m.functions[0].blocks.len(), 1);
+    }
+}

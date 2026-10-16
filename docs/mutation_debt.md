@@ -29,3 +29,16 @@ This ledger tracks verified architectural limitations, deferred mutant classific
 - **Status:** Fuel bound is `DEFAULT_REPLAY_FUEL = 1_000_000`.
 - **Affected Mutants:** Replay step limits and fuel decrement checks.
 - **Remediation:** Loops with large bounds will yield `PossibleViolation(NotAttempted)` if fuel expires before counterexample reproduction.
+
+---
+
+## 5. T5 LLVM IR frontend lowering mutants (M110..M114)
+
+- **Mechanism:** `mutant!` wrappers in `crates/probare-llvm/src/lower.rs`.
+- **Killer suite:** `tests:probare-llvm` (C-path conformance, `conformance-c/cases/34x_*`).
+- **Mutants:** M110 (drop AddNsw), M111 (drop DivZero for sdiv), M112 (drop
+  ShiftRange for shl), M113 (drop NegMin), M114 (drop predecessor path
+  condition from edge conditions).
+- **Status:** All killed by the spike canaries (341/343/345/347 refuted, and
+  342/344/346 proved, flip when the corresponding mutant is active). No
+  equivalent mutants.

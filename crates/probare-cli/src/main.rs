@@ -11,6 +11,7 @@ usage: probare <command> [options]
 
 commands:
   check <file> [--format text|json|sarif]   verify a Probare-core file
+  verify-ll <file.ll> [--format text|json]  verify an LLVM IR file (C path)
   version                                    print version information";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "check" => run_check(&args[1..]),
+        "verify-ll" => run_verify_ll(&args[1..]),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(exit::USAGE)
@@ -162,4 +164,157 @@ fn run_check(args: &[String]) -> ExitCode {
     }
 
     ExitCode::from(exit::exit_code_for(&report.outcome))
+}
+
+fn run_verify_ll(args: &[String]) -> ExitCode {
+    let mut file_path = None;
+    let mut format = OutputFormat::Text;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --format");
+                    return ExitCode::from(exit::USAGE);
+                }
+                match args[i + 1].as_str() {
+                    "text" => format = OutputFormat::Text,
+                    "json" => format = OutputFormat::Json,
+                    other => {
+                        eprintln!("error: unsupported format '{other}'. Choose text or json.");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unrecognized flag '{arg}'");
+                return ExitCode::from(exit::USAGE);
+            }
+            path => {
+                if file_path.is_some() {
+                    eprintln!("error: multiple input files specified");
+                    return ExitCode::from(exit::USAGE);
+                }
+                file_path = Some(path.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let path_str = match file_path {
+        Some(p) => p,
+        None => {
+            eprintln!("error: missing file argument for verify-ll\n{USAGE}");
+            return ExitCode::from(exit::USAGE);
+        }
+    };
+
+    let source = match fs::read_to_string(&path_str) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading '{path_str}': {e}");
+            return ExitCode::from(exit::ERROR);
+        }
+    };
+
+    let report = probare_llvm::verify_ll(&source);
+
+    match format {
+        OutputFormat::Json => {
+            println!("{}", llvm_report_json(&report));
+        }
+        OutputFormat::Text | OutputFormat::Sarif => {
+            println!("{}: {}", report.outcome.code(), path_str);
+            for f in &report.functions {
+                println!("  function {}: {}", f.name, f.outcome.code());
+                for ob in &f.obligations {
+                    if !ob.outcome.is_proved() {
+                        println!(
+                            "    obligation {} ({}): {}",
+                            ob.label,
+                            ob.kind,
+                            ob.outcome.code()
+                        );
+                    }
+                }
+            }
+            if !report.functions.is_empty() || report.outcome.is_proved() {
+                println!("  replay_engine: {}", report.replay_engine);
+            }
+        }
+    }
+
+    ExitCode::from(exit::exit_code_for(&report.outcome))
+}
+
+/// Emits a JSON report for the LLVM IR (C-path) verification result.
+fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
+    use probare_report::escape_json;
+    let mut out = String::from("{\n");
+    out.push_str("  \"schema_version\": \"1\",\n");
+    out.push_str(&format!(
+        "  \"spec_version\": \"{}\",\n",
+        escape_json(probare_core::SPEC_VERSION)
+    ));
+    out.push_str(&format!(
+        "  \"outcome\": \"{}\",\n",
+        escape_json(report.outcome.code())
+    ));
+    out.push_str(&format!(
+        "  \"replay_engine\": \"{}\",\n",
+        escape_json(&report.replay_engine)
+    ));
+    out.push_str("  \"functions\": [\n");
+    for (i, f) in report.functions.iter().enumerate() {
+        out.push_str("    {\n");
+        out.push_str(&format!("      \"name\": \"{}\",\n", escape_json(&f.name)));
+        out.push_str(&format!(
+            "      \"outcome\": \"{}\",\n",
+            escape_json(f.outcome.code())
+        ));
+        out.push_str("      \"obligations\": [\n");
+        for (j, ob) in f.obligations.iter().enumerate() {
+            out.push_str("        {\n");
+            out.push_str(&format!(
+                "          \"label\": \"{}\",\n",
+                escape_json(&ob.label)
+            ));
+            out.push_str(&format!(
+                "          \"kind\": \"{}\",\n",
+                escape_json(&ob.kind)
+            ));
+            out.push_str(&format!(
+                "          \"outcome\": \"{}\",\n",
+                escape_json(ob.outcome.code())
+            ));
+            out.push_str(&format!(
+                "          \"z3_answer\": \"{}\",\n",
+                escape_json(&ob.z3_answer)
+            ));
+            out.push_str(&format!(
+                "          \"cvc5_answer\": \"{}\",\n",
+                escape_json(&ob.cvc5_answer)
+            ));
+            out.push_str(&format!(
+                "          \"replay_result\": \"{}\"\n",
+                escape_json(&ob.replay_result)
+            ));
+            out.push_str("        }");
+            if j + 1 < f.obligations.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("      ]\n");
+        out.push_str("    }");
+        if i + 1 < report.functions.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]\n");
+    out.push('}');
+    out
 }

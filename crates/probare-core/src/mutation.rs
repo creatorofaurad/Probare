@@ -593,6 +593,41 @@ pub const MUTANTS: &[MutantInfo] = &[
         location: "crates/probare-vcgen/src/generator.rs:244",
         killer_suite: "conformance:206",
     },
+    MutantInfo {
+        id: "M110",
+        component: "probare-llvm",
+        description: "Drop the AddNsw definedness obligation for `add nsw`",
+        location: "crates/probare-llvm/src/lower.rs:285",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M111",
+        component: "probare-llvm",
+        description: "Drop the DivZero definedness obligation for `sdiv`",
+        location: "crates/probare-llvm/src/lower.rs:310",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M112",
+        component: "probare-llvm",
+        description: "Drop the ShiftRange definedness obligation for `shl`",
+        location: "crates/probare-llvm/src/lower.rs:320",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M113",
+        component: "probare-llvm",
+        description: "Drop the NegMin definedness obligation for `sub nsw 0, x`",
+        location: "crates/probare-llvm/src/lower.rs:293",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M114",
+        component: "probare-llvm",
+        description: "Drop the predecessor path condition from edge conditions",
+        location: "crates/probare-llvm/src/lower.rs:688",
+        killer_suite: "tests:probare-llvm",
+    },
 ];
 
 /// Unified iterator over every registered mutant across both lanes' slices.

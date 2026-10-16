@@ -24,6 +24,7 @@ probare-why3 = { path = "../probare-why3" }
 probare-driver = { path = "../probare-driver" }
 probare-verdict = { path = "../probare-verdict" }
 probare-report = { path = "../probare-report" }
+probare-llvm = { path = "../probare-llvm" }
 
 [lib]
 name = "probare_cli"
@@ -44,4 +45,5 @@ mutation = [
     "probare-smt/mutation",
     "probare-driver/mutation",
     "probare-verdict/mutation",
+    "probare-llvm/mutation",
 ]
