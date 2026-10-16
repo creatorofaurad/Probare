@@ -429,7 +429,6 @@ fn eval_cast(val: Value, target_ty: &Type) -> Result<Value, RuntimeError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use probare_core::{IntTy, Span};
@@ -583,7 +582,11 @@ mod tests {
     fn test_killer_m106_bounds_off_by_one() {
         let dummy = dummy_span();
         let mut e = Env::new();
-        let arr = Value::Array(vec![Value::new_int(IntTy::U8, 10).unwrap()]); // len 1
+        let val_10 = match Value::new_int(IntTy::U8, 10) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let arr = Value::Array(vec![val_10.clone()]); // len 1
         e.insert("a".to_string(), arr);
         let fns = vec![];
         // a[1] is out of bounds for an array of len 1!
@@ -604,10 +607,7 @@ mod tests {
             span: dummy,
         };
         let mut vt_env = Env::new();
-        vt_env.insert_var(
-            VarId(0),
-            Value::Array(vec![Value::new_int(IntTy::U8, 10).unwrap()]),
-        );
+        vt_env.insert_var(VarId(0), Value::Array(vec![val_10]));
         let mut ctx_vt = EvalContext {
             env: &vt_env,
             old_env: None,

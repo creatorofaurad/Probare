@@ -165,7 +165,6 @@ fn extract_int_field(s: &str, field: &str) -> Option<u32> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -177,8 +176,11 @@ mod tests {
             !2 = distinct !DISubprogram(name: "f", file: !1)
             !12 = !DILocation(line: 42, column: 15, scope: !2)
         "#;
-        let dbg = DebugInfoTable::parse(ir);
-        let loc = dbg.get_location(12).unwrap();
+        let table = DebugInfoTable::parse(ir);
+        let loc = match table.get_location(12) {
+            Some(l) => l,
+            None => panic!("missing location"),
+        };
         assert_eq!(loc.file, "test.c");
         assert_eq!(loc.line, 42);
         assert_eq!(loc.col, 15);

@@ -77,7 +77,6 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -106,7 +105,8 @@ mod tests {
             "bar:a:1:AddNsw".to_string(),
             "foo:a:1:AddNsw".to_string(),
         ];
-        sort_and_verify_unique_labels(&mut labels, |s| s.as_str()).unwrap();
+        let res = sort_and_verify_unique_labels(&mut labels, |s| s.as_str());
+        assert!(res.is_ok());
         assert_eq!(
             labels,
             vec!["bar:a:1:AddNsw", "foo:a:1:AddNsw", "foo:b:2:DivZero",]

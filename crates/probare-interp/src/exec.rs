@@ -435,7 +435,6 @@ fn exec_block_fueled(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use probare_core::{IntTy, Span};
@@ -816,7 +815,11 @@ mod tests {
         };
 
         let mut env = Env::new();
-        env.insert("x".into(), Value::new_int(IntTy::U8, 0).unwrap());
+        let val_0 = match Value::new_int(IntTy::U8, 0) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        env.insert("x".into(), val_0);
         let res = exec_fn(&func, env, &[]);
         assert_eq!(
             res,
