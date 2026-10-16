@@ -273,21 +273,12 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
 
         let fr = match lower_function(&unrolled, &module) {
             Ok(lowered) => verify_lowered(&lowered, timeout, if looped { Some(k) } else { None }),
-            Err(e) => {
-                eprintln!("LOWER_FUNCTION_ERROR: {:?}", e);
-                for b in &unrolled.blocks {
-                    eprintln!("BLOCK: {}", b.name);
-                    for inst in &b.insts {
-                        eprintln!("  {:?}", inst);
-                    }
-                }
-                LlvmFunctionReport {
-                    name: func.name.clone(),
-                    outcome: error_to_outcome(&e),
-                    obligations: Vec::new(),
-                    unwind_bound: if looped { Some(k) } else { None },
-                }
-            }
+            Err(e) => LlvmFunctionReport {
+                name: func.name.clone(),
+                outcome: error_to_outcome(&e),
+                obligations: Vec::new(),
+                unwind_bound: if looped { Some(k) } else { None },
+            },
         };
         fn_outcomes.push(fr.outcome.clone());
         func_reports.push(fr);

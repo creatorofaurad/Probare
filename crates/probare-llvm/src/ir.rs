@@ -341,6 +341,44 @@ pub enum Inst {
     /// Unwinding assertion (T7): the loop would iterate more than the unwind
     /// bound. Lowers to `PC => false` with kind `Unwind`.
     Unwind,
+    /// `%p = alloca <ty>[, align <n>]` (T8 memory model).
+    Alloca {
+        /// The allocated type (array or struct; scalars are `Unsupported`).
+        ty: Type,
+        /// SSA result name.
+        result: String,
+    },
+    /// `%v = load <ty>, ptr <ptr>[, align <n>]` (T8).
+    Load {
+        /// Loaded element type.
+        ty: Type,
+        /// Pointer operand.
+        ptr: Operand,
+        /// SSA result name.
+        result: String,
+    },
+    /// `store <ty> <val>, ptr <ptr>[, align <n>]` (T8).
+    Store {
+        /// Stored element type.
+        ty: Type,
+        /// Value operand.
+        val: Operand,
+        /// Pointer operand.
+        ptr: Operand,
+    },
+    /// `%q = getelementptr [inbounds] <ty>, ptr <base>, <indices...>` (T8).
+    GetElementPtr {
+        /// Whether `inbounds` was present.
+        inbounds: bool,
+        /// The source-element type (array or struct).
+        ty: Type,
+        /// Base pointer operand.
+        base: Operand,
+        /// Index operands with their types.
+        indices: Vec<(Operand, Type)>,
+        /// SSA result name.
+        result: String,
+    },
     /// A known but unsupported opcode (float, memory, control flow, etc.).
     /// Parsed so the surrounding function structure survives; the lowering
     /// rejects the whole function as `Unsupported` with this opcode name.
@@ -360,7 +398,10 @@ impl Inst {
             | Inst::Trunc { result, .. }
             | Inst::ZExt { result, .. }
             | Inst::SExt { result, .. }
-            | Inst::Phi { result, .. } => Some(result),
+            | Inst::Phi { result, .. }
+            | Inst::Alloca { result, .. }
+            | Inst::Load { result, .. }
+            | Inst::GetElementPtr { result, .. } => Some(result),
             Inst::Call { result, .. } => result.as_deref(),
             Inst::Assume { .. }
             | Inst::Ret { .. }
@@ -368,6 +409,7 @@ impl Inst {
             | Inst::BrUncond { .. }
             | Inst::Unreachable
             | Inst::Unwind
+            | Inst::Store { .. }
             | Inst::Unsupported { .. } => None,
         }
     }
@@ -400,4 +442,34 @@ pub struct Function {
 pub struct Module {
     /// Functions defined in the file (source order).
     pub functions: Vec<Function>,
+    /// Named struct types and their layouts, keyed by name (with the leading
+    /// `%`, e.g. `%struct.S`). Populated from `%name = type { ... }` (T8).
+    pub structs: Vec<(String, StructLayout)>,
+}
+
+/// Flattened byte layout of a named struct type (T8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructLayout {
+    /// Total byte size, rounded up to the struct's alignment.
+    pub size: u64,
+    /// Fields with their byte offsets (in declaration order).
+    pub fields: Vec<(Type, u64)>,
+}
+
+/// Natural (ABI) size and alignment of a scalar or array type, in bytes.
+/// Returns `None` for types without a statically known layout (ptr, float,
+/// vector, opaque structs, etc.).
+pub fn size_and_align(ty: &Type) -> Option<(u64, u64)> {
+    match ty {
+        Type::Int(1) => Some((1, 1)),
+        Type::Int(w) => {
+            let bytes = w.div_ceil(8);
+            Some((bytes as u64, bytes as u64))
+        }
+        Type::Array(n, elem) => {
+            let (esz, ealign) = size_and_align(elem)?;
+            Some((n * esz, ealign))
+        }
+        _ => None,
+    }
 }

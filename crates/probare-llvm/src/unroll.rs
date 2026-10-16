@@ -512,6 +512,36 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                     }
                     Inst::Unreachable => Inst::Unreachable,
                     Inst::Unwind => Inst::Unwind,
+                    Inst::Alloca { ty, result } => Inst::Alloca {
+                        ty: ty.clone(),
+                        result: with_copy(result, i),
+                    },
+                    Inst::Load { ty, ptr, result } => Inst::Load {
+                        ty: ty.clone(),
+                        ptr: rename_operand(ptr, i, &loop_locals),
+                        result: with_copy(result, i),
+                    },
+                    Inst::Store { ty, val, ptr } => Inst::Store {
+                        ty: ty.clone(),
+                        val: rename_operand(val, i, &loop_locals),
+                        ptr: rename_operand(ptr, i, &loop_locals),
+                    },
+                    Inst::GetElementPtr {
+                        inbounds,
+                        ty,
+                        base,
+                        indices,
+                        result,
+                    } => Inst::GetElementPtr {
+                        inbounds: *inbounds,
+                        ty: ty.clone(),
+                        base: rename_operand(base, i, &loop_locals),
+                        indices: indices
+                            .iter()
+                            .map(|(v, t)| (rename_operand(v, i, &loop_locals), t.clone()))
+                            .collect(),
+                        result: with_copy(result, i),
+                    },
                     Inst::Unsupported { opcode } => Inst::Unsupported {
                         opcode: opcode.clone(),
                     },
@@ -635,6 +665,17 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                 }
                 Inst::Phi { incoming, .. } => {
                     for (v, _) in incoming {
+                        add(v);
+                    }
+                }
+                Inst::Load { ptr, .. } => add(ptr),
+                Inst::Store { val, ptr, .. } => {
+                    add(val);
+                    add(ptr);
+                }
+                Inst::GetElementPtr { base, indices, .. } => {
+                    add(base);
+                    for (v, _) in indices {
                         add(v);
                     }
                 }
@@ -843,6 +884,36 @@ fn rewrite_header_phi_uses(inst: &Inst, used: &[String]) -> Inst {
             cond: rename(cond),
             true_label: true_label.clone(),
             false_label: false_label.clone(),
+        },
+        Inst::Alloca { ty, result } => Inst::Alloca {
+            ty: ty.clone(),
+            result: result.clone(),
+        },
+        Inst::Load { ty, ptr, result } => Inst::Load {
+            ty: ty.clone(),
+            ptr: rename(ptr),
+            result: result.clone(),
+        },
+        Inst::Store { ty, val, ptr } => Inst::Store {
+            ty: ty.clone(),
+            val: rename(val),
+            ptr: rename(ptr),
+        },
+        Inst::GetElementPtr {
+            inbounds,
+            ty,
+            base,
+            indices,
+            result,
+        } => Inst::GetElementPtr {
+            inbounds: *inbounds,
+            ty: ty.clone(),
+            base: rename(base),
+            indices: indices
+                .iter()
+                .map(|(v, t)| (rename(v), t.clone()))
+                .collect(),
+            result: result.clone(),
         },
         other => other.clone(),
     }

@@ -27,7 +27,24 @@ pub fn replay_confirms(hypotheses: &[Formula], goal: &Formula, model: &Model) ->
 ///
 /// Bit-vector values are re-interpreted as their raw (unsigned) bit pattern at
 /// the declared width, since the concrete evaluator operates on bit patterns.
+/// Array values (the memory model's byte/flag arrays) are converted to the
+/// evaluator's `(map, default)` representation so `Select`/`Store` replay.
 fn model_to_env(model: &Model) -> HashMap<String, IrModelValue> {
+    fn to_u128(v: &ModelValue) -> Option<u128> {
+        match v {
+            ModelValue::BitVec { value, width } => {
+                let mask = if *width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << width) - 1
+                };
+                Some((*value as u128) & mask)
+            }
+            ModelValue::Bool(b) => Some(if *b { 1 } else { 0 }),
+            _ => None,
+        }
+    }
+
     model
         .bindings
         .iter()
@@ -42,7 +59,15 @@ fn model_to_env(model: &Model) -> HashMap<String, IrModelValue> {
                 Some((name.clone(), IrModelValue::BitVec(bits, *width)))
             }
             ModelValue::Bool(b) => Some((name.clone(), IrModelValue::Bool(*b))),
-            ModelValue::Array(_) | ModelValue::MapArray { .. } => None,
+            ModelValue::MapArray { default, stores } => {
+                let default_val = to_u128(default)?;
+                let mut map: HashMap<u128, u128> = HashMap::new();
+                for (idx, val) in stores {
+                    map.insert(*idx, to_u128(val)?);
+                }
+                Some((name.clone(), IrModelValue::Array(map, default_val)))
+            }
+            ModelValue::Array(_) => None,
         })
         .collect()
 }

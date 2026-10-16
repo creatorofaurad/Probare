@@ -5,7 +5,9 @@
 //! lowering failure is reported, never `Proved`.
 
 use crate::error::{LlvmError, LlvmResult};
-use crate::ir::{BinOp, Block, Function, ICmpPred, Inst, Module, Operand, Type};
+use crate::ir::{
+    size_and_align, BinOp, Block, Function, ICmpPred, Inst, Module, Operand, StructLayout, Type,
+};
 
 /// Tokenizes a single line into whitespace/punctuation-separated tokens.
 ///
@@ -497,14 +499,16 @@ fn parse_instruction(body: &str, line: usize) -> LlvmResult<Inst> {
         "trunc" | "zext" | "sext" => parse_cast(&mut c, &op, result),
         "phi" => parse_phi(&mut c, result),
         "call" => parse_call(&mut c, result),
-        "alloca" | "load" | "store" | "getelementptr" | "switch" | "indirectbr" | "invoke"
-        | "landingpad" | "resume" | "catchswitch" | "extractvalue" | "insertvalue"
-        | "extractelement" | "insertelement" | "shufflevector" | "atomicrmw" | "cmpxchg"
-        | "fence" | "va_arg" | "freeze" | "catchpad" | "cleanuppad" | "catchret" | "cleanupret" => {
-            Ok(Inst::Unsupported {
-                opcode: op.to_string(),
-            })
-        }
+        "alloca" => parse_alloca(&mut c, result),
+        "load" => parse_load(&mut c, result),
+        "store" => parse_store(&mut c, result),
+        "getelementptr" => parse_gep(&mut c, result),
+        "switch" | "indirectbr" | "invoke" | "landingpad" | "resume" | "catchswitch"
+        | "extractvalue" | "insertvalue" | "extractelement" | "insertelement" | "shufflevector"
+        | "atomicrmw" | "cmpxchg" | "fence" | "va_arg" | "freeze" | "catchpad" | "cleanuppad"
+        | "catchret" | "cleanupret" => Ok(Inst::Unsupported {
+            opcode: op.to_string(),
+        }),
         "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fcmp" | "fneg" | "fptoui" | "fptosi"
         | "uitofp" | "sitofp" | "fptrunc" | "fpext" => Ok(Inst::Unsupported {
             opcode: format!("floating-point op '{op}'"),
@@ -752,10 +756,85 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     })
 }
 
+/// `%p = alloca <ty>[, align <n>]`.
+fn parse_alloca(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err("'alloca' requires a result"))?;
+    let ty = parse_type(c)?;
+    Ok(Inst::Alloca { ty, result })
+}
+
+/// `%v = load <ty>, ptr <ptr>[, align <n>]`.
+fn parse_load(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err("'load' requires a result"))?;
+    let ty = parse_type(c)?;
+    c.eat(",");
+    if !c.eat("ptr") {
+        return Err(c.unsupported("load from non-ptr operand (typed pointers)"));
+    }
+    let ptr = parse_operand(c)?;
+    Ok(Inst::Load { ty, ptr, result })
+}
+
+/// `store <ty> <val>, ptr <ptr>[, align <n>]`.
+fn parse_store(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    if result.is_some() {
+        return Err(c.err("'store' cannot have a result"));
+    }
+    let ty = parse_type(c)?;
+    let val = parse_operand(c)?;
+    c.eat(",");
+    if !c.eat("ptr") {
+        return Err(c.unsupported("store to non-ptr operand (typed pointers)"));
+    }
+    let ptr = parse_operand(c)?;
+    Ok(Inst::Store { ty, val, ptr })
+}
+
+/// `%q = getelementptr [inbounds] [nuw] [nusw] <ty>, ptr <base>, <indices...>`.
+fn parse_gep(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err("'getelementptr' requires a result"))?;
+    let mut inbounds = false;
+    loop {
+        match c.peek() {
+            Some("inbounds") => {
+                inbounds = true;
+                c.next();
+            }
+            Some("nuw") | Some("nusw") => {
+                // no-unsigned-wrap flag: irrelevant to the byte-offset model.
+                c.next();
+            }
+            _ => break,
+        }
+    }
+    let ty = parse_type(c)?;
+    c.eat(",");
+    if !c.eat("ptr") {
+        return Err(c.unsupported("getelementptr on non-ptr operand (typed pointers)"));
+    }
+    let base = parse_operand(c)?;
+    c.eat(",");
+    let mut indices = Vec::new();
+    while c.peek().is_some() && !c.peek().is_some_and(|t| t.starts_with('!')) {
+        let it = parse_type(c)?;
+        let iv = parse_operand(c)?;
+        indices.push((iv, it));
+        c.eat(",");
+    }
+    Ok(Inst::GetElementPtr {
+        inbounds,
+        ty,
+        base,
+        indices,
+        result,
+    })
+}
+
 /// Parses a whole module from `.ll` source text.
 pub fn parse_module(source: &str) -> LlvmResult<Module> {
     let lines: Vec<&str> = source.lines().collect();
     let mut functions = Vec::new();
+    let mut structs = Vec::new();
     let mut i = 0;
 
     while i < lines.len() {
@@ -779,6 +858,13 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
         }
         // External declarations: recorded nowhere; calls to them are unsupported.
         if is_declare(body) {
+            i += 1;
+            continue;
+        }
+        // Named struct type definition `%name = type { ... }` (T8).
+        if body.starts_with('%') && body.contains("= type") {
+            let (name, layout) = parse_struct_type(body, i + 1)?;
+            structs.push((name, layout));
             i += 1;
             continue;
         }
@@ -807,7 +893,57 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
         });
     }
 
-    Ok(Module { functions })
+    Ok(Module { functions, structs })
+}
+
+/// Parses `%name = type { fields }` / `%name = type <{ fields }>` into the
+/// struct name and its flattened layout. Packed (`<{ ... }>`) structs use
+/// alignment 1; ordinary structs use each field's natural alignment.
+fn parse_struct_type(body: &str, line: usize) -> LlvmResult<(String, StructLayout)> {
+    let toks = tokenize(body);
+    let mut c = Cursor::new(toks, line);
+    let name = c.next().ok_or_else(|| c.err("expected struct name"))?;
+    if !name.starts_with('%') {
+        return Err(c.err("expected '%name' struct definition"));
+    }
+    c.eat("=");
+    c.eat("type");
+    let packed = c.eat("<");
+    c.eat("{");
+
+    let mut fields: Vec<(Type, u64)> = Vec::new();
+    let mut offset: u64 = 0;
+    let mut align: u64 = 1;
+    loop {
+        if c.eat("}") {
+            break;
+        }
+        if c.eat(">") {
+            c.eat("}");
+            break;
+        }
+        let ty = parse_type(&mut c)?;
+        let (size, a) = match &ty {
+            // A named struct field references another struct: unsupported for
+            // the flattened v1 layout.
+            Type::Other(s) if s.starts_with('%') => {
+                return Err(c.unsupported(format!("nested struct field '{s}'")));
+            }
+            t => size_and_align(t)
+                .ok_or_else(|| c.unsupported(format!("struct field type '{t}'")))?,
+        };
+        let a = if packed { 1 } else { a };
+        align = align.max(a);
+        // Align the field offset up to the field's alignment.
+        offset = offset.div_ceil(a) * a;
+        fields.push((ty, offset));
+        offset += size;
+        c.eat(",");
+    }
+
+    // Round total size up to the struct's alignment.
+    let size = offset.div_ceil(align) * align;
+    Ok((name, StructLayout { size, fields }))
 }
 
 #[cfg(test)]

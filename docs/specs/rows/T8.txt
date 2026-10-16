@@ -1,0 +1,15 @@
+# T8 spec rows — memory model v1 (probare-llvm)
+# Format: <ID> <one-line description>
+
+T8.R001 alloca creates a fresh byte-addressed object of the declared size.
+T8.R002 a load emits exactly one Oob obligation and one Uninit obligation.
+T8.R003 a store emits exactly one Oob obligation and updates the object memory.
+T8.R004 an inbounds gep on an array emits OobGep (0 <= i < N, signed).
+T8.R005 memory is little-endian (byte 0 is the least-significant byte).
+T8.R006 distinct objects never alias (independent byte arrays).
+T8.R007 struct field offsets follow natural alignment (padding preserved).
+T8.R008 a pointer parameter without an assumption is UNSUPPORTED ptr_param_unsized.
+T8.R009 memcpy/memset intrinsics are UNSUPPORTED (named).
+T8.R010 a guarded in-bounds access is PROVED; an unguarded one is REFUTED.
+T8.R011 reading an unwritten byte is REFUTED (Uninit).
+T8.R012 writing every byte then reading is PROVED.

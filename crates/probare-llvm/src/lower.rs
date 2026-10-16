@@ -9,11 +9,13 @@
 use std::collections::HashMap;
 
 use probare_core::mutant;
-use probare_ir::predicates::to_twos_complement;
+use probare_ir::predicates::{safe_index, to_twos_complement};
 use probare_ir::{Formula, Sort, Term};
 
 use crate::error::{LlvmError, LlvmResult};
-use crate::ir::{BinOp, Block, Function, ICmpPred, Inst, Module, Operand, Type};
+use crate::ir::{
+    size_and_align, BinOp, Block, Function, ICmpPred, Inst, Module, Operand, StructLayout, Type,
+};
 use crate::labels::obligation_label;
 
 /// A single verification obligation (path condition => goal).
@@ -49,11 +51,57 @@ pub struct LoweredFunction {
     pub obligations: Vec<Obligation>,
 }
 
-/// An SSA value: a bit-vector term or a boolean (i1) formula.
+/// An SSA value: a bit-vector term, a boolean (i1) formula, or a pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Val {
     Bv(Term),
     Bool(Formula),
+    /// A pointer into a statically-allocated object (T8): the object id is a
+    /// compile-time constant; only the byte offset is symbolic.
+    Ptr {
+        obj: u64,
+        off: Term,
+    },
+}
+
+/// Per-object memory state during lowering (T8).
+///
+/// `mem` is a byte-addressed array (BitVec 64 -> BitVec 8); `written` is a
+/// parallel array of init flags (BitVec 64 -> BitVec 1). Both start as fresh
+/// uninterpreted arrays, so a load of an unwritten byte yields an `Uninit`
+/// obligation (the flag is not provably 1) rather than a spurious value.
+#[derive(Clone, Debug)]
+struct MemObj {
+    mem: Term,
+    written: Term,
+    size: u64,
+}
+
+/// The whole memory: object id -> object. Object ids are assigned in alloca
+/// order (starting at 0) and are compile-time constants.
+#[derive(Clone, Debug, Default)]
+struct MemCtx {
+    objects: HashMap<u64, MemObj>,
+    next_id: u64,
+}
+
+impl MemCtx {
+    fn fresh_object(&mut self, size: u64, prefix: &str) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let name = format!("{prefix}.mem.{id}");
+        let wname = format!("{prefix}.written.{id}");
+        let bv64 = Sort::BitVec(64);
+        self.objects.insert(
+            id,
+            MemObj {
+                mem: Term::var(name, Sort::array(bv64.clone(), Sort::BitVec(8))),
+                written: Term::var(wname, Sort::array(bv64, Sort::BitVec(1))),
+                size,
+            },
+        );
+        id
+    }
 }
 
 /// The control-flow view of a function during lowering.
@@ -188,6 +236,9 @@ fn operand_to_term(op: &Operand, width: u32, ssa: &HashMap<String, Val>) -> Llvm
                 Val::Bool(_) => Err(LlvmError::Lowering {
                     msg: format!("expected bit-vector '%{name}', found boolean"),
                 }),
+                Val::Ptr { .. } => Err(LlvmError::Lowering {
+                    msg: format!("expected bit-vector '%{name}', found pointer"),
+                }),
             }
         }
         Operand::ConstInt(v) => Ok(Term::bv_lit(to_twos_complement(*v, width), width)),
@@ -210,6 +261,9 @@ fn operand_to_bool(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<Formu
             match val {
                 Val::Bool(f) => Ok(f.clone()),
                 Val::Bv(t) => Ok(Formula::eq(t.clone(), Term::bv_lit(1, 1))),
+                Val::Ptr { .. } => Err(LlvmError::Lowering {
+                    msg: format!("expected boolean '%{name}', found pointer"),
+                }),
             }
         }
         Operand::ConstBool(b) => Ok(if *b { Formula::True } else { Formula::False }),
@@ -220,11 +274,274 @@ fn operand_to_bool(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<Formu
     }
 }
 
+/// Converts a pointer-typed operand to its `(object id, byte offset)` pair.
+fn operand_to_ptr(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<(u64, Term)> {
+    match op {
+        Operand::Local(name) => {
+            let val = ssa.get(name).ok_or_else(|| LlvmError::Lowering {
+                msg: format!("use of undefined SSA value '%{name}'"),
+            })?;
+            match val {
+                Val::Ptr { obj, off } => Ok((*obj, off.clone())),
+                Val::Bv(_) => Err(LlvmError::Unsupported {
+                    construct: format!("integer used as pointer '%{name}'"),
+                    line: 0,
+                }),
+                Val::Bool(_) => Err(LlvmError::Lowering {
+                    msg: format!("expected pointer '%{name}', found boolean"),
+                }),
+            }
+        }
+        Operand::ConstNull => Err(LlvmError::Unsupported {
+            construct: "null pointer dereference (no object)".to_string(),
+            line: 0,
+        }),
+        other => Err(LlvmError::Unsupported {
+            construct: format!("pointer operand {other:?}"),
+            line: 0,
+        }),
+    }
+}
+
 /// A `Term` expression paired with the set of definedness obligations it
 /// produced (empty for defined-everywhere operations).
 struct LoweredVal {
     val: Val,
     obligations: Vec<(String, String, Formula)>, // (label, kind, goal)
+}
+
+// ---- T8 memory-model helpers -------------------------------------------------
+
+/// 64-bit bit-vector addition (both operands BV64).
+fn bv_add64(a: &Term, b: &Term) -> Term {
+    Term::BVAdd(Box::new(a.clone()), Box::new(b.clone()))
+}
+
+/// Sign-extends a bit-vector term of width `w` to 64 bits.
+fn sext_to_64(t: &Term, w: u32) -> Term {
+    if w >= 64 {
+        t.clone()
+    } else {
+        Term::SignExtend(64 - w, Box::new(t.clone()))
+    }
+}
+
+/// Byte size of a type (for the GEP pointer index), including named structs.
+fn type_size(ty: &Type, module: &Module) -> LlvmResult<u64> {
+    match ty {
+        Type::Array(n, elem) => {
+            let (esz, _) = size_and_align(elem).ok_or_else(|| LlvmError::Unsupported {
+                construct: format!("array element type '{elem}'"),
+                line: 0,
+            })?;
+            Ok(n * esz)
+        }
+        Type::Other(name) => module
+            .structs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, l)| l.size)
+            .ok_or_else(|| LlvmError::Unsupported {
+                construct: format!("unknown struct '{name}'"),
+                line: 0,
+            }),
+        _ => size_and_align(ty)
+            .map(|(s, _)| s)
+            .ok_or_else(|| LlvmError::Unsupported {
+                construct: format!("type '{ty}'"),
+                line: 0,
+            }),
+    }
+}
+
+/// The out-of-bounds obligation for a `bytes`-byte access at `off` into an
+/// object of `size` bytes: `off <= size - bytes` (unsigned, overflow-free since
+/// `off` only passes when it is at most a small constant).
+fn oob_goal(off: &Term, size: u64, bytes: u64) -> Formula {
+    if bytes > size {
+        Formula::False
+    } else {
+        Formula::BvULe(
+            Box::new(off.clone()),
+            Box::new(Term::bv_lit((size - bytes) as u128, 64)),
+        )
+    }
+}
+
+/// The uninitialized-read obligation: every one of `bytes` bytes at `off` has
+/// its `written` flag set (== 1).
+fn uninit_goal(written: &Term, off: &Term, bytes: u64) -> Formula {
+    let mut goals = Vec::new();
+    for i in 0..bytes {
+        let flag = Term::Select(
+            Box::new(written.clone()),
+            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
+        );
+        goals.push(Formula::eq(flag, Term::bv_lit(1, 1)));
+    }
+    Formula::and(goals)
+}
+
+/// Little-endian load of `bytes` bytes into a `width`-bit value.
+/// Byte 0 is least significant.
+fn load_bytes(mem: &Term, off: &Term, bytes: u64, width: u32) -> Term {
+    let mut acc: Option<Term> = None;
+    for i in 0..bytes {
+        let byte = Term::Select(
+            Box::new(mem.clone()),
+            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
+        );
+        let ext = if width > 8 {
+            Term::ZeroExtend(width - 8, Box::new(byte))
+        } else {
+            byte
+        };
+        let shifted = if i == 0 {
+            ext
+        } else {
+            Term::BVShl(
+                Box::new(ext),
+                Box::new(Term::bv_lit((8 * i) as u128, width)),
+            )
+        };
+        acc = Some(match acc {
+            None => shifted,
+            Some(a) => Term::BVOr(Box::new(a), Box::new(shifted)),
+        });
+    }
+    acc.unwrap_or_else(|| Term::bv_lit(0, width))
+}
+
+/// Little-endian store of a `width`-bit value as `bytes` bytes at `off`,
+/// returning the updated memory array.
+fn store_bytes(mem: &Term, off: &Term, value: &Term, bytes: u64, width: u32) -> Term {
+    let mut m = mem.clone();
+    for i in 0..bytes {
+        let byte = if width <= 8 {
+            value.clone()
+        } else {
+            Term::Extract((8 * i + 7) as u32, (8 * i) as u32, Box::new(value.clone()))
+        };
+        m = Term::Store(
+            Box::new(m),
+            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
+            Box::new(byte),
+        );
+    }
+    m
+}
+
+/// Marks `bytes` bytes at `off` as written (flag 1), returning the updated
+/// written-flags array.
+fn store_written(written: &Term, off: &Term, bytes: u64) -> Term {
+    let mut w = written.clone();
+    for i in 0..bytes {
+        w = Term::Store(
+            Box::new(w),
+            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
+            Box::new(Term::bv_lit(1, 1)),
+        );
+    }
+    w
+}
+
+/// Computes the byte offset of a `getelementptr` and its in-bounds obligations.
+///
+/// The first index is the pointer index (advance `sizeof(ty)`); each later
+/// index advances by the size of the current element type and descends into it.
+/// Arrays contribute an `OobGep` obligation (`0 <= idx < N`, signed); struct
+/// field indices must be constants and advance by the field's byte offset.
+fn gep_offset(
+    ty: &Type,
+    indices: &[(Operand, Type)],
+    module: &Module,
+    ssa: &HashMap<String, Val>,
+) -> LlvmResult<(Term, Vec<Formula>)> {
+    let mut offset = Term::bv_lit(0, 64);
+    let mut oob: Vec<Formula> = Vec::new();
+
+    let mut iter = indices.iter();
+    let (i0, i0ty) = iter.next().ok_or_else(|| LlvmError::Unsupported {
+        construct: "getelementptr with no indices".to_string(),
+        line: 0,
+    })?;
+    let i0w = int_width(i0ty)?;
+    let i0term = operand_to_term(i0, i0w, ssa)?;
+    let i064 = sext_to_64(&i0term, i0w);
+    let total = type_size(ty, module)?;
+    offset = bv_add64(
+        &offset,
+        &Term::BVMul(Box::new(i064), Box::new(Term::bv_lit(total as u128, 64))),
+    );
+
+    let mut cur = ty.clone();
+    for (idx_op, idx_ty) in iter {
+        let idxw = int_width(idx_ty)?;
+        let idx = operand_to_term(idx_op, idxw, ssa)?;
+        let idx64 = sext_to_64(&idx, idxw);
+        match &cur {
+            Type::Array(n, elem) => {
+                let (esz, _) = size_and_align(elem).ok_or_else(|| LlvmError::Unsupported {
+                    construct: format!("array element type '{elem}'"),
+                    line: 0,
+                })?;
+                oob.push(safe_index(idx.clone(), *n, true, idxw));
+                offset = bv_add64(
+                    &offset,
+                    &Term::BVMul(Box::new(idx64), Box::new(Term::bv_lit(esz as u128, 64))),
+                );
+                cur = (**elem).clone();
+            }
+            Type::Other(name) => {
+                let layout: &StructLayout = module
+                    .structs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, l)| l)
+                    .ok_or_else(|| LlvmError::Unsupported {
+                        construct: format!("unknown struct '{name}'"),
+                        line: 0,
+                    })?;
+                let field = match idx_op {
+                    Operand::ConstInt(k) if *k >= 0 => *k as usize,
+                    _ => {
+                        return Err(LlvmError::Unsupported {
+                            construct: "non-constant struct field index".to_string(),
+                            line: 0,
+                        });
+                    }
+                };
+                let (fty, foff) =
+                    layout
+                        .fields
+                        .get(field)
+                        .ok_or_else(|| LlvmError::Unsupported {
+                            construct: format!("struct '{name}' field index {field} out of range"),
+                            line: 0,
+                        })?;
+                offset = bv_add64(&offset, &Term::bv_lit(*foff as u128, 64));
+                cur = fty.clone();
+            }
+            Type::Int(_) => {
+                let (sz, _) = size_and_align(&cur).ok_or_else(|| LlvmError::Unsupported {
+                    construct: format!("type '{cur}'"),
+                    line: 0,
+                })?;
+                offset = bv_add64(
+                    &offset,
+                    &Term::BVMul(Box::new(idx64), Box::new(Term::bv_lit(sz as u128, 64))),
+                );
+            }
+            other => {
+                return Err(LlvmError::Unsupported {
+                    construct: format!("getelementptr on type '{other}'"),
+                    line: 0,
+                });
+            }
+        }
+    }
+
+    Ok((offset, oob))
 }
 
 /// Lowers one non-terminator, non-phi instruction into its value and obligations.
@@ -439,9 +756,16 @@ fn lower_inst(
             let vt = operand_to_term(val, fw, ssa)?;
             Val::Bv(Term::SignExtend(tw - fw, Box::new(vt)))
         }
-        Inst::Phi { .. } | Inst::Call { .. } | Inst::Assume { .. } | Inst::Unsupported { .. } => {
-            // Phi and Call are handled by the block-level lowering; Assume is a
-            // no-op here; Unsupported is rejected before lowering.
+        Inst::Phi { .. }
+        | Inst::Call { .. }
+        | Inst::Assume { .. }
+        | Inst::Alloca { .. }
+        | Inst::Load { .. }
+        | Inst::Store { .. }
+        | Inst::GetElementPtr { .. }
+        | Inst::Unsupported { .. } => {
+            // Phi, Call, memory ops and Assume are handled by the block-level
+            // lowering; Unsupported is rejected before lowering.
             return Err(LlvmError::Lowering {
                 msg: "unexpected instruction in lower_inst".to_string(),
             });
@@ -470,6 +794,7 @@ fn lower_body(
     func: &Function,
     module: &Module,
     stack: &mut Vec<String>,
+    mem: &mut MemCtx,
 ) -> LlvmResult<(Vec<Obligation>, Option<Term>)> {
     if stack.contains(&func.name) {
         return Err(LlvmError::Unsupported {
@@ -523,6 +848,15 @@ fn lower_body(
                 line: 0,
             });
         }
+        // T8: a pointer parameter has no object size in v1 (no T10 assumption
+        // file yet); reject it explicitly.
+        if matches!(pty, Type::Ptr) {
+            stack.pop();
+            return Err(LlvmError::Unsupported {
+                construct: "ptr_param_unsized".to_string(),
+                line: 0,
+            });
+        }
         let w = int_width(pty)?;
         let qname = format!("{}.{}", func.name, pname);
         ssa.insert(
@@ -545,6 +879,28 @@ fn lower_body(
     let mut obligations: Vec<Obligation> = Vec::new();
     let mut return_value: Option<Term> = None;
     let mut return_set = false;
+
+    // Pre-scan allocas (T8): assign each a fresh object up front so every block
+    // sees a uniform object set for memory merging at CFG joins.
+    let mut alloca_obj: HashMap<String, u64> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::Alloca { ty, result } = inst {
+                let size = type_size(ty, module)?;
+                let id = mem.fresh_object(size, &func.name);
+                alloca_obj.insert(result.clone(), id);
+            }
+        }
+    }
+
+    // Current memory state (object id -> (mem array, written array)) threaded
+    // through the CFG; per-block output for joins.
+    let mut cur_mem: HashMap<u64, (Term, Term)> = mem
+        .objects
+        .iter()
+        .map(|(id, o)| (*id, (o.mem.clone(), o.written.clone())))
+        .collect();
+    let mut block_mem: HashMap<String, HashMap<u64, (Term, Term)>> = HashMap::new();
 
     for bname in &order {
         let block: &Block = block_map
@@ -574,6 +930,51 @@ fn lower_body(
         };
         // Running path condition within the block (entry PC + assumes so far).
         let mut running_pc: Vec<Formula> = vec![entry_pc.clone()];
+
+        // Entry memory: the initial state for the entry block, otherwise the
+        // merge of predecessors' output memory via ite over edge conditions
+        // (SSA construction for memory).
+        if bname != &entry {
+            let preds = cfg.preds.get(bname).cloned().unwrap_or_default();
+            let obj_ids: Vec<u64> = mem.objects.keys().copied().collect();
+            let mut merged: HashMap<u64, (Term, Term)> = HashMap::new();
+            for id in obj_ids {
+                let fresh = mem
+                    .objects
+                    .get(&id)
+                    .map(|o| (o.mem.clone(), o.written.clone()))
+                    .unwrap_or_else(|| (Term::bv_lit(0, 8), Term::bv_lit(0, 1)));
+                let mut mem_term: Option<Term> = None;
+                let mut wr_term: Option<Term> = None;
+                for p in &preds {
+                    let ec = edge_cond
+                        .get(&(p.clone(), bname.clone()))
+                        .cloned()
+                        .unwrap_or(Formula::False);
+                    let (pm, pw) = block_mem
+                        .get(p)
+                        .and_then(|m| m.get(&id))
+                        .cloned()
+                        .unwrap_or_else(|| fresh.clone());
+                    mem_term = Some(match mem_term {
+                        None => pm,
+                        Some(rest) => Term::Ite(Box::new(ec.clone()), Box::new(pm), Box::new(rest)),
+                    });
+                    wr_term = Some(match wr_term {
+                        None => pw,
+                        Some(rest) => Term::Ite(Box::new(ec), Box::new(pw), Box::new(rest)),
+                    });
+                }
+                merged.insert(
+                    id,
+                    (
+                        mem_term.unwrap_or_else(|| fresh.0.clone()),
+                        wr_term.unwrap_or_else(|| fresh.1.clone()),
+                    ),
+                );
+            }
+            cur_mem = merged;
+        }
 
         // Phi nodes first: build nested ite over incoming-edge conditions.
         for inst in &block.insts {
@@ -627,8 +1028,28 @@ fn lower_body(
                             line: 0,
                         })?;
 
+                    // Reject calls to functions that touch memory (v1: memory
+                    // operations inside inlined callees are out of scope).
+                    if callee_fn.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| {
+                            matches!(
+                                i,
+                                Inst::Alloca { .. }
+                                    | Inst::Load { .. }
+                                    | Inst::Store { .. }
+                                    | Inst::GetElementPtr { .. }
+                            )
+                        })
+                    }) {
+                        stack.pop();
+                        return Err(LlvmError::Unsupported {
+                            construct: format!("call to memory-touching function '@{callee}'"),
+                            line: 0,
+                        });
+                    }
+
                     // Inline the callee.
-                    let (callee_obs, callee_ret) = lower_body(callee_fn, module, stack)?;
+                    let (callee_obs, callee_ret) = lower_body(callee_fn, module, stack, mem)?;
 
                     // Bind callee parameters to the actual argument terms.
                     let mut subst: Vec<(String, Term)> = Vec::new();
@@ -768,6 +1189,101 @@ fn lower_body(
                         });
                     }
                 }
+                Inst::Alloca { result, .. } => {
+                    let id = *alloca_obj.get(result).ok_or_else(|| LlvmError::Lowering {
+                        msg: format!("alloca '{result}' not pre-scanned"),
+                    })?;
+                    ssa.insert(
+                        result.clone(),
+                        Val::Ptr {
+                            obj: id,
+                            off: Term::bv_lit(0, 64),
+                        },
+                    );
+                }
+                Inst::Load { ty, ptr, result } => {
+                    let (obj, off) = operand_to_ptr(ptr, &ssa)?;
+                    let w = int_width(ty)?;
+                    let bytes = w.div_ceil(8) as u64;
+                    let obj_size = mem.objects.get(&obj).map(|o| o.size).ok_or_else(|| {
+                        LlvmError::Lowering {
+                            msg: format!("load from unknown object {obj}"),
+                        }
+                    })?;
+                    let (cur_m, cur_w) =
+                        cur_mem
+                            .get(&obj)
+                            .cloned()
+                            .ok_or_else(|| LlvmError::Lowering {
+                                msg: format!("object {obj} has no memory state"),
+                            })?;
+                    let label = obligation_label(&func.name, bname, result, "Oob");
+                    obligations.push(Obligation {
+                        label,
+                        kind: "Oob".to_string(),
+                        hypotheses: running_pc.clone(),
+                        goal: oob_goal(&off, obj_size, bytes),
+                    });
+                    let label = obligation_label(&func.name, bname, result, "Uninit");
+                    obligations.push(Obligation {
+                        label,
+                        kind: "Uninit".to_string(),
+                        hypotheses: running_pc.clone(),
+                        goal: uninit_goal(&cur_w, &off, bytes),
+                    });
+                    ssa.insert(result.clone(), Val::Bv(load_bytes(&cur_m, &off, bytes, w)));
+                }
+                Inst::Store { ty, val, ptr } => {
+                    let (obj, off) = operand_to_ptr(ptr, &ssa)?;
+                    let w = int_width(ty)?;
+                    let bytes = w.div_ceil(8) as u64;
+                    let vterm = operand_to_term(val, w, &ssa)?;
+                    let obj_size = mem.objects.get(&obj).map(|o| o.size).ok_or_else(|| {
+                        LlvmError::Lowering {
+                            msg: format!("store to unknown object {obj}"),
+                        }
+                    })?;
+                    let (cur_m, cur_w) =
+                        cur_mem
+                            .get(&obj)
+                            .cloned()
+                            .ok_or_else(|| LlvmError::Lowering {
+                                msg: format!("object {obj} has no memory state"),
+                            })?;
+                    let label = obligation_label(&func.name, bname, "store", "Oob");
+                    obligations.push(Obligation {
+                        label,
+                        kind: "Oob".to_string(),
+                        hypotheses: running_pc.clone(),
+                        goal: oob_goal(&off, obj_size, bytes),
+                    });
+                    let new_m = store_bytes(&cur_m, &off, &vterm, bytes, w);
+                    let new_w = store_written(&cur_w, &off, bytes);
+                    cur_mem.insert(obj, (new_m, new_w));
+                }
+                Inst::GetElementPtr {
+                    inbounds,
+                    ty,
+                    base,
+                    indices,
+                    result,
+                } => {
+                    let (obj, base_off) = operand_to_ptr(base, &ssa)?;
+                    let (delta, oobs) = gep_offset(ty, indices, module, &ssa)?;
+                    let new_off = bv_add64(&base_off, &delta);
+                    if *inbounds {
+                        for g in oobs {
+                            let label = obligation_label(&func.name, bname, result, "OobGep");
+                            obligations.push(Obligation {
+                                label,
+                                kind: "OobGep".to_string(),
+                                hypotheses: running_pc.clone(),
+                                goal: g,
+                            });
+                        }
+                    }
+                    ssa.insert(result.clone(), Val::Ptr { obj, off: new_off });
+                }
                 Inst::Unsupported { .. } => {
                     // Rejected up front; unreachable here.
                     return Err(LlvmError::Lowering {
@@ -776,6 +1292,9 @@ fn lower_body(
                 }
             }
         }
+
+        // Record this block's output memory for joins at successor blocks.
+        block_mem.insert(bname.clone(), cur_mem.clone());
     }
 
     stack.pop();
@@ -785,7 +1304,8 @@ fn lower_body(
 /// Lowers a single function (inlining its same-file callees).
 pub fn lower_function(func: &Function, module: &Module) -> LlvmResult<LoweredFunction> {
     let mut stack = Vec::new();
-    let (obligations, _ret) = lower_body(func, module, &mut stack)?;
+    let mut mem = MemCtx::default();
+    let (obligations, _ret) = lower_body(func, module, &mut stack, &mut mem)?;
     let params: Vec<ParamInfo> = func
         .params
         .iter()
@@ -814,4 +1334,59 @@ pub fn lower_module(module: &Module) -> LlvmResult<Vec<LoweredFunction>> {
         .iter()
         .map(|f| lower_function(f, module))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use probare_ir::eval::{eval_term, ModelValue as Ev};
+
+    fn byte_env() -> HashMap<String, Ev> {
+        // A concrete empty byte array (default 0) standing in for fresh memory.
+        let mut env = HashMap::new();
+        env.insert("m".to_string(), Ev::Array(HashMap::new(), 0));
+        env
+    }
+
+    /// Little-endian: byte 0 of a stored i32 is the least-significant byte.
+    // SPEC: T8.R005
+    #[test]
+    fn store_bytes_is_little_endian() {
+        let mem = Term::var("m", Sort::array(Sort::BitVec(64), Sort::BitVec(8)));
+        let off = Term::bv_lit(0, 64);
+        let val = Term::bv_lit(0x0102_0304u128, 32);
+        let stored = store_bytes(&mem, &off, &val, 4, 32);
+        let byte0 = load_bytes(&stored, &off, 1, 8);
+        let env = byte_env();
+        assert_eq!(eval_term(&byte0, &env).unwrap(), Ev::BitVec(0x04, 8));
+    }
+
+    /// load_bytes reconstructs the full word from little-endian bytes.
+    #[test]
+    fn load_bytes_roundtrip() {
+        let mem = Term::var("m", Sort::array(Sort::BitVec(64), Sort::BitVec(8)));
+        let off = Term::bv_lit(0, 64);
+        let val = Term::bv_lit(0xdead_beefu128, 32);
+        let stored = store_bytes(&mem, &off, &val, 4, 32);
+        let loaded = load_bytes(&stored, &off, 4, 32);
+        let env = byte_env();
+        assert_eq!(
+            eval_term(&loaded, &env).unwrap(),
+            Ev::BitVec(0xdead_beef, 32)
+        );
+    }
+
+    /// The Oob goal rejects accesses that would run past the object end.
+    #[test]
+    fn oob_goal_bounds() {
+        let off = Term::bv_lit(0, 64);
+        let ok = oob_goal(&off, 16, 4);
+        assert_eq!(
+            ok,
+            Formula::BvULe(Box::new(off.clone()), Box::new(Term::bv_lit(12, 64)))
+        );
+        // bytes > size is always out of bounds.
+        assert_eq!(oob_goal(&off, 2, 4), Formula::False);
+    }
 }
