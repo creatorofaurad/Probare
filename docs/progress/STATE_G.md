@@ -7,6 +7,6 @@
 | T10 | DONE_UNREVIEWED | task/T10 | T10 assumptions file complete with 0 surviving mutants |
 | T6 | DONE_UNREVIEWED | - | - |
 | T11 | DONE_UNREVIEWED | - | - |
-| T14 | TODO | - | - |
+| T14 | DONE_UNREVIEWED | - | - |
 | T15 | TODO | - | - |
 | Z   | TODO | - | - |
