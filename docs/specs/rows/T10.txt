@@ -1,0 +1,42 @@
+T10.R001 | TASK T10: Assumptions (environment constraints) with an audit trail
+T10.R002 | CRATES: probare-assume, probare-cli (parse), probare-report
+T10.R003 | GOAL: Remove spurious failures from impossible inputs, visibly and auditably.
+T10.R004 | FORMAT (TOML), file probare.assume.toml:
+T10.R005 | [[assume]]
+T10.R006 | function = "name"
+T10.R007 | id = "A-001"                  # required, unique
+T10.R008 | reason = "sensor range per datasheet"   # required, non-empty
+T10.R009 | param = "temp"                # required
+T10.R010 | min = -400                    # optional, signed or unsigned per param type
+T10.R011 | max = 1250                    # optional
+T10.R012 | [[assume]]
+T10.R013 | function = "name"
+T10.R014 | id = "A-002"
+T10.R015 | reason = "buffer length contract"
+T10.R016 | param = "buf"                 # pointer param
+T10.R017 | points_to_bytes = 64          # enables pointer-param model
+T10.R018 | LOGIC:
+T10.R019 | - For each assumption, add min <= param <= max (typed comparison) to entry PC.
+T10.R020 | - Invalid file (duplicate id, empty reason, unknown function or param, min > max,
+T10.R021 |   value out of type range) -> ERROR (assumption_file_invalid) and NOTHING is verified.
+T10.R022 | - Verdict labeling: if any assumption is applied to a function, every PROVED
+T10.R023 |   verdict for it is reported as PROVED_UNDER_ASSUMPTIONS in report text and
+T10.R024 |   carries the list of assumption ids and hash of assumptions file.
+T10.R025 |   Machine verdict stays PROVED but field conditional: true is set.
+T10.R026 | - A REFUTED_CONFIRMED under assumptions still needs replay with inputs satisfying assumptions.
+T10.R027 | - Replay harness records which assumptions were active.
+T10.R028 | - An assumption that is never used (param absent) -> warning in report.
+T10.R029 | - Assumptions that make entry condition unsatisfiable (vacuous): detect by solving entry_PC alone.
+T10.R030 |   If UNSAT -> ERROR assumption_vacuous.
+T10.R031 | FLOW:
+T10.R032 | flowchart TD
+T10.R033 | F[assume.toml] --> V{valid?}
+T10.R034 | V -- no --> E[ERROR, verify nothing]
+T10.R035 | V -- yes --> VAC{entry condition satisfiable?}
+T10.R036 | VAC -- no --> E2[ERROR assumption_vacuous]
+T10.R037 | VAC -- yes --> APPLY[conjoin to entry path condition]
+T10.R038 | APPLY --> RUN[normal pipeline]
+T10.R039 | RUN --> OUT[verdicts + conditional flag + assumption ids + file hash]
+T10.R040 | INVARIANTS: I1 PROVED with assumptions always has conditional=true.
+T10.R041 | I2 assumption ids appear in report in sorted order.
+T10.R042 | DONE WHEN: gates pass.

@@ -1,0 +1,3 @@
+fn test_div(x: u16, y: u16) -> u16 {
+    return x / y;
+}
