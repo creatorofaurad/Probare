@@ -284,6 +284,17 @@ pub fn eval_term(term: &Term, env: &HashMap<String, ModelValue>) -> Result<Model
                 _ => Err(EvalError::TypeMismatch("Store on non-array".into())),
             }
         }
+        Term::BVConcat(a, b) => {
+            let (va, wa) = eval_term(a, env)?.as_bv()?;
+            let (vb, wb) = eval_term(b, env)?.as_bv()?;
+            let total_w = wa + wb;
+            let res = if total_w > 128 {
+                return Err(EvalError::TypeMismatch("BVConcat total width > 128".into()));
+            } else {
+                (va << wb) | vb
+            };
+            Ok(ModelValue::BitVec(res, total_w))
+        }
         Term::Ite(cond, then_t, else_t) => {
             if eval_formula(cond, env)? {
                 eval_term(then_t, env)

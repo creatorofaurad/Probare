@@ -32,7 +32,8 @@ pub fn collect_term_vars(t: &Term, vars: &mut BTreeMap<String, Sort>) {
         | Term::BVShl(a, b)
         | Term::BVLshr(a, b)
         | Term::BVAshr(a, b)
-        | Term::Select(a, b) => {
+        | Term::Select(a, b)
+        | Term::BVConcat(a, b) => {
             collect_term_vars(a, vars);
             collect_term_vars(b, vars);
         }
@@ -129,7 +130,8 @@ fn collect_select_indices_term(t: &Term, target_arr: &str, indices: &mut BTreeSe
         | Term::BVXor(a, b)
         | Term::BVShl(a, b)
         | Term::BVLshr(a, b)
-        | Term::BVAshr(a, b) => {
+        | Term::BVAshr(a, b)
+        | Term::BVConcat(a, b) => {
             collect_select_indices_term(a, target_arr, indices);
             collect_select_indices_term(b, target_arr, indices);
         }

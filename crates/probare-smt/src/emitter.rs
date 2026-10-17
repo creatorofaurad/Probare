@@ -119,6 +119,7 @@ pub fn emit_term(term: &Term) -> String {
             emit_term(idx),
             emit_term(val)
         ),
+        Term::BVConcat(a, b) => format!("(concat {} {})", emit_term(a), emit_term(b)),
         Term::Ite(c, a, b) => format!(
             "(ite {} {} {})",
             emit_formula(c),
@@ -228,7 +229,8 @@ fn collect_term_vars(term: &Term, vars: &mut BTreeMap<String, Sort>) {
         | Term::BVShl(a, b)
         | Term::BVLshr(a, b)
         | Term::BVAshr(a, b)
-        | Term::Select(a, b) => {
+        | Term::Select(a, b)
+        | Term::BVConcat(a, b) => {
             collect_term_vars(a, vars);
             collect_term_vars(b, vars);
         }

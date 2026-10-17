@@ -57,6 +57,9 @@ pub enum Term {
     /// Array store `store(arr, idx, val)`.
     Store(Box<Term>, Box<Term>, Box<Term>),
 
+    /// Bit-vector concatenation `concat`.
+    BVConcat(Box<Term>, Box<Term>),
+
     /// If-then-else term `ite(cond, then, else)`.
     Ite(Box<Formula>, Box<Term>, Box<Term>),
 }
@@ -108,6 +111,11 @@ impl Term {
                 _ => None,
             },
             Term::Store(arr, _, _) => arr.sort(),
+            Term::BVConcat(a, b) => {
+                let wa = a.sort()?.bit_width()?;
+                let wb = b.sort()?.bit_width()?;
+                Some(Sort::BitVec(wa + wb))
+            }
             Term::Ite(_, a, _) => a.sort(),
         }
     }
@@ -137,7 +145,8 @@ impl Term {
             | Term::BVShl(a, b)
             | Term::BVLshr(a, b)
             | Term::BVAshr(a, b)
-            | Term::Select(a, b) => {
+            | Term::Select(a, b)
+            | Term::BVConcat(a, b) => {
                 a.free_vars(set);
                 b.free_vars(set);
             }
@@ -243,6 +252,10 @@ impl Term {
                 Box::new(a.substitute(target_var, replacement)),
                 Box::new(b.substitute(target_var, replacement)),
                 Box::new(c.substitute(target_var, replacement)),
+            ),
+            Term::BVConcat(a, b) => Term::BVConcat(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
             ),
             Term::Ite(c, a, b) => Term::Ite(
                 Box::new(c.substitute(target_var, replacement)),

@@ -95,44 +95,60 @@ enum Val {
     Ptr(PtrVal),
 }
 
-/// Per-object memory state during lowering (T8).
-///
-/// `mem` is a byte-addressed array (BitVec 64 -> BitVec 8); `written` is a
-/// parallel array of init flags (BitVec 64 -> BitVec 1). Both start as fresh
-/// uninterpreted arrays, so a load of an unwritten byte yields an `Uninit`
-/// obligation (the flag is not provably 1) rather than a spurious value.
+/// The single, monolithic memory state (Array(BitVec 64, BitVec 8)) and
+/// written flags (Array(BitVec 64, BitVec 1)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalMemState {
+    /// Global monolithic byte-addressed memory array.
+    pub mem: Term,
+    /// Global monolithic written-flags array.
+    pub written: Term,
+}
+
+/// Metadata for an allocated object: base object ID and size in bytes.
 #[derive(Clone, Debug)]
-struct MemObj {
-    mem: Term,
-    written: Term,
+struct ObjMeta {
     size: u64,
 }
 
-/// The whole memory: object id -> object. Object ids are assigned in alloca
-/// order (starting at 0) and are compile-time constants.
-#[derive(Clone, Debug, Default)]
+/// The global memory context.
+/// Memory addresses are 64-bit bitvectors: Concat(obj_id[32], offset[32]).
+#[derive(Clone, Debug)]
 struct MemCtx {
-    objects: HashMap<u64, MemObj>,
+    objects: HashMap<u64, ObjMeta>,
     next_id: u64,
+    initial_mem: GlobalMemState,
+}
+
+impl Default for MemCtx {
+    fn default() -> Self {
+        let bv64 = Sort::BitVec(64);
+        Self {
+            objects: HashMap::new(),
+            next_id: 0,
+            initial_mem: GlobalMemState {
+                mem: Term::var("global.mem.0", Sort::array(bv64.clone(), Sort::BitVec(8))),
+                written: Term::var("global.written.0", Sort::array(bv64, Sort::BitVec(1))),
+            },
+        }
+    }
 }
 
 impl MemCtx {
-    fn fresh_object(&mut self, size: u64, prefix: &str) -> u64 {
+    fn fresh_object(&mut self, size: u64, _prefix: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let name = format!("{prefix}.mem.{id}");
-        let wname = format!("{prefix}.written.{id}");
-        let bv64 = Sort::BitVec(64);
-        self.objects.insert(
-            id,
-            MemObj {
-                mem: Term::var(name, Sort::array(bv64.clone(), Sort::BitVec(8))),
-                written: Term::var(wname, Sort::array(bv64, Sort::BitVec(1))),
-                size,
-            },
-        );
+        self.objects.insert(id, ObjMeta { size });
         id
     }
+}
+
+/// Encodes an address into a 64-bit bit-vector as `Concat(obj_id[32], offset[32])`.
+/// Guarantees structural non-aliasing across distinct objects in SMT theory of arrays.
+fn make_addr(obj: u64, off: &Term) -> Term {
+    let obj_bv = Term::bv_lit(obj as u128, 32);
+    let off_32 = Term::Extract(31, 0, Box::new(off.clone()));
+    Term::BVConcat(Box::new(obj_bv), Box::new(off_32))
 }
 
 /// The control-flow view of a function during lowering.
@@ -412,29 +428,27 @@ fn oob_goal(off: &Term, size: u64, bytes: u64) -> Formula {
     }
 }
 
-/// The uninitialized-read obligation: every one of `bytes` bytes at `off` has
+/// The uninitialized-read obligation: every one of `bytes` bytes at `(obj, off)` has
 /// its `written` flag set (== 1).
-fn uninit_goal(written: &Term, off: &Term, bytes: u64) -> Formula {
+fn uninit_goal(written: &Term, obj: u64, off: &Term, bytes: u64) -> Formula {
     let mut goals = Vec::new();
     for i in 0..bytes {
-        let flag = Term::Select(
-            Box::new(written.clone()),
-            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
-        );
+        let byte_off = bv_add64(off, &Term::bv_lit(i as u128, 64));
+        let addr = make_addr(obj, &byte_off);
+        let flag = Term::Select(Box::new(written.clone()), Box::new(addr));
         goals.push(Formula::eq(flag, Term::bv_lit(1, 1)));
     }
     Formula::and(goals)
 }
 
-/// Little-endian load of `bytes` bytes into a `width`-bit value.
+/// Little-endian load of `bytes` bytes into a `width`-bit value from `(obj, off)`.
 /// Byte 0 is least significant.
-fn load_bytes(mem: &Term, off: &Term, bytes: u64, width: u32) -> Term {
+fn load_bytes(mem: &Term, obj: u64, off: &Term, bytes: u64, width: u32) -> Term {
     let mut acc: Option<Term> = None;
     for i in 0..bytes {
-        let byte = Term::Select(
-            Box::new(mem.clone()),
-            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
-        );
+        let byte_off = bv_add64(off, &Term::bv_lit(i as u128, 64));
+        let addr = make_addr(obj, &byte_off);
+        let byte = Term::Select(Box::new(mem.clone()), Box::new(addr));
         let ext = if width > 8 {
             Term::ZeroExtend(width - 8, Box::new(byte))
         } else {
@@ -456,9 +470,9 @@ fn load_bytes(mem: &Term, off: &Term, bytes: u64, width: u32) -> Term {
     acc.unwrap_or_else(|| Term::bv_lit(0, width))
 }
 
-/// Little-endian store of a `width`-bit value as `bytes` bytes at `off`,
+/// Little-endian store of a `width`-bit value as `bytes` bytes at `(obj, off)`,
 /// returning the updated memory array.
-fn store_bytes(mem: &Term, off: &Term, value: &Term, bytes: u64, width: u32) -> Term {
+fn store_bytes(mem: &Term, obj: u64, off: &Term, value: &Term, bytes: u64, width: u32) -> Term {
     let mut m = mem.clone();
     for i in 0..bytes {
         let byte = if width <= 8 {
@@ -466,25 +480,21 @@ fn store_bytes(mem: &Term, off: &Term, value: &Term, bytes: u64, width: u32) -> 
         } else {
             Term::Extract((8 * i + 7) as u32, (8 * i) as u32, Box::new(value.clone()))
         };
-        m = Term::Store(
-            Box::new(m),
-            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
-            Box::new(byte),
-        );
+        let byte_off = bv_add64(off, &Term::bv_lit(i as u128, 64));
+        let addr = make_addr(obj, &byte_off);
+        m = Term::Store(Box::new(m), Box::new(addr), Box::new(byte));
     }
     m
 }
 
-/// Marks `bytes` bytes at `off` as written (flag 1), returning the updated
+/// Marks `bytes` bytes at `(obj, off)` as written (flag 1), returning the updated
 /// written-flags array.
-fn store_written(written: &Term, off: &Term, bytes: u64) -> Term {
+fn store_written(written: &Term, obj: u64, off: &Term, bytes: u64) -> Term {
     let mut w = written.clone();
     for i in 0..bytes {
-        w = Term::Store(
-            Box::new(w),
-            Box::new(bv_add64(off, &Term::bv_lit(i as u128, 64))),
-            Box::new(Term::bv_lit(1, 1)),
-        );
+        let byte_off = bv_add64(off, &Term::bv_lit(i as u128, 64));
+        let addr = make_addr(obj, &byte_off);
+        w = Term::Store(Box::new(w), Box::new(addr), Box::new(Term::bv_lit(1, 1)));
     }
     w
 }
@@ -947,14 +957,9 @@ fn lower_body(
         }
     }
 
-    // Current memory state (object id -> (mem array, written array)) threaded
-    // through the CFG; per-block output for joins.
-    let mut cur_mem: HashMap<u64, (Term, Term)> = mem
-        .objects
-        .iter()
-        .map(|(id, o)| (*id, (o.mem.clone(), o.written.clone())))
-        .collect();
-    let mut block_mem: HashMap<String, HashMap<u64, (Term, Term)>> = HashMap::new();
+    // Current memory state threaded through the CFG; per-block output for joins.
+    let mut cur_mem: GlobalMemState = mem.initial_mem.clone();
+    let mut block_mem: HashMap<String, GlobalMemState> = HashMap::new();
 
     for bname in &order {
         let block: &Block = block_map
@@ -987,47 +992,37 @@ fn lower_body(
 
         // Entry memory: the initial state for the entry block, otherwise the
         // merge of predecessors' output memory via ite over edge conditions
-        // (SSA construction for memory).
+        // (O(K) monolithic SMT array join).
         if bname != &entry {
             let preds = cfg.preds.get(bname).cloned().unwrap_or_default();
-            let obj_ids: Vec<u64> = mem.objects.keys().copied().collect();
-            let mut merged: HashMap<u64, (Term, Term)> = HashMap::new();
-            for id in obj_ids {
-                let fresh = mem
-                    .objects
-                    .get(&id)
-                    .map(|o| (o.mem.clone(), o.written.clone()))
-                    .unwrap_or_else(|| (Term::bv_lit(0, 8), Term::bv_lit(0, 1)));
-                let mut mem_term: Option<Term> = None;
-                let mut wr_term: Option<Term> = None;
-                for p in &preds {
-                    let ec = edge_cond
-                        .get(&(p.clone(), bname.clone()))
-                        .cloned()
-                        .unwrap_or(Formula::False);
-                    let (pm, pw) = block_mem
-                        .get(p)
-                        .and_then(|m| m.get(&id))
-                        .cloned()
-                        .unwrap_or_else(|| fresh.clone());
-                    mem_term = Some(match mem_term {
-                        None => pm,
-                        Some(rest) => Term::Ite(Box::new(ec.clone()), Box::new(pm), Box::new(rest)),
-                    });
-                    wr_term = Some(match wr_term {
-                        None => pw,
-                        Some(rest) => Term::Ite(Box::new(ec), Box::new(pw), Box::new(rest)),
-                    });
-                }
-                merged.insert(
-                    id,
-                    (
-                        mem_term.unwrap_or_else(|| fresh.0.clone()),
-                        wr_term.unwrap_or_else(|| fresh.1.clone()),
-                    ),
-                );
+            let mut mem_term: Option<Term> = None;
+            let mut wr_term: Option<Term> = None;
+            for p in &preds {
+                let ec = edge_cond
+                    .get(&(p.clone(), bname.clone()))
+                    .cloned()
+                    .unwrap_or(Formula::False);
+                let pred_mem = block_mem
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_else(|| mem.initial_mem.clone());
+                mem_term = Some(match mem_term {
+                    None => pred_mem.mem,
+                    Some(rest) => {
+                        Term::Ite(Box::new(ec.clone()), Box::new(pred_mem.mem), Box::new(rest))
+                    }
+                });
+                wr_term = Some(match wr_term {
+                    None => pred_mem.written,
+                    Some(rest) => {
+                        Term::Ite(Box::new(ec), Box::new(pred_mem.written), Box::new(rest))
+                    }
+                });
             }
-            cur_mem = merged;
+            cur_mem = GlobalMemState {
+                mem: mem_term.unwrap_or_else(|| mem.initial_mem.mem.clone()),
+                written: wr_term.unwrap_or_else(|| mem.initial_mem.written.clone()),
+            };
         }
 
         // Phi nodes first: build nested ite over incoming-edge conditions.
@@ -1293,7 +1288,7 @@ fn lower_body(
                         w: u32,
                         running_pc: &[Formula],
                         mem: &MemCtx,
-                        cur_mem: &HashMap<u64, (Term, Term)>,
+                        cur_mem: &GlobalMemState,
                         obligations: &mut Vec<Obligation>,
                     ) -> LlvmResult<Term> {
                         match pval {
@@ -1302,12 +1297,6 @@ fn lower_body(
                                     mem.objects.get(obj).map(|o| o.size).ok_or_else(|| {
                                         LlvmError::Lowering {
                                             msg: format!("load from unknown object {obj}"),
-                                        }
-                                    })?;
-                                let (cur_m, cur_w) =
-                                    cur_mem.get(obj).cloned().ok_or_else(|| {
-                                        LlvmError::Lowering {
-                                            msg: format!("object {obj} has no memory state"),
                                         }
                                     })?;
                                 let label = obligation_label(func_name, bname, result, "Oob");
@@ -1325,10 +1314,10 @@ fn lower_body(
                                         label,
                                         kind: "Uninit".to_string(),
                                         hypotheses: running_pc.to_vec(),
-                                        goal: uninit_goal(&cur_w, off, bytes),
+                                        goal: uninit_goal(&cur_mem.written, *obj, off, bytes),
                                     });
                                 }
-                                Ok(load_bytes(&cur_m, off, bytes, w))
+                                Ok(load_bytes(&cur_mem.mem, *obj, off, bytes, w))
                             }
                             PtrVal::Union {
                                 cond,
@@ -1405,7 +1394,7 @@ fn lower_body(
                         path_cond: Formula,
                         running_pc: &[Formula],
                         mem: &MemCtx,
-                        cur_mem: &mut HashMap<u64, (Term, Term)>,
+                        cur_mem: &mut GlobalMemState,
                         obligations: &mut Vec<Obligation>,
                     ) -> LlvmResult<()> {
                         match pval {
@@ -1414,12 +1403,6 @@ fn lower_body(
                                     mem.objects.get(obj).map(|o| o.size).ok_or_else(|| {
                                         LlvmError::Lowering {
                                             msg: format!("store to unknown object {obj}"),
-                                        }
-                                    })?;
-                                let (cur_m, cur_w) =
-                                    cur_mem.get(obj).cloned().ok_or_else(|| {
-                                        LlvmError::Lowering {
-                                            msg: format!("object {obj} has no memory state"),
                                         }
                                     })?;
                                 let label = obligation_label(func_name, bname, "store", "Oob");
@@ -1431,8 +1414,9 @@ fn lower_body(
                                         goal: oob_goal(off, obj_size, bytes),
                                     });
                                 }
-                                let updated_m = store_bytes(&cur_m, off, vterm, bytes, w);
-                                let updated_w = store_written(&cur_w, off, bytes);
+                                let updated_m =
+                                    store_bytes(&cur_mem.mem, *obj, off, vterm, bytes, w);
+                                let updated_w = store_written(&cur_mem.written, *obj, off, bytes);
 
                                 let (final_m, final_w) = if path_cond == Formula::True {
                                     (updated_m, updated_w)
@@ -1441,16 +1425,17 @@ fn lower_body(
                                         Term::Ite(
                                             Box::new(path_cond.clone()),
                                             Box::new(updated_m),
-                                            Box::new(cur_m),
+                                            Box::new(cur_mem.mem.clone()),
                                         ),
                                         Term::Ite(
                                             Box::new(path_cond),
                                             Box::new(updated_w),
-                                            Box::new(cur_w),
+                                            Box::new(cur_mem.written.clone()),
                                         ),
                                     )
                                 };
-                                cur_mem.insert(*obj, (final_m, final_w));
+                                cur_mem.mem = final_m;
+                                cur_mem.written = final_w;
                                 Ok(())
                             }
                             PtrVal::Union {
@@ -1615,8 +1600,8 @@ mod tests {
         let mem = Term::var("m", Sort::array(Sort::BitVec(64), Sort::BitVec(8)));
         let off = Term::bv_lit(0, 64);
         let val = Term::bv_lit(0x0102_0304u128, 32);
-        let stored = store_bytes(&mem, &off, &val, 4, 32);
-        let byte0 = load_bytes(&stored, &off, 1, 8);
+        let stored = store_bytes(&mem, 0, &off, &val, 4, 32);
+        let byte0 = load_bytes(&stored, 0, &off, 1, 8);
         let env = byte_env();
         assert_eq!(eval_term(&byte0, &env).unwrap(), Ev::BitVec(0x04, 8));
     }
@@ -1627,8 +1612,8 @@ mod tests {
         let mem = Term::var("m", Sort::array(Sort::BitVec(64), Sort::BitVec(8)));
         let off = Term::bv_lit(0, 64);
         let val = Term::bv_lit(0xdead_beefu128, 32);
-        let stored = store_bytes(&mem, &off, &val, 4, 32);
-        let loaded = load_bytes(&stored, &off, 4, 32);
+        let stored = store_bytes(&mem, 0, &off, &val, 4, 32);
+        let loaded = load_bytes(&stored, 0, &off, 4, 32);
         let env = byte_env();
         assert_eq!(
             eval_term(&loaded, &env).unwrap(),
