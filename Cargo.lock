@@ -113,6 +113,7 @@ dependencies = [
  "probare-report",
  "probare-sema",
  "probare-smt",
+ "probare-solver",
  "probare-syntax",
  "probare-vcgen",
  "probare-verdict",
@@ -162,7 +163,9 @@ dependencies = [
  "probare-driver",
  "probare-ir",
  "probare-smt",
+ "probare-solver",
  "probare-verdict",
+ "tokio",
 ]
 
 [[package]]

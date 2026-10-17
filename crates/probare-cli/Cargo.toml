@@ -27,6 +27,7 @@ probare-report = { path = "../probare-report" }
 probare-evidence = { path = "../probare-evidence" }
 probare-assume = { path = "../probare-assume" }
 probare-llvm = { path = "../probare-llvm" }
+probare-solver = { path = "../probare-solver" }
 
 [lib]
 name = "probare_cli"

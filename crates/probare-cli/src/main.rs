@@ -12,7 +12,7 @@ usage: probare <command> [options]
 commands:
   audit <file.c> [--output <dir>] [--unwind-bound <K>]           end-to-end audit: compile C, verify LLVM, generate evidence & exploit
   check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>] [--assume <file>]   verify a Probare-core file
-  verify-ll <file.ll> [--format text|json] [--unwind-bound <K>]  verify an LLVM IR file (C path)
+  verify-ll <file.ll> [--format text|json] [--unwind-bound <K>] [--solver <NAME>]  verify an LLVM IR file (C path)
   version                                    print version information";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +258,7 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
     let mut file_path = None;
     let mut format = OutputFormat::Text;
     let mut unwind_bound = probare_llvm::DEFAULT_UNWIND_BOUND;
+    let mut solver: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -275,6 +276,14 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
                         return ExitCode::from(exit::USAGE);
                     }
                 }
+                i += 2;
+            }
+            "--solver" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --solver");
+                    return ExitCode::from(exit::USAGE);
+                }
+                solver = Some(args[i + 1].clone());
                 i += 2;
             }
             "--unwind-bound" => {
@@ -327,7 +336,7 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
         }
     };
 
-    let report = probare_llvm::verify_module_with_bound(&source, unwind_bound);
+    let report = probare_llvm::verify_module_with_solver(&source, unwind_bound, solver.as_deref());
 
     match format {
         OutputFormat::Json => {

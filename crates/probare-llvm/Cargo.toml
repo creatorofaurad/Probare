@@ -18,6 +18,8 @@ probare-ir = { path = "../probare-ir" }
 probare-smt = { path = "../probare-smt" }
 probare-driver = { path = "../probare-driver" }
 probare-verdict = { path = "../probare-verdict" }
+probare-solver = { path = "../probare-solver" }
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [features]
 default = []

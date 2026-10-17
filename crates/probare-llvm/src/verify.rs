@@ -83,78 +83,162 @@ fn error_to_outcome(e: &LlvmError) -> Outcome {
     }
 }
 
-/// Solves a single obligation against both solvers and combines the result.
+/// Solves a single obligation using the specified solver (or dual-consensus if "dual" / default).
 fn solve_obligation(
     ob: &Obligation,
     timeout: Duration,
+    solver_choice: Option<&str>,
 ) -> (Outcome, String, String, String, Option<Model>) {
-    let phase1 = emit_query(&ob.hypotheses, &ob.goal);
+    let solver_choice_norm = solver_choice.map(|s| s.to_lowercase());
+    let is_dual = solver_choice_norm.is_none() || solver_choice_norm.as_deref() == Some("dual");
 
-    let z3_cfg = SolverConfig::z3(timeout);
-    let cvc5_cfg = SolverConfig::cvc5(timeout);
+    if !is_dual {
+        let chosen_solver = solver_choice_norm.as_deref().unwrap_or("z3");
+        
+        let smt_query = if ob.hypotheses.is_empty() {
+            probare_solver::emit_probare_formula(&probare_ir::Formula::Not(Box::new(ob.goal.clone())))
+        } else {
+            let mut all_hyps = ob.hypotheses.to_vec();
+            all_hyps.push(probare_ir::Formula::Not(Box::new(ob.goal.clone())));
+            probare_solver::emit_probare_formula(&probare_ir::Formula::And(all_hyps))
+        };
 
-    let mut z3_ans = if is_available("z3") {
-        run_solver(&z3_cfg, &phase1).unwrap_or(SolverAnswer::Crash)
-    } else {
-        SolverAnswer::Missing
-    };
-    let mut cvc5_ans = if is_available("cvc5") {
-        run_solver(&cvc5_cfg, &phase1).unwrap_or(SolverAnswer::Crash)
-    } else {
-        SolverAnswer::Missing
-    };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
 
-    // Phase 2: extract the counter-model from whichever solver answered Sat.
-    if matches!(z3_ans, SolverAnswer::Sat(_)) || matches!(cvc5_ans, SolverAnswer::Sat(_)) {
-        if let Some(gv) = emit_get_value(&ob.hypotheses, &ob.goal) {
-            let phase2 = format!("{phase1}{gv}");
-            if matches!(z3_ans, SolverAnswer::Sat(_)) && is_available("z3") {
-                z3_ans = run_solver(&z3_cfg, &phase2).unwrap_or(SolverAnswer::Crash);
+        let (bin_name, args): (&str, &[&str]) = match chosen_solver {
+            "bitwuzla" => ("bitwuzla", &["--lang=smt2"]),
+            "cvc5" => ("cvc5", &["--lang=smt2"]),
+            _ => ("z3", &["-in", "-smt2"]),
+        };
+
+        let solver_outcome = rt.block_on(async {
+            probare_solver::run_solver(bin_name, args, &smt_query, timeout).await
+        });
+
+        match solver_outcome {
+            Ok(probare_solver::SolverOutcome::Unsat) => {
+                let ans_str = format!("{}(unsat)", chosen_solver);
+                let proved_outcome = combine_dual_solver(
+                    &probare_core::SolverResult::Unsat,
+                    &probare_core::SolverResult::Unsat,
+                    None,
+                    None,
+                );
+                (proved_outcome, ans_str.clone(), ans_str, "not_applicable".to_string(), None)
             }
-            if matches!(cvc5_ans, SolverAnswer::Sat(_)) && is_available("cvc5") {
-                cvc5_ans = run_solver(&cvc5_cfg, &phase2).unwrap_or(SolverAnswer::Crash);
+            Ok(probare_solver::SolverOutcome::Sat(model_str)) => {
+                let parsed_map = probare_solver::parse_model(&model_str);
+                let mut model = Model::default();
+                for (k, v) in parsed_map {
+                    if let Some(hex_str) = v.strip_prefix("#x") {
+                        if let Ok(val) = i128::from_str_radix(hex_str, 16) {
+                            let width = (hex_str.len() * 4) as u32;
+                            model.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                        }
+                    } else if let Some(bin_str) = v.strip_prefix("#b") {
+                        if let Ok(val) = i128::from_str_radix(bin_str, 2) {
+                            let width = bin_str.len() as u32;
+                            model.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                        }
+                    } else if v == "true" {
+                        model.insert(k, probare_driver::ModelValue::Bool(true));
+                    } else if v == "false" {
+                        model.insert(k, probare_driver::ModelValue::Bool(false));
+                    }
+                }
+
+                let is_confirmed = replay_confirms(&ob.hypotheses, &ob.goal, &model);
+                let rep_res = if is_confirmed { "confirmed" } else { "not_reproduced" };
+                let ans_str = format!("{}(sat)", chosen_solver);
+                (
+                    Outcome::Refuted,
+                    ans_str.clone(),
+                    ans_str,
+                    rep_res.to_string(),
+                    Some(model),
+                )
+            }
+            Ok(probare_solver::SolverOutcome::Timeout) => {
+                let ans_str = format!("{}(timeout)", chosen_solver);
+                (Outcome::Unknown(probare_verdict::UnknownReason::SolverTimeout), ans_str.clone(), ans_str, "not_applicable".to_string(), None)
+            }
+            Ok(probare_solver::SolverOutcome::Unknown) | Err(_) => {
+                let ans_str = format!("{}(unknown)", chosen_solver);
+                (Outcome::Unknown(probare_verdict::UnknownReason::SolverUnknown), ans_str.clone(), ans_str, "not_applicable".to_string(), None)
             }
         }
-    }
+    } else {
+        let phase1 = emit_query(&ob.hypotheses, &ob.goal);
 
-    let z3_core = z3_ans.to_core();
-    let cvc5_core = cvc5_ans.to_core();
+        let z3_cfg = SolverConfig::z3(timeout);
+        let cvc5_cfg = SolverConfig::cvc5(timeout);
 
-    // Replay the model (if any) with the concrete evaluator.
-    let replay_answer = |ans: &SolverAnswer| -> CoreReplay {
-        if let SolverAnswer::Sat(m) = ans {
-            if replay_confirms(&ob.hypotheses, &ob.goal, m) {
-                CoreReplay::Confirmed
+        let mut z3_ans = if is_available("z3") {
+            run_solver(&z3_cfg, &phase1).unwrap_or(SolverAnswer::Crash)
+        } else {
+            SolverAnswer::Missing
+        };
+        let mut cvc5_ans = if is_available("cvc5") {
+            run_solver(&cvc5_cfg, &phase1).unwrap_or(SolverAnswer::Crash)
+        } else {
+            SolverAnswer::Missing
+        };
+
+        // Phase 2: extract the counter-model from whichever solver answered Sat.
+        if matches!(z3_ans, SolverAnswer::Sat(_)) || matches!(cvc5_ans, SolverAnswer::Sat(_)) {
+            if let Some(gv) = emit_get_value(&ob.hypotheses, &ob.goal) {
+                let phase2 = format!("{phase1}{gv}");
+                if matches!(z3_ans, SolverAnswer::Sat(_)) && is_available("z3") {
+                    z3_ans = run_solver(&z3_cfg, &phase2).unwrap_or(SolverAnswer::Crash);
+                }
+                if matches!(cvc5_ans, SolverAnswer::Sat(_)) && is_available("cvc5") {
+                    cvc5_ans = run_solver(&cvc5_cfg, &phase2).unwrap_or(SolverAnswer::Crash);
+                }
+            }
+        }
+
+        let z3_core = z3_ans.to_core();
+        let cvc5_core = cvc5_ans.to_core();
+
+        // Replay the model (if any) with the concrete evaluator.
+        let replay_answer = |ans: &SolverAnswer| -> CoreReplay {
+            if let SolverAnswer::Sat(m) = ans {
+                if replay_confirms(&ob.hypotheses, &ob.goal, m) {
+                    CoreReplay::Confirmed
+                } else {
+                    CoreReplay::NotConfirmed
+                }
             } else {
                 CoreReplay::NotConfirmed
             }
-        } else {
-            CoreReplay::NotConfirmed
-        }
-    };
-    let rep_z3 = replay_answer(&z3_ans);
-    let rep_cvc5 = replay_answer(&cvc5_ans);
+        };
+        let rep_z3 = replay_answer(&z3_ans);
+        let rep_cvc5 = replay_answer(&cvc5_ans);
 
-    let outcome = combine_dual_solver(&z3_core, &cvc5_core, Some(rep_z3), Some(rep_cvc5));
+        let outcome = combine_dual_solver(&z3_core, &cvc5_core, Some(rep_z3), Some(rep_cvc5));
 
-    let model = match (&z3_ans, &cvc5_ans) {
-        (SolverAnswer::Sat(m), _) => Some(m.clone()),
-        (_, SolverAnswer::Sat(m)) => Some(m.clone()),
-        _ => None,
-    };
+        let model = match (&z3_ans, &cvc5_ans) {
+            (SolverAnswer::Sat(m), _) => Some(m.clone()),
+            (_, SolverAnswer::Sat(m)) => Some(m.clone()),
+            _ => None,
+        };
 
-    let display_replay = match (rep_z3, rep_cvc5) {
-        (CoreReplay::Confirmed, _) | (_, CoreReplay::Confirmed) => "confirmed",
-        _ => "not_reproduced",
-    };
+        let display_replay = match (rep_z3, rep_cvc5) {
+            (CoreReplay::Confirmed, _) | (_, CoreReplay::Confirmed) => "confirmed",
+            _ => "not_reproduced",
+        };
 
-    (
-        outcome,
-        format!("{:?}", z3_ans).to_lowercase(),
-        format!("{:?}", cvc5_ans).to_lowercase(),
-        display_replay.to_string(),
-        model,
-    )
+        (
+            outcome,
+            format!("{:?}", z3_ans).to_lowercase(),
+            format!("{:?}", cvc5_ans).to_lowercase(),
+            display_replay.to_string(),
+            model,
+        )
+    }
 }
 
 /// Verifies one lowered function.
@@ -162,12 +246,13 @@ fn verify_lowered(
     func: &LoweredFunction,
     timeout: Duration,
     unwind_bound: Option<u64>,
+    solver: Option<&str>,
 ) -> LlvmFunctionReport {
     let mut ob_reports = Vec::new();
     let mut outcomes = Vec::new();
 
     for ob in &func.obligations {
-        let (outcome, z3, cvc5, replay, model) = solve_obligation(ob, timeout);
+        let (outcome, z3, cvc5, replay, model) = solve_obligation(ob, timeout, solver);
         outcomes.push(outcome.clone());
         ob_reports.push(LlvmObligationReport {
             label: ob.label.clone(),
@@ -234,13 +319,8 @@ pub const DEFAULT_UNWIND_BOUND: u64 = 8;
 /// Maximum permitted unwind bound (playbook T7: `max 64`).
 pub const MAX_UNWIND_BOUND: u64 = 64;
 
-/// Verifies a whole `.ll` module with the given unwind bound `k`.
-///
-/// Never returns `Err` for a parse/lowering failure; those are surfaced as the
-/// report's aggregate outcome (`Unsupported`/`Error`), which maps to a
-/// non-`Proved` exit code. Each function is unrolled, lowered, and verified
-/// independently; a function that is unsupported does not stop the others.
-pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport {
+/// Verifies a whole `.ll` module with the given unwind bound `k` and optional solver backend.
+pub fn verify_module_with_solver(source: &str, k: u64, solver: Option<&str>) -> LlvmVerificationReport {
     let timeout = Duration::from_secs(SOLVER_TIMEOUT_SECS);
     let module = match parse_module(source) {
         Ok(m) => m,
@@ -283,7 +363,7 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
         };
 
         let mut fr = match lower_function(&unrolled, &module) {
-            Ok(lowered) => verify_lowered(&lowered, timeout, if looped { Some(k) } else { None }),
+            Ok(lowered) => verify_lowered(&lowered, timeout, if looped { Some(k) } else { None }, solver),
             Err(e) => {
                 eprintln!("  [DIAGNOSTIC] lower_function error: {e}");
                 LlvmFunctionReport {
@@ -312,6 +392,11 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
         replay_engine: REPLAY_ENGINE.to_string(),
         unwind_bound: k,
     }
+}
+
+/// Verifies a whole `.ll` module with the given unwind bound `k`.
+pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport {
+    verify_module_with_solver(source, k, None)
 }
 
 /// Alias kept for the public API: verify an `.ll` source string.
