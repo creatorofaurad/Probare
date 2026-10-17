@@ -280,9 +280,19 @@ fn operand_to_term(op: &Operand, width: u32, ssa: &HashMap<String, Val>) -> Llvm
             })?;
             match val {
                 Val::Bv(t) => Ok(t.clone()),
-                Val::Bool(_) => Err(LlvmError::Lowering {
-                    msg: format!("expected bit-vector '%{name}', found boolean"),
-                }),
+                Val::Bool(f) => {
+                    // LLVM i1 is represented as Val::Bool in ICmp, but may be cast (zext/sext) or used as a bit-vector.
+                    let b1 = Term::Ite(
+                        Box::new(f.clone()),
+                        Box::new(Term::bv_lit(1, 1)),
+                        Box::new(Term::bv_lit(0, 1)),
+                    );
+                    if width == 1 {
+                        Ok(b1)
+                    } else {
+                        Ok(Term::ZeroExtend(width - 1, Box::new(b1)))
+                    }
+                }
                 Val::Ptr { .. } => Err(LlvmError::Lowering {
                     msg: format!("expected bit-vector '%{name}', found pointer"),
                 }),
@@ -783,6 +793,30 @@ fn lower_inst(
                 Val::Bv(Term::Ite(Box::new(cf), Box::new(tt), Box::new(ft)))
             }
         }
+        Inst::MinMax {
+            pred,
+            ty,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let w = int_width(ty)?;
+            let lt = operand_to_term(lhs, w, ssa)?;
+            let rt = operand_to_term(rhs, w, ssa)?;
+            let cond = match pred {
+                ICmpPred::Eq => Formula::eq(lt.clone(), rt.clone()),
+                ICmpPred::Ne => Formula::negate(Formula::eq(lt.clone(), rt.clone())),
+                ICmpPred::Slt => Formula::BvSLt(Box::new(lt.clone()), Box::new(rt.clone())),
+                ICmpPred::Sle => Formula::BvSLe(Box::new(lt.clone()), Box::new(rt.clone())),
+                ICmpPred::Sgt => Formula::BvSGt(Box::new(lt.clone()), Box::new(rt.clone())),
+                ICmpPred::Sge => Formula::BvSGe(Box::new(lt.clone()), Box::new(rt.clone())),
+                ICmpPred::Ult => Formula::BvULt(Box::new(lt.clone()), Box::new(rt.clone())),
+                ICmpPred::Ule => Formula::BvULe(Box::new(lt.clone()), Box::new(rt.clone())),
+                ICmpPred::Ugt => Formula::BvUGt(Box::new(lt.clone()), Box::new(rt.clone())),
+                ICmpPred::Uge => Formula::BvUGe(Box::new(lt.clone()), Box::new(rt.clone())),
+            };
+            Val::Bv(Term::Ite(Box::new(cond), Box::new(lt), Box::new(rt)))
+        }
         Inst::Trunc { from, to, val, .. } => {
             let fw = int_width(from)?;
             let tw = int_width(to)?;
@@ -1192,6 +1226,7 @@ fn lower_body(
                 Inst::BinOp { result, .. }
                 | Inst::ICmp { result, .. }
                 | Inst::Select { result, .. }
+                | Inst::MinMax { result, .. }
                 | Inst::Trunc { result, .. }
                 | Inst::ZExt { result, .. }
                 | Inst::SExt { result, .. } => {

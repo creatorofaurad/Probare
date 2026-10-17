@@ -335,6 +335,11 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
         }
         OutputFormat::Text | OutputFormat::Sarif => {
             println!("{}: {}", report.outcome.code(), path_str);
+            if let probare_verdict::Outcome::Unsupported { construct, .. } = &report.outcome {
+                eprintln!("  [DIAGNOSTIC] Unsupported construct: '{construct}'");
+            } else if let probare_verdict::Outcome::Error(reason) = &report.outcome {
+                eprintln!("  [DIAGNOSTIC] Error reason: '{reason:?}'");
+            }
             println!("  unwind_bound: {}", report.unwind_bound);
             for f in &report.functions {
                 println!("  function {}: {}", f.name, f.outcome.code());

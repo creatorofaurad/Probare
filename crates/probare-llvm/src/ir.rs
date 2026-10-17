@@ -259,6 +259,19 @@ pub enum Inst {
         /// SSA result name.
         result: String,
     },
+    /// Integer min/max intrinsic `%r = @llvm.[u|s][min|max].* <ty> <lhs>, <rhs>`.
+    MinMax {
+        /// Comparison predicate used for the min/max decision.
+        pred: ICmpPred,
+        /// Operand/result type.
+        ty: Type,
+        /// Left operand.
+        lhs: Operand,
+        /// Right operand.
+        rhs: Operand,
+        /// SSA result name.
+        result: String,
+    },
     /// `%r = trunc <from> <val> to <to>`.
     Trunc {
         /// Source type.
@@ -395,6 +408,7 @@ impl Inst {
             Inst::BinOp { result, .. }
             | Inst::ICmp { result, .. }
             | Inst::Select { result, .. }
+            | Inst::MinMax { result, .. }
             | Inst::Trunc { result, .. }
             | Inst::ZExt { result, .. }
             | Inst::SExt { result, .. }
@@ -411,6 +425,22 @@ impl Inst {
             | Inst::Unwind
             | Inst::Store { .. }
             | Inst::Unsupported { .. } => None,
+        }
+    }
+
+    /// The result type of this instruction, if it defines a value.
+    pub fn result_ty(&self) -> Option<&Type> {
+        match self {
+            Inst::BinOp { ty, .. }
+            | Inst::Select { ty, .. }
+            | Inst::MinMax { ty, .. }
+            | Inst::Phi { ty, .. }
+            | Inst::Load { ty, .. } => Some(ty),
+            Inst::ICmp { .. } => Some(&Type::Int(1)),
+            Inst::Trunc { to, .. } | Inst::ZExt { to, .. } | Inst::SExt { to, .. } => Some(to),
+            Inst::Alloca { .. } | Inst::GetElementPtr { .. } => Some(&Type::Ptr),
+            Inst::Call { ret_ty, .. } => Some(ret_ty),
+            _ => None,
         }
     }
 }

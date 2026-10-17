@@ -250,7 +250,7 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
                 outcome: error_to_outcome(&e),
                 replay_engine: REPLAY_ENGINE.to_string(),
                 unwind_bound: k,
-            }
+            };
         }
     };
 
@@ -284,13 +284,16 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
 
         let mut fr = match lower_function(&unrolled, &module) {
             Ok(lowered) => verify_lowered(&lowered, timeout, if looped { Some(k) } else { None }),
-            Err(e) => LlvmFunctionReport {
-                name: func.name.clone(),
-                outcome: error_to_outcome(&e),
-                obligations: Vec::new(),
-                unwind_bound: if looped { Some(k) } else { None },
-                recommended_k: rec_k,
-            },
+            Err(e) => {
+                eprintln!("  [DIAGNOSTIC] lower_function error: {e}");
+                LlvmFunctionReport {
+                    name: func.name.clone(),
+                    outcome: error_to_outcome(&e),
+                    obligations: Vec::new(),
+                    unwind_bound: if looped { Some(k) } else { None },
+                    recommended_k: rec_k,
+                }
+            }
         };
         fr.recommended_k = rec_k;
         fn_outcomes.push(fr.outcome.clone());

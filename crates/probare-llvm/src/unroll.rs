@@ -251,11 +251,15 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
     // Names of SSA values defined INSIDE the loop (must be renamed per copy).
     // Parameters and values defined before the loop are left unchanged.
     let mut loop_locals: HashSet<String> = HashSet::new();
+    let mut loop_local_types: HashMap<String, crate::ir::Type> = HashMap::new();
     for b in blocks {
         if body.contains(&b.name) {
             for inst in &b.insts {
                 if let Some(r) = inst.result() {
                     loop_locals.insert(r.to_string());
+                    if let Some(ty) = inst.result_ty() {
+                        loop_local_types.insert(r.to_string(), ty.clone());
+                    }
                 }
             }
         }
@@ -269,14 +273,6 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
             .ok_or_else(|| LlvmError::Lowering {
                 msg: format!("missing header block '{header}'"),
             })?;
-    let header_phi_names: Vec<String> = header_block
-        .insts
-        .iter()
-        .filter_map(|i| match i {
-            Inst::Phi { result, .. } => Some(result.clone()),
-            _ => None,
-        })
-        .collect();
 
     // For each header phi, split its incoming edges into (entry incoming) and
     // (back-edge incoming).
@@ -416,6 +412,19 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                         f: rename_operand(f, i, &loop_locals),
                         result: with_copy(result, i),
                     },
+                    Inst::MinMax {
+                        pred,
+                        ty,
+                        lhs,
+                        rhs,
+                        result,
+                    } => Inst::MinMax {
+                        pred: *pred,
+                        ty: ty.clone(),
+                        lhs: rename_operand(lhs, i, &loop_locals),
+                        rhs: rename_operand(rhs, i, &loop_locals),
+                        result: with_copy(result, i),
+                    },
                     Inst::Trunc {
                         from,
                         to,
@@ -476,12 +485,24 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                         true_label,
                         false_label,
                     } => {
-                        let tl = if body.contains(true_label) {
+                        let tl = if b.name == *back_src && true_label == header {
+                            if i + 1 < k {
+                                with_copy(header, i + 1)
+                            } else {
+                                format!("{header}.unwind")
+                            }
+                        } else if body.contains(true_label) {
                             with_copy(true_label, i)
                         } else {
                             true_label.clone()
                         };
-                        let fl = if body.contains(false_label) {
+                        let fl = if b.name == *back_src && false_label == header {
+                            if i + 1 < k {
+                                with_copy(header, i + 1)
+                            } else {
+                                format!("{header}.unwind")
+                            }
+                        } else if body.contains(false_label) {
                             with_copy(false_label, i)
                         } else {
                             false_label.clone()
@@ -556,6 +577,25 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
         }
     }
 
+    let unwind_block_name = format!("{header}.unwind");
+    let needs_unwind = out.iter().any(|b| {
+        b.insts.iter().any(|inst| match inst {
+            Inst::BrCond {
+                true_label,
+                false_label,
+                ..
+            } => true_label == &unwind_block_name || false_label == &unwind_block_name,
+            Inst::BrUncond { dest } => dest == &unwind_block_name,
+            _ => false,
+        })
+    });
+    if needs_unwind {
+        out.push(Block {
+            name: unwind_block_name.clone(),
+            insts: vec![Inst::Unwind],
+        });
+    }
+
     // Rewrite the non-loop blocks: the entry block's edge to the header goes to
     // copy 0, and exit blocks referencing header phis get merge phis.
     for b in &mut non_loop_blocks {
@@ -603,15 +643,24 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                     false_label,
                     ..
                 } => {
-                    if !body.contains(true_label) && !exit_blocks.contains(true_label) {
+                    if !body.contains(true_label)
+                        && true_label != &unwind_block_name
+                        && !exit_blocks.contains(true_label)
+                    {
                         exit_blocks.push(true_label.clone());
                     }
-                    if !body.contains(false_label) && !exit_blocks.contains(false_label) {
+                    if !body.contains(false_label)
+                        && false_label != &unwind_block_name
+                        && !exit_blocks.contains(false_label)
+                    {
                         exit_blocks.push(false_label.clone());
                     }
                 }
                 Inst::BrUncond { dest } => {
-                    if !body.contains(dest) && !exit_blocks.contains(dest) {
+                    if !body.contains(dest)
+                        && dest != &unwind_block_name
+                        && !exit_blocks.contains(dest)
+                    {
                         exit_blocks.push(dest.clone());
                     }
                 }
@@ -620,18 +669,19 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
         }
     }
 
-    // Collect header-phi names referenced in any non-loop block (including phi
-    // incoming values, which is how a nested loop's accumulator reaches the
-    // outer header).
+    // Collect loop-local names referenced in non-phi instructions of any non-loop block.
     let mut used_outside: Vec<String> = Vec::new();
     for b in blocks {
         if body.contains(&b.name) {
             continue;
         }
         for inst in &b.insts {
+            if matches!(inst, Inst::Phi { .. }) {
+                continue;
+            }
             let mut add = |op: &Operand| {
                 if let Operand::Local(s) = op {
-                    if header_phi_names.contains(s) && !used_outside.contains(s) {
+                    if loop_locals.contains(s) && !used_outside.contains(s) {
                         used_outside.push(s.clone());
                     }
                 }
@@ -663,11 +713,6 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                         add(a);
                     }
                 }
-                Inst::Phi { incoming, .. } => {
-                    for (v, _) in incoming {
-                        add(v);
-                    }
-                }
                 Inst::Load { ptr, .. } => add(ptr),
                 Inst::Store { val, ptr, .. } => {
                     add(val);
@@ -684,17 +729,8 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
         }
     }
 
-    // Prepend merge phis for each used-outside header value at every exit block,
+    // Prepend merge phis for each used-outside value at every exit block,
     // and rewrite all non-loop uses to the merge names.
-    let header_phi_types: HashMap<String, crate::ir::Type> = header_block
-        .insts
-        .iter()
-        .filter_map(|i| match i {
-            Inst::Phi { result, ty, .. } => Some((result.clone(), ty.clone())),
-            _ => None,
-        })
-        .collect();
-
     for b in &mut non_loop_blocks {
         if exit_blocks.contains(&b.name) {
             let mut merge_phis: Vec<Inst> = Vec::new();
@@ -723,11 +759,11 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                 .unwrap_or(header);
 
             for u in &used_outside {
-                let ty = header_phi_types
+                let ty = loop_local_types
                     .get(u)
                     .cloned()
                     .ok_or_else(|| LlvmError::Lowering {
-                        msg: format!("header phi '{u}' has no type"),
+                        msg: format!("loop value '{u}' has no type"),
                     })?;
                 let incoming: Vec<(Operand, String)> = (0..k)
                     .map(|i| (Operand::Local(with_copy(u, i)), with_copy(exiting_block, i)))
@@ -743,14 +779,14 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
             b.insts = merged;
         }
 
-        // Rewrite references to header phi names -> merge names.
-        if !used_outside.is_empty() {
-            b.insts = b
-                .insts
-                .iter()
-                .map(|i| rewrite_header_phi_uses(i, &used_outside))
-                .collect();
-        }
+        // Rewrite non-loop block instructions:
+        // - expand incoming phi entries from loop blocks across all copies
+        // - rewrite references to used_outside names -> .merge names
+        b.insts = b
+            .insts
+            .iter()
+            .map(|i| rewrite_non_loop_inst(i, &used_outside, body, &loop_locals, k))
+            .collect();
     }
 
     // Ensure the entry block is at blocks[0], followed by other non-loop blocks and unrolled blocks.
@@ -764,8 +800,16 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
     Ok(final_blocks)
 }
 
-/// Rewrites references to header-phi names in a non-loop block to the merge name.
-fn rewrite_header_phi_uses(inst: &Inst, used: &[String]) -> Inst {
+/// Rewrites references in a non-loop block:
+/// - loop-local names used in non-phi instructions -> merge names
+/// - incoming edges in phis from loop body blocks -> expanded across copies 0..k
+fn rewrite_non_loop_inst(
+    inst: &Inst,
+    used: &[String],
+    body: &HashSet<String>,
+    loop_locals: &HashSet<String>,
+    k: u64,
+) -> Inst {
     let rename = |op: &Operand| -> Operand {
         match op {
             Operand::Local(s) if used.contains(s) => Operand::Local(format!("{s}.merge")),
@@ -819,6 +863,19 @@ fn rewrite_header_phi_uses(inst: &Inst, used: &[String]) -> Inst {
             f: rename(f),
             result: result.clone(),
         },
+        Inst::MinMax {
+            pred,
+            ty,
+            lhs,
+            rhs,
+            result,
+        } => Inst::MinMax {
+            pred: *pred,
+            ty: ty.clone(),
+            lhs: rename(lhs),
+            rhs: rename(rhs),
+            result: result.clone(),
+        },
         Inst::Trunc {
             from,
             to,
@@ -868,14 +925,29 @@ fn rewrite_header_phi_uses(inst: &Inst, used: &[String]) -> Inst {
             ty,
             incoming,
             result,
-        } => Inst::Phi {
-            ty: ty.clone(),
-            incoming: incoming
-                .iter()
-                .map(|(v, from)| (rename(v), from.clone()))
-                .collect(),
-            result: result.clone(),
-        },
+        } => {
+            let mut new_incoming = Vec::new();
+            for (v, from) in incoming {
+                if body.contains(from) {
+                    for i in 0..k {
+                        let new_v = match v {
+                            Operand::Local(s) if loop_locals.contains(s) => {
+                                Operand::Local(with_copy(s, i))
+                            }
+                            other => other.clone(),
+                        };
+                        new_incoming.push((new_v, with_copy(from, i)));
+                    }
+                } else {
+                    new_incoming.push((rename(v), from.clone()));
+                }
+            }
+            Inst::Phi {
+                ty: ty.clone(),
+                incoming: new_incoming,
+                result: result.clone(),
+            }
+        }
         Inst::BrCond {
             cond,
             true_label,

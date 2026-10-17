@@ -164,6 +164,96 @@ impl Cursor {
             line: self.line,
         }
     }
+
+    /// Skips modern LLVM parameter and return attributes that Probare
+    /// does not need to model (noundef, range, align, etc.).
+    fn skip_attributes(&mut self) -> LlvmResult<()> {
+        loop {
+            match self.peek() {
+                // 1. Skip standard keyword attributes
+                Some(s)
+                    if matches!(
+                        s,
+                        "noundef"
+                            | "nonnull"
+                            | "signext"
+                            | "zeroext"
+                            | "inreg"
+                            | "byval"
+                            | "sret"
+                            | "noalias"
+                            | "nocapture"
+                            | "readnone"
+                            | "readonly"
+                            | "writeonly"
+                            | "align"
+                    ) =>
+                {
+                    self.next(); // consume the keyword
+
+                    // Some attributes are followed by a numeric argument (e.g., align 4)
+                    if let Some(next_tok) = self.peek() {
+                        if next_tok.chars().all(|c| c.is_ascii_digit())
+                            || (next_tok.starts_with('-')
+                                && next_tok.len() > 1
+                                && next_tok[1..].chars().all(|c| c.is_ascii_digit()))
+                        {
+                            self.next();
+                        }
+                    }
+                }
+
+                // 2. Skip parenthesized attributes like range(...), captures(...), dereferenceable(...), dereferenceable_or_null(...)
+                Some("range" | "captures" | "dereferenceable" | "dereferenceable_or_null") => {
+                    self.next(); // consume the attribute keyword
+                    if self.peek() == Some("(") {
+                        self.next(); // consume '('
+                        let mut depth = 1;
+                        while depth > 0 {
+                            match self.peek() {
+                                Some("(") => {
+                                    depth += 1;
+                                    self.next();
+                                }
+                                Some(")") => {
+                                    depth -= 1;
+                                    self.next();
+                                }
+                                None => return Err(self.err("unexpected EOF in attribute argument")),
+                                _ => {
+                                    self.next();
+                                }
+                            }
+                        }
+                    } else if let Some(next_tok) = self.peek() {
+                        if next_tok.chars().all(|c| c.is_ascii_digit())
+                            || (next_tok.starts_with('-')
+                                && next_tok.len() > 1
+                                && next_tok[1..].chars().all(|c| c.is_ascii_digit()))
+                        {
+                            self.next();
+                        }
+                    }
+                }
+
+                // 3. If it's not an attribute, stop skipping
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Skips LLVM linkage and visibility modifiers (e.g., dso_local, internal, hidden)
+    fn skip_linkage(&mut self) {
+        if let Some(s) = self.peek() {
+            if matches!(
+                s,
+                "dso_local" | "dso_preemptable" | "internal" | "hidden" | "default" | "protected"
+            ) {
+                self.next();
+            }
+        }
+    }
 }
 
 /// Whether a (comment-stripped, trimmed) line begins a function definition.
@@ -298,6 +388,7 @@ fn parse_int_literal(s: &str) -> Result<i128, ()> {
 /// Parses a parameter list entry: `<type> [attrs...] %name`.
 fn parse_param(c: &mut Cursor) -> LlvmResult<(String, Type)> {
     let ty = parse_type(c)?;
+    c.skip_attributes()?;
     // Skip parameter attributes until we reach the %name.
     loop {
         match c.peek() {
@@ -331,6 +422,27 @@ fn parse_param(c: &mut Cursor) -> LlvmResult<(String, Type)> {
     }
 }
 
+fn is_type_token(t: &str) -> bool {
+    matches!(
+        t,
+        "void"
+            | "ptr"
+            | "label"
+            | "metadata"
+            | "half"
+            | "bfloat"
+            | "float"
+            | "double"
+            | "x86_fp80"
+            | "fp128"
+            | "ppc_fp128"
+            | "["
+            | "<"
+            | "{"
+    ) || (t.starts_with('i') && t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()))
+        || t.starts_with('%')
+}
+
 /// Parses a full function definition starting at the `define` line.
 fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)> {
     let header_line = lines[start];
@@ -338,44 +450,47 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
     let mut c = Cursor::new(header_toks, start + 1);
 
     c.eat("define");
-    // Skip linkage keywords and calling conventions.
+    c.skip_linkage();
+    // Skip linkage keywords, calling conventions, and attributes before return type.
     while let Some(t) = c.peek() {
-        if matches!(
-            t,
-            "dso_local"
-                | "internal"
-                | "private"
-                | "linkonce"
-                | "linkonce_odr"
-                | "weak"
-                | "weak_odr"
-                | "common"
-                | "appending"
-                | "extern_weak"
-                | "available_externally"
-                | "external"
-                | "local_unnamed_addr"
-                | "unnamed_addr"
-                | "ccc"
-                | "fastcc"
-                | "coldcc"
-                | "zeroext"
-                | "signext"
-        ) {
-            c.next();
-        } else {
+        if is_type_token(t) {
             break;
+        }
+        c.next();
+        if c.peek() == Some("(") {
+            c.next();
+            let mut depth = 1;
+            while depth > 0 && c.peek().is_some() {
+                let tok = c.next().unwrap();
+                if tok == "(" {
+                    depth += 1;
+                } else if tok == ")" {
+                    depth -= 1;
+                }
+            }
         }
     }
 
     let ret_ty = parse_type(&mut c)?;
+    c.skip_attributes()?;
 
     // Skip post-return-type attributes (like zeroext, signext) before function name
     while let Some(t) = c.peek() {
-        if matches!(t, "zeroext" | "signext") {
-            c.next();
-        } else {
+        if t.starts_with('@') {
             break;
+        }
+        c.next();
+        if c.peek() == Some("(") {
+            c.next();
+            let mut depth = 1;
+            while depth > 0 && c.peek().is_some() {
+                let tok = c.next().unwrap();
+                if tok == "(" {
+                    depth += 1;
+                } else if tok == ")" {
+                    depth -= 1;
+                }
+            }
         }
     }
 
@@ -459,7 +574,17 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
             continue;
         }
         // Otherwise it must be an instruction.
-        let inst = parse_instruction(body, i + 1)?;
+        // Special case: `switch` instructions in LLVM IR can span multiple lines enclosed in `[ ... ]`.
+        let mut full_body = body.to_string();
+        if body.starts_with("switch ") && body.contains('[') && !body.contains(']') {
+            while i + 1 < lines.len() && !full_body.contains(']') {
+                i += 1;
+                let next_body = lines[i].split(';').next().unwrap_or("").trim();
+                full_body.push(' ');
+                full_body.push_str(next_body);
+            }
+        }
+        let inst = parse_instruction(&full_body, i + 1)?;
         cur_insts.push(inst);
         i += 1;
     }
@@ -498,10 +623,17 @@ fn parse_instruction(body: &str, line: usize) -> LlvmResult<Inst> {
         _ => None,
     };
 
-    let op = c.next().ok_or_else(|| LlvmError::Parse {
+    let mut op = c.next().ok_or_else(|| LlvmError::Parse {
         line,
         msg: "empty instruction".into(),
     })?;
+
+    // Skip call modifiers: `tail call`, `musttail call`, `notail call`.
+    if matches!(op.as_str(), "tail" | "musttail" | "notail") {
+        if let Some(next_op) = c.next() {
+            op = next_op;
+        }
+    }
 
     match op.as_str() {
         "ret" => parse_ret(&mut c, result),
@@ -637,6 +769,9 @@ fn parse_binop(c: &mut Cursor, op: &str, result: Option<String>) -> LlvmResult<I
 
 fn parse_icmp(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     let result = result.ok_or_else(|| c.err("'icmp' requires a result"))?;
+    if c.peek() == Some("samesign") {
+        c.next();
+    }
     let pred_tok = c.next().ok_or_else(|| c.err("expected icmp predicate"))?;
     let pred = ICmpPred::parse(&pred_tok)
         .ok_or_else(|| c.unsupported(format!("icmp predicate '{pred_tok}'")))?;
@@ -674,6 +809,13 @@ fn parse_select(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
 
 fn parse_cast(c: &mut Cursor, op: &str, result: Option<String>) -> LlvmResult<Inst> {
     let result = result.ok_or_else(|| c.err(format!("'{op}' requires a result")))?;
+    while let Some(t) = c.peek() {
+        if matches!(t, "nuw" | "nsw") {
+            c.next();
+        } else {
+            break;
+        }
+    }
     let from = parse_type(c)?;
     let val = parse_operand(c)?;
     c.eat("to");
@@ -738,6 +880,7 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     let mut args = Vec::new();
     while c.peek() != Some(")") && c.peek().is_some() {
         let aty = parse_type(c)?;
+        c.skip_attributes()?;
         let aval = parse_operand(c)?;
         args.push((aval, aty));
         c.eat(",");
@@ -754,6 +897,32 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     }
     if callee == "llvm.trap" {
         return Err(c.unsupported("llvm.trap"));
+    }
+    if callee.starts_with("llvm.umin.")
+        || callee.starts_with("llvm.umax.")
+        || callee.starts_with("llvm.smin.")
+        || callee.starts_with("llvm.smax.")
+    {
+        let res_name = result.ok_or_else(|| c.err(format!("intrinsic '@{callee}' requires a result")))?;
+        if args.len() != 2 {
+            return Err(c.err(format!("intrinsic '@{callee}' expects 2 arguments")));
+        }
+        let pred = if callee.starts_with("llvm.umin.") {
+            ICmpPred::Ult
+        } else if callee.starts_with("llvm.umax.") {
+            ICmpPred::Ugt
+        } else if callee.starts_with("llvm.smin.") {
+            ICmpPred::Slt
+        } else {
+            ICmpPred::Sgt
+        };
+        return Ok(Inst::MinMax {
+            pred,
+            ty: args[0].1.clone(),
+            lhs: args[0].0.clone(),
+            rhs: args[1].0.clone(),
+            result: res_name,
+        });
     }
     if callee.starts_with("llvm.") {
         return Err(c.unsupported(format!("intrinsic '@{callee}'")));
