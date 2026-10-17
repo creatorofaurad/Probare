@@ -1,0 +1,14 @@
+[package]
+name = "probare-solver"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+anyhow = "1.0"
+probare-ir = { path = "../probare-ir" }
+probare-core = { path = "../probare-core" }
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
