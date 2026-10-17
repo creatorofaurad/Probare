@@ -14,7 +14,9 @@ usage: probare <command> [options]
 commands:
   audit <file.c> [--output <dir>] [--unwind-bound <K>]           end-to-end audit: compile C, verify LLVM, generate evidence & exploit
   check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>] [--assume <file>]   verify a Probare-core file
-  verify-ll <file.ll> [--format text|json] [--unwind-bound <K>] [--solver <NAME>]  verify an LLVM IR file (C path)
+  evidence export-pch <dir> [--output <file.pch>]                export cryptographically signed Proof-Carrying Hardware (.pch)
+  evidence verify-pch <file.pch>                                 verify cryptographic signature and hash integrity of .pch
+  verify-ll <file.ll> [--format text|json] [--unwind-bound <K>] [--solver <NAME>] [--unbounded]  verify an LLVM IR file (C path)
   version                                    print version information";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub fn main() -> ExitCode {
         }
         "audit" => run_audit(&args[1..]),
         "check" => run_check(&args[1..]),
+        "evidence" => run_evidence(&args[1..]),
         "verify-ll" => run_verify_ll(&args[1..]),
         _ => {
             eprintln!("{USAGE}");
@@ -261,6 +264,7 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
     let mut format = OutputFormat::Text;
     let mut unwind_bound = probare_llvm::DEFAULT_UNWIND_BOUND;
     let mut solver: Option<String> = None;
+    let mut unbounded = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -307,6 +311,10 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--unbounded" => {
+                unbounded = true;
+                i += 1;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unrecognized flag '{arg}'");
                 return ExitCode::from(exit::USAGE);
@@ -343,18 +351,26 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
     let sp = if format == OutputFormat::Text {
         ui::print_banner();
         let spinner = ui::create_spinner(&format!("Analyzing {}...", path_str));
-        spinner.set_message("Unrolling loops & constructing SSA path obligations...");
+        if unbounded {
+            spinner.set_message("Synthesizing Constrained Horn Clauses (Spacer/PDR)...");
+        } else {
+            spinner.set_message("Unrolling loops & constructing SSA path obligations...");
+        }
         Some(spinner)
     } else {
         None
     };
 
     if let Some(ref s) = sp {
-        let solver_label = solver.as_deref().unwrap_or("dual");
+        let solver_label = if unbounded {
+            "z3-spacer"
+        } else {
+            solver.as_deref().unwrap_or("dual")
+        };
         s.set_message(format!("Routing SMT obligations to {} backend...", solver_label));
     }
 
-    let report = probare_llvm::verify_module_with_solver(&source, unwind_bound, solver.as_deref());
+    let report = probare_llvm::verify_module_with_options(&source, unwind_bound, solver.as_deref(), unbounded);
     let elapsed = start_time.elapsed();
 
     if let Some(s) = sp {
@@ -428,10 +444,16 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
                 ui::print_results_table(&f.name, &ob_views);
             }
 
+            let syn_inv = match &report.outcome {
+                probare_verdict::Outcome::UnboundedProved(inv) => Some(inv.as_str()),
+                _ => None,
+            };
+
             ui::print_verdict(
                 report.outcome.code(),
                 elapsed.as_millis() as u64,
                 first_counterexample.as_deref(),
+                syn_inv,
             );
         }
     }
@@ -864,6 +886,87 @@ fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
     out.push_str("  ]\n");
     out.push('}');
     out
+}
+
+fn run_evidence(args: &[String]) -> ExitCode {
+    const EVIDENCE_USAGE: &str = "\
+usage: probare evidence <subcommand> [options]
+
+subcommands:
+  export-pch <target_dir> [--output <file.pch>]
+  verify-pch <file.pch>";
+
+    if args.is_empty() {
+        eprintln!("{EVIDENCE_USAGE}");
+        return ExitCode::from(exit::USAGE);
+    }
+
+    match args[0].as_str() {
+        "export-pch" => {
+            if args.len() < 2 {
+                eprintln!("error: missing target_dir argument for export-pch\n{EVIDENCE_USAGE}");
+                return ExitCode::from(exit::USAGE);
+            }
+            let target_dir = std::path::Path::new(&args[1]);
+            let mut output_pch = target_dir.join("artifact.pch");
+
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--output" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("error: missing argument for --output");
+                            return ExitCode::from(exit::USAGE);
+                        }
+                        output_pch = std::path::PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("error: unrecognized option '{other}'\n{EVIDENCE_USAGE}");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+            }
+
+            println!("[PCH] Bundling and cryptographically sealing evidence in {}...", target_dir.display());
+            match probare_cli::pch::generate_pch(target_dir, &output_pch) {
+                Ok(()) => {
+                    println!("[PCH] ✓ Cryptographic PCH Artifact Generated: {}", output_pch.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: failed to generate PCH artifact: {e}");
+                    ExitCode::from(exit::ERROR)
+                }
+            }
+        }
+        "verify-pch" => {
+            if args.len() < 2 {
+                eprintln!("error: missing file.pch argument for verify-pch\n{EVIDENCE_USAGE}");
+                return ExitCode::from(exit::USAGE);
+            }
+            let pch_path = std::path::Path::new(&args[1]);
+            println!("[PCH] Verifying cryptographic seal for {}...", pch_path.display());
+            match probare_cli::pch::verify_pch(pch_path) {
+                Ok(true) => {
+                    println!("[PCH] ✓ VERIFIED: Cryptographic Ed25519 signature & SHA-256 payload integrity valid.");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    eprintln!("[PCH] ✖ FAILED: Cryptographic integrity check failed or signature invalid.");
+                    ExitCode::from(exit::REFUTED)
+                }
+                Err(e) => {
+                    eprintln!("error: failed to verify PCH artifact: {e}");
+                    ExitCode::from(exit::ERROR)
+                }
+            }
+        }
+        other => {
+            eprintln!("error: unrecognized evidence subcommand '{other}'\n{EVIDENCE_USAGE}");
+            ExitCode::from(exit::USAGE)
+        }
+    }
 }
 
 #[cfg(test)]

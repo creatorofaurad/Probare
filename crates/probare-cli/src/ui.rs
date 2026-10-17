@@ -65,6 +65,9 @@ pub fn print_results_table(target_name: &str, obligations: &[ObligationView]) {
             "proved" => Cell::new("PROVED ✓")
                 .fg(Color::Green)
                 .add_attribute(Attribute::Bold),
+            "unbounded_proved" => Cell::new("UNBOUNDED PROVED ✓ (∞)")
+                .fg(Color::Green)
+                .add_attribute(Attribute::Bold),
             "refuted" => Cell::new("REFUTED ✖")
                 .fg(Color::Red)
                 .add_attribute(Attribute::Bold),
@@ -86,10 +89,31 @@ pub fn print_results_table(target_name: &str, obligations: &[ObligationView]) {
 }
 
 /// Renders the executive verdict summary.
-pub fn print_verdict(overall_outcome: &str, duration_ms: u64, counter_example: Option<&str>) {
+pub fn print_verdict(
+    overall_outcome: &str,
+    duration_ms: u64,
+    counter_example: Option<&str>,
+    synthesized_inv: Option<&str>,
+) {
     let duration_str = format!("{:.3}s", (duration_ms as f64) / 1000.0);
 
     match overall_outcome {
+        "unbounded_proved" => {
+            println!(
+                "  {} {}",
+                style("✓ Verdict:").bold().green(),
+                style(format!("INDUCTIVE INVARIANT PROVED (Infinite Depth) ({duration_str})"))
+                    .bold()
+                    .green()
+            );
+            if let Some(inv) = synthesized_inv {
+                println!(
+                    "    {} {}",
+                    style("↳ Synthesized Invariant:").bold().cyan(),
+                    style(inv).cyan()
+                );
+            }
+        }
         "refuted" => {
             println!(
                 "  {} {}",

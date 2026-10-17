@@ -22,8 +22,9 @@ pub use lower::{lower_function, lower_module, LoweredFunction, Obligation, Param
 pub use parser::parse_module;
 pub use unroll::{has_loop, unroll_function, MAX_UNROLL_COPIES};
 pub use verify::{
-    verify_ll, verify_module_with_bound, verify_module_with_solver, LlvmFunctionReport, LlvmObligationReport,
-    LlvmVerificationReport, DEFAULT_UNWIND_BOUND, MAX_UNWIND_BOUND,
+    verify_ll, verify_module_with_bound, verify_module_with_options, verify_module_with_solver,
+    LlvmFunctionReport, LlvmObligationReport, LlvmVerificationReport, DEFAULT_UNWIND_BOUND,
+    MAX_UNWIND_BOUND,
 };
 
 /// What replay engine produced the model replay result for this report.

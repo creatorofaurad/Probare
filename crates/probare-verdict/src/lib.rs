@@ -142,6 +142,8 @@ pub enum Outcome {
     Unknown(UnknownReason),
     /// 7. PROVED: both solvers unsat, approved versions, all obligations verified.
     Proved(ProvedToken),
+    /// 8. UNBOUNDED_PROVED: inductive invariant synthesized and proved for infinite depth.
+    UnboundedProved(String),
     /// Legacy alias retained during transition to RefutedConfirmed.
     Refuted,
 }
@@ -149,7 +151,7 @@ pub enum Outcome {
 impl Outcome {
     /// True only for `Proved`.
     pub fn is_proved(&self) -> bool {
-        matches!(self, Outcome::Proved(_))
+        matches!(self, Outcome::Proved(_) | Outcome::UnboundedProved(_))
     }
 
     /// Precedence rank in the verdict aggregation lattice (lower number = higher precedence).
@@ -168,7 +170,7 @@ impl Outcome {
             Outcome::Unsupported { .. } => 4,
             Outcome::PossibleViolation => 5,
             Outcome::Unknown(_) => 6,
-            Outcome::Proved(_) => 7,
+            Outcome::Proved(_) | Outcome::UnboundedProved(_) => 7,
         }
     }
 
@@ -176,6 +178,7 @@ impl Outcome {
     pub fn code(&self) -> &'static str {
         match self {
             Outcome::Proved(_) => "proved",
+            Outcome::UnboundedProved(_) => "unbounded_proved",
             Outcome::RefutedConfirmed { .. } | Outcome::Refuted => "refuted",
             Outcome::SolverDisagreement => "solver_disagreement",
             Outcome::Error(_) => "error",

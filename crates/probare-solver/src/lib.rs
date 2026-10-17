@@ -11,7 +11,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 pub mod bridge;
+pub mod chc_emitter;
+
 pub use bridge::emit_probare_formula;
+pub use chc_emitter::{emit_chc, parse_invariant};
 
 // ============================================================================
 // PART 1: DATA STRUCTURES & SMT-LIB2 EMITTER WITH LET-BINDING COMPRESSION

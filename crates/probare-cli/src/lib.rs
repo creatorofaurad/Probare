@@ -1,5 +1,6 @@
 //! Probare pipeline and CLI library.
 
+pub mod pch;
 pub mod pipeline;
 pub mod repro;
 
@@ -29,7 +30,7 @@ pub mod exit {
     /// Exposes no wildcard arm so new variants trigger a compile error.
     pub fn exit_code_for(outcome: &Outcome) -> u8 {
         match outcome {
-            Outcome::Proved(_) => PROVED,
+            Outcome::Proved(_) | Outcome::UnboundedProved(_) => PROVED,
             Outcome::RefutedConfirmed { .. } | Outcome::Refuted => REFUTED,
             Outcome::Unknown(_) | Outcome::PossibleViolation => UNKNOWN,
             Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => ERROR,
