@@ -10,6 +10,7 @@ const USAGE: &str = "\
 usage: probare <command> [options]
 
 commands:
+  audit <file.c> [--output <dir>] [--unwind-bound <K>]           end-to-end audit: compile C, verify LLVM, generate evidence & exploit
   check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>] [--assume <file>]   verify a Probare-core file
   verify-ll <file.ll> [--format text|json] [--unwind-bound <K>]  verify an LLVM IR file (C path)
   version                                    print version information";
@@ -38,6 +39,7 @@ pub fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        "audit" => run_audit(&args[1..]),
         "check" => run_check(&args[1..]),
         "verify-ll" => run_verify_ll(&args[1..]),
         _ => {
@@ -353,6 +355,265 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
         }
     }
 
+    ExitCode::from(exit::exit_code_for(&report.outcome))
+}
+
+fn run_audit(args: &[String]) -> ExitCode {
+    let mut input_file: Option<std::path::PathBuf> = None;
+    let mut out_dir: Option<std::path::PathBuf> = None;
+    let mut unwind_bound = probare_llvm::DEFAULT_UNWIND_BOUND;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" | "-o" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --output");
+                    return ExitCode::from(exit::USAGE);
+                }
+                out_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if arg.starts_with("--output=") => {
+                let path = &arg["--output=".len()..];
+                out_dir = Some(std::path::PathBuf::from(path));
+                i += 1;
+            }
+            "--unwind-bound" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --unwind-bound");
+                    return ExitCode::from(exit::USAGE);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(k) if (1..=probare_llvm::MAX_UNWIND_BOUND).contains(&k) => {
+                        unwind_bound = k;
+                    }
+                    _ => {
+                        eprintln!(
+                            "error: --unwind-bound must be an integer in 1..={}",
+                            probare_llvm::MAX_UNWIND_BOUND
+                        );
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unrecognized flag '{arg}'");
+                return ExitCode::from(exit::USAGE);
+            }
+            path => {
+                if input_file.is_some() {
+                    eprintln!("error: multiple input files specified");
+                    return ExitCode::from(exit::USAGE);
+                }
+                input_file = Some(std::path::PathBuf::from(path));
+                i += 1;
+            }
+        }
+    }
+
+    let input_path = match input_file {
+        Some(p) => p,
+        None => {
+            eprintln!("error: missing C input file for audit\n{USAGE}");
+            return ExitCode::from(exit::USAGE);
+        }
+    };
+
+    let target_dir = out_dir.unwrap_or_else(|| std::path::PathBuf::from("leibniz_evidence"));
+    if let Err(e) = fs::create_dir_all(&target_dir) {
+        eprintln!(
+            "error creating output directory '{}': {e}",
+            target_dir.display()
+        );
+        return ExitCode::from(exit::ERROR);
+    }
+
+    // 1. Compile C to LLVM IR
+    println!("[Leibniz] Compiling {} to LLVM IR...", input_path.display());
+    let ll_file = target_dir.join("target.ll");
+    let clang_status = std::process::Command::new("clang")
+        .args([
+            "-O0",
+            "-Xclang",
+            "-disable-O0-optnone",
+            "-S",
+            "-emit-llvm",
+            "-fno-discard-value-names",
+            "-g",
+            input_path.to_str().unwrap_or(""),
+            "-o",
+            ll_file.to_str().unwrap_or(""),
+        ])
+        .status();
+
+    match clang_status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("Clang compilation failed with exit status: {status}");
+            return ExitCode::from(exit::ERROR);
+        }
+        Err(e) => {
+            eprintln!("Failed to execute clang: {e}");
+            return ExitCode::from(exit::ERROR);
+        }
+    }
+
+    // Read generated LLVM IR
+    let ir_source = match fs::read_to_string(&ll_file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading compiled IR '{}': {e}", ll_file.display());
+            return ExitCode::from(exit::ERROR);
+        }
+    };
+
+    // 2. Run Formal Verification
+    println!("[Leibniz] Running formal verification (K={unwind_bound})...");
+    let report = probare_llvm::verify_module_with_bound(&ir_source, unwind_bound);
+
+    // 3. Generate Cryptographic Evidence Manifest
+    println!("[Leibniz] Generating cryptographic evidence manifest...");
+    let mut results_items = Vec::new();
+    let mut first_refuted: Option<(&str, &str, &str, &probare_driver::Model)> = None;
+
+    for f in &report.functions {
+        for ob in &f.obligations {
+            results_items.push(probare_evidence::ResultItem {
+                function: f.name.clone(),
+                label: ob.label.clone(),
+                verdict: ob.outcome.code().to_string(),
+                solver_outcome: ob.outcome.code().to_string(),
+            });
+            if first_refuted.is_none()
+                && matches!(
+                    ob.outcome,
+                    probare_verdict::Outcome::RefutedConfirmed { .. }
+                        | probare_verdict::Outcome::Refuted
+                )
+            {
+                if let Some(ref m) = ob.model {
+                    first_refuted = Some((&f.name, &ob.label, &ob.kind, m));
+                }
+            }
+        }
+    }
+
+    let agg_verdict = report.outcome.code().to_string();
+    if let Err(e) = probare_evidence::export_evidence(
+        &target_dir,
+        &ll_file,
+        &ir_source,
+        &[],
+        &results_items,
+        &agg_verdict,
+    ) {
+        eprintln!("warning: evidence export failed: {e:?}");
+    }
+
+    // 4. Synthesize Deterministic Exploit Harness
+    println!("[Leibniz] Synthesizing deterministic reproducer...");
+    let exploit_c = target_dir.join("exploit.c");
+    let c_source_code = fs::read_to_string(&input_path).unwrap_or_default();
+
+    if let Some((func_name, label, kind, model)) = first_refuted {
+        let mut harness = String::new();
+        harness.push_str("/* Leibniz Synthesized Vulnerability Reproducer */\n");
+        harness.push_str(&format!("/* Target Function: {func_name} */\n"));
+        harness.push_str(&format!("/* Refuted Obligation: {label} ({kind}) */\n\n"));
+        harness.push_str("#include <stdio.h>\n#include <stdint.h>\n#include <limits.h>\n\n");
+        harness.push_str(&c_source_code);
+        harness.push_str("\n\nint main(void) {\n");
+        harness.push_str(&format!(
+            "    printf(\"[Leibniz Reproducer] Executing {func_name} with synthesized counterexample model...\\n\");\n"
+        ));
+
+        // Find parameter names from parsed module if available
+        let param_names = if let Ok(parsed_mod) = probare_llvm::parser::parse_module(&ir_source) {
+            parsed_mod
+                .functions
+                .iter()
+                .find(|f| f.name == func_name)
+                .map(|f| f.params.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut call_args = Vec::new();
+        if !param_names.is_empty() {
+            for p in &param_names {
+                let ssa_key = format!("{func_name}.{p}");
+                let clean_p = p.replace('.', "_");
+                if let Some(val) = model.bindings.get(&ssa_key) {
+                    match val {
+                        probare_driver::ModelValue::BitVec { value, width } => {
+                            if *width <= 32 {
+                                let signed_val = *value as i32;
+                                harness.push_str(&format!("    int {clean_p} = {signed_val};\n"));
+                            } else {
+                                let signed_val = *value as i64;
+                                harness.push_str(&format!(
+                                    "    int64_t {clean_p} = {signed_val}LL;\n"
+                                ));
+                            }
+                        }
+                        _ => {
+                            harness.push_str(&format!("    int {clean_p} = 0;\n"));
+                        }
+                    }
+                } else {
+                    // Default to 0 or valid size if unconstrained in model
+                    let fallback = if clean_p.contains("size") { 1024 } else { 0 };
+                    harness.push_str(&format!("    int {clean_p} = {fallback};\n"));
+                }
+                call_args.push(clean_p);
+            }
+        } else {
+            for (var_name, val) in &model.bindings {
+                let clean_var = var_name
+                    .trim_start_matches(&format!("{func_name}."))
+                    .replace('.', "_");
+                if clean_var.starts_with("mem_") {
+                    continue;
+                }
+                if let probare_driver::ModelValue::BitVec { value, width } = val {
+                    if *width <= 32 {
+                        let signed_val = *value as i32;
+                        harness.push_str(&format!("    int {clean_var} = {signed_val};\n"));
+                    } else {
+                        let signed_val = *value as i64;
+                        harness.push_str(&format!("    int64_t {clean_var} = {signed_val}LL;\n"));
+                    }
+                    call_args.push(clean_var);
+                }
+            }
+        }
+
+        if !call_args.is_empty() {
+            harness.push_str(&format!("    {func_name}({});\n", call_args.join(", ")));
+        } else {
+            harness.push_str(&format!("    {func_name}();\n"));
+        }
+        harness.push_str("    return 0;\n}\n");
+
+        if let Err(e) = fs::write(&exploit_c, harness) {
+            eprintln!("warning: failed to write exploit.c: {e}");
+        }
+    } else {
+        // No refutation found or proved
+        let safe_msg = format!(
+            "/* No refutations found. Outcome: {} */\nint main(void) {{ return 0; }}\n",
+            report.outcome.code()
+        );
+        let _ = fs::write(&exploit_c, safe_msg);
+    }
+
+    println!(
+        "[Leibniz] Audit complete. Evidence saved to: {}",
+        target_dir.display()
+    );
     ExitCode::from(exit::exit_code_for(&report.outcome))
 }
 
