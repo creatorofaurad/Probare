@@ -8,6 +8,7 @@ pub mod debuginfo;
 pub mod error;
 pub mod ir;
 pub mod labels;
+pub mod loop_estimator;
 pub mod lower;
 pub mod parser;
 pub mod replay;
@@ -16,6 +17,7 @@ pub mod verify;
 
 pub use error::{LlvmError, LlvmResult};
 pub use ir::{Module, Type};
+pub use loop_estimator::{estimate_function_loop_bounds, LoopBoundEstimate};
 pub use lower::{lower_function, lower_module, LoweredFunction, Obligation, ParamInfo};
 pub use parser::parse_module;
 pub use unroll::{has_loop, unroll_function, MAX_UNROLL_COPIES};

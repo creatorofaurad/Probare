@@ -52,6 +52,8 @@ pub struct LlvmFunctionReport {
     pub obligations: Vec<LlvmObligationReport>,
     /// The unwind bound used, if the function contains a loop (T7).
     pub unwind_bound: Option<u64>,
+    /// Recommended K value from static pre-pass analysis (if looped).
+    pub recommended_k: Option<u64>,
 }
 
 /// Whole-module verification report.
@@ -222,6 +224,7 @@ fn verify_lowered(
         outcome,
         obligations: ob_reports,
         unwind_bound,
+        recommended_k: None,
     }
 }
 
@@ -256,6 +259,13 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
     for func in &module.functions {
         // Unroll loops (T7). Acyclic functions are unchanged.
         let looped = has_loop(func);
+        let rec_k = if looped {
+            crate::loop_estimator::estimate_function_loop_bounds(func)
+                .map(|est| est.recommended_k(k))
+        } else {
+            None
+        };
+
         let unrolled = match unroll_function(func, k) {
             Ok(f) => f,
             Err(e) => {
@@ -264,6 +274,7 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
                     outcome: error_to_outcome(&e),
                     obligations: Vec::new(),
                     unwind_bound: if looped { Some(k) } else { None },
+                    recommended_k: rec_k,
                 };
                 fn_outcomes.push(fr.outcome.clone());
                 func_reports.push(fr);
@@ -271,15 +282,17 @@ pub fn verify_module_with_bound(source: &str, k: u64) -> LlvmVerificationReport 
             }
         };
 
-        let fr = match lower_function(&unrolled, &module) {
+        let mut fr = match lower_function(&unrolled, &module) {
             Ok(lowered) => verify_lowered(&lowered, timeout, if looped { Some(k) } else { None }),
             Err(e) => LlvmFunctionReport {
                 name: func.name.clone(),
                 outcome: error_to_outcome(&e),
                 obligations: Vec::new(),
                 unwind_bound: if looped { Some(k) } else { None },
+                recommended_k: rec_k,
             },
         };
+        fr.recommended_k = rec_k;
         fn_outcomes.push(fr.outcome.clone());
         func_reports.push(fr);
     }

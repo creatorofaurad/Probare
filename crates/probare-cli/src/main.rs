@@ -614,6 +614,60 @@ fn run_audit(args: &[String]) -> ExitCode {
         "[Leibniz] Audit complete. Evidence saved to: {}",
         target_dir.display()
     );
+
+    // Check for actionable bound_insufficient remediation
+    let mut bound_insufficient_fn: Option<(&str, u64, u64)> = None;
+    for f in &report.functions {
+        if matches!(
+            f.outcome,
+            probare_verdict::Outcome::Unknown(probare_verdict::UnknownReason::BoundInsufficient)
+        ) {
+            let rec = f.recommended_k.unwrap_or(unwind_bound * 2);
+            if rec > unwind_bound {
+                bound_insufficient_fn = Some((&f.name, unwind_bound, rec));
+                break;
+            }
+        }
+    }
+
+    if let Some((fn_name, cur_k, rec_k)) = bound_insufficient_fn {
+        use std::io::IsTerminal;
+        let is_tty = std::io::stdin().is_terminal();
+
+        if is_tty {
+            eprintln!("\n[Leibniz Decision Interface]");
+            eprintln!(
+                "Loop in '{}' requires K>={}. Current K={} may miss bugs requiring >{} iterations.",
+                fn_name, rec_k, cur_k, cur_k
+            );
+            eprint!("Re-run audit with recommended K={}? [y/N]: ", rec_k);
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_ok()
+                && line.trim().eq_ignore_ascii_case("y")
+            {
+                eprintln!("[Leibniz] Re-running audit with K={}...", rec_k);
+                let mut new_args = args.to_vec();
+                if let Some(pos) = new_args.iter().position(|a| a == "--unwind-bound") {
+                    if pos + 1 < new_args.len() {
+                        new_args[pos + 1] = rec_k.to_string();
+                    }
+                } else {
+                    new_args.push("--unwind-bound".to_string());
+                    new_args.push(rec_k.to_string());
+                }
+                return run_audit(&new_args);
+            }
+        } else {
+            // CI/CD non-interactive mode: emit structured remediation JSON and exit 2
+            let remediation_json = format!(
+                "{{\n  \"status\": \"bound_insufficient\",\n  \"function\": \"{}\",\n  \"current_k\": {},\n  \"estimated_required_k\": {},\n  \"remediation\": \"Re-run with --unwind-bound {}\"\n}}",
+                fn_name, cur_k, rec_k, rec_k
+            );
+            println!("{remediation_json}");
+            return ExitCode::from(2);
+        }
+    }
+
     ExitCode::from(exit::exit_code_for(&report.outcome))
 }
 
@@ -645,6 +699,9 @@ fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
         ));
         if let Some(k) = f.unwind_bound {
             out.push_str(&format!("      \"unwind_bound\": {k},\n"));
+        }
+        if let Some(rk) = f.recommended_k {
+            out.push_str(&format!("      \"recommended_k\": {rk},\n"));
         }
         out.push_str("      \"obligations\": [\n");
         for (j, ob) in f.obligations.iter().enumerate() {
