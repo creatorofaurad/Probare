@@ -338,7 +338,7 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
     let mut c = Cursor::new(header_toks, start + 1);
 
     c.eat("define");
-    // Skip linkage keywords.
+    // Skip linkage keywords and calling conventions.
     while let Some(t) = c.peek() {
         if matches!(
             t,
@@ -356,6 +356,11 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
                 | "external"
                 | "local_unnamed_addr"
                 | "unnamed_addr"
+                | "ccc"
+                | "fastcc"
+                | "coldcc"
+                | "zeroext"
+                | "signext"
         ) {
             c.next();
         } else {
@@ -364,6 +369,16 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
     }
 
     let ret_ty = parse_type(&mut c)?;
+
+    // Skip post-return-type attributes (like zeroext, signext) before function name
+    while let Some(t) = c.peek() {
+        if matches!(t, "zeroext" | "signext") {
+            c.next();
+        } else {
+            break;
+        }
+    }
+
     let name_tok = c.next().ok_or_else(|| c.err("expected function name"))?;
     let name = name_tok
         .strip_prefix('@')
