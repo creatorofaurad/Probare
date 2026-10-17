@@ -361,11 +361,25 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
 fn run_audit(args: &[String]) -> ExitCode {
     let mut input_file: Option<std::path::PathBuf> = None;
     let mut out_dir: Option<std::path::PathBuf> = None;
+    let mut include_dirs: Vec<std::path::PathBuf> = Vec::new();
     let mut unwind_bound = probare_llvm::DEFAULT_UNWIND_BOUND;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-I" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for -I");
+                    return ExitCode::from(exit::USAGE);
+                }
+                include_dirs.push(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if arg.starts_with("-I") => {
+                let inc = &arg["-I".len()..];
+                include_dirs.push(std::path::PathBuf::from(inc));
+                i += 1;
+            }
             "--output" | "-o" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: missing argument for --output");
@@ -433,20 +447,37 @@ fn run_audit(args: &[String]) -> ExitCode {
     // 1. Compile C to LLVM IR
     println!("[Leibniz] Compiling {} to LLVM IR...", input_path.display());
     let ll_file = target_dir.join("target.ll");
-    let clang_status = std::process::Command::new("clang")
-        .args([
-            "-O0",
-            "-Xclang",
-            "-disable-O0-optnone",
-            "-S",
-            "-emit-llvm",
-            "-fno-discard-value-names",
-            "-g",
-            input_path.to_str().unwrap_or(""),
-            "-o",
-            ll_file.to_str().unwrap_or(""),
-        ])
-        .status();
+
+    let mut clang_cmd = std::process::Command::new("clang");
+    clang_cmd.args([
+        "-O0",
+        "-Xclang",
+        "-disable-O0-optnone",
+        "-S",
+        "-emit-llvm",
+        "-fno-discard-value-names",
+        "-g",
+    ]);
+
+    for inc in &include_dirs {
+        clang_cmd.arg(format!("-I{}", inc.display()));
+    }
+
+    // Auto-detect include directory relative to input_path
+    if let Some(parent) = input_path.parent() {
+        clang_cmd.arg(format!("-I{}", parent.display()));
+        if let Some(grandparent) = parent.parent() {
+            clang_cmd.arg(format!("-I{}", grandparent.display()));
+        }
+    }
+
+    clang_cmd.args([
+        input_path.to_str().unwrap_or(""),
+        "-o",
+        ll_file.to_str().unwrap_or(""),
+    ]);
+
+    let clang_status = clang_cmd.status();
 
     match clang_status {
         Ok(status) if status.success() => {}
@@ -522,7 +553,13 @@ fn run_audit(args: &[String]) -> ExitCode {
         harness.push_str("/* Leibniz Synthesized Vulnerability Reproducer */\n");
         harness.push_str(&format!("/* Target Function: {func_name} */\n"));
         harness.push_str(&format!("/* Refuted Obligation: {label} ({kind}) */\n\n"));
-        harness.push_str("#include <stdio.h>\n#include <stdint.h>\n#include <limits.h>\n\n");
+        if !c_source_code.contains("<stdio.h>") {
+            harness.push_str("#include <stdio.h>\n");
+        }
+        if !c_source_code.contains("<stdint.h>") {
+            harness.push_str("#include <stdint.h>\n");
+        }
+        harness.push_str("\n");
         harness.push_str(&c_source_code);
         harness.push_str("\n\nint main(void) {\n");
         harness.push_str(&format!(
