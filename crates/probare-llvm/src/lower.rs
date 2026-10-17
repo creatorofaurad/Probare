@@ -51,17 +51,48 @@ pub struct LoweredFunction {
     pub obligations: Vec<Obligation>,
 }
 
+/// A pointer representation supporting single concrete objects and conditional unions (PtrUnion).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PtrVal {
+    Base {
+        obj: u64,
+        off: Term,
+    },
+    Union {
+        cond: Box<Formula>,
+        true_ptr: Box<PtrVal>,
+        false_ptr: Box<PtrVal>,
+    },
+}
+
+impl PtrVal {
+    /// Distributes a byte offset delta across the pointer tree.
+    fn add_offset(&self, delta: &Term) -> PtrVal {
+        match self {
+            PtrVal::Base { obj, off } => PtrVal::Base {
+                obj: *obj,
+                off: bv_add64(off, delta),
+            },
+            PtrVal::Union {
+                cond,
+                true_ptr,
+                false_ptr,
+            } => PtrVal::Union {
+                cond: cond.clone(),
+                true_ptr: Box::new(true_ptr.add_offset(delta)),
+                false_ptr: Box::new(false_ptr.add_offset(delta)),
+            },
+        }
+    }
+}
+
 /// An SSA value: a bit-vector term, a boolean (i1) formula, or a pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Val {
     Bv(Term),
     Bool(Formula),
-    /// A pointer into a statically-allocated object (T8): the object id is a
-    /// compile-time constant; only the byte offset is symbolic.
-    Ptr {
-        obj: u64,
-        off: Term,
-    },
+    /// A pointer into statically-allocated objects (T8 / PtrUnion).
+    Ptr(PtrVal),
 }
 
 /// Per-object memory state during lowering (T8).
@@ -274,15 +305,15 @@ fn operand_to_bool(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<Formu
     }
 }
 
-/// Converts a pointer-typed operand to its `(object id, byte offset)` pair.
-fn operand_to_ptr(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<(u64, Term)> {
+/// Converts a pointer-typed operand to its `PtrVal`.
+fn operand_to_ptrval(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<PtrVal> {
     match op {
         Operand::Local(name) => {
             let val = ssa.get(name).ok_or_else(|| LlvmError::Lowering {
                 msg: format!("use of undefined SSA value '%{name}'"),
             })?;
             match val {
-                Val::Ptr { obj, off } => Ok((*obj, off.clone())),
+                Val::Ptr(pval) => Ok(pval.clone()),
                 Val::Bv(_) => Err(LlvmError::Unsupported {
                     construct: format!("integer used as pointer '%{name}'"),
                     line: 0,
@@ -299,6 +330,19 @@ fn operand_to_ptr(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<(u64, 
         other => Err(LlvmError::Unsupported {
             construct: format!("pointer operand {other:?}"),
             line: 0,
+        }),
+    }
+}
+
+/// Converts a pointer-typed operand to its `(object id, byte offset)` pair.
+/// Returns error if the pointer is an unresolved conditional union.
+#[allow(dead_code)]
+fn operand_to_ptr(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<(u64, Term)> {
+    let pval = operand_to_ptrval(op, ssa)?;
+    match pval {
+        PtrVal::Base { obj, off } => Ok((obj, off)),
+        PtrVal::Union { .. } => Err(LlvmError::Lowering {
+            msg: "unresolved conditional pointer union in simple pointer context".to_string(),
         }),
     }
 }
@@ -713,11 +757,21 @@ fn lower_inst(
             Val::Bool(f)
         }
         Inst::Select { ty, cond, t, f, .. } => {
-            let w = int_width(ty)?;
             let cf = operand_to_bool(cond, ssa)?;
-            let tt = operand_to_term(t, w, ssa)?;
-            let ft = operand_to_term(f, w, ssa)?;
-            Val::Bv(Term::Ite(Box::new(cf), Box::new(tt), Box::new(ft)))
+            if *ty == Type::Ptr {
+                let tp = operand_to_ptrval(t, ssa)?;
+                let fp = operand_to_ptrval(f, ssa)?;
+                Val::Ptr(PtrVal::Union {
+                    cond: Box::new(cf),
+                    true_ptr: Box::new(tp),
+                    false_ptr: Box::new(fp),
+                })
+            } else {
+                let w = int_width(ty)?;
+                let tt = operand_to_term(t, w, ssa)?;
+                let ft = operand_to_term(f, w, ssa)?;
+                Val::Bv(Term::Ite(Box::new(cf), Box::new(tt), Box::new(ft)))
+            }
         }
         Inst::Trunc { from, to, val, .. } => {
             let fw = int_width(from)?;
@@ -984,24 +1038,47 @@ fn lower_body(
                 result,
             } = inst
             {
-                let w = int_width(ty)?;
-                // Build ite right-to-left: ite(edge1, v1, ite(edge2, v2, ...)).
-                let mut term: Option<Term> = None;
-                for (val, from_block) in incoming.iter().rev() {
-                    let ec = edge_cond
-                        .get(&(from_block.clone(), bname.clone()))
-                        .cloned()
-                        .unwrap_or(Formula::False);
-                    let vt = operand_to_term(val, w, &ssa)?;
-                    term = Some(match term {
-                        None => vt,
-                        Some(rest) => Term::Ite(Box::new(ec), Box::new(vt), Box::new(rest)),
-                    });
+                if *ty == Type::Ptr {
+                    let mut pval: Option<PtrVal> = None;
+                    for (val, from_block) in incoming.iter().rev() {
+                        let ec = edge_cond
+                            .get(&(from_block.clone(), bname.clone()))
+                            .cloned()
+                            .unwrap_or(Formula::False);
+                        let pv = operand_to_ptrval(val, &ssa)?;
+                        pval = Some(match pval {
+                            None => pv,
+                            Some(rest) => PtrVal::Union {
+                                cond: Box::new(ec),
+                                true_ptr: Box::new(pv),
+                                false_ptr: Box::new(rest),
+                            },
+                        });
+                    }
+                    let p = pval.ok_or_else(|| LlvmError::Lowering {
+                        msg: "phi with no incoming".to_string(),
+                    })?;
+                    ssa.insert(result.clone(), Val::Ptr(p));
+                } else {
+                    let w = int_width(ty)?;
+                    // Build ite right-to-left: ite(edge1, v1, ite(edge2, v2, ...)).
+                    let mut term: Option<Term> = None;
+                    for (val, from_block) in incoming.iter().rev() {
+                        let ec = edge_cond
+                            .get(&(from_block.clone(), bname.clone()))
+                            .cloned()
+                            .unwrap_or(Formula::False);
+                        let vt = operand_to_term(val, w, &ssa)?;
+                        term = Some(match term {
+                            None => vt,
+                            Some(rest) => Term::Ite(Box::new(ec), Box::new(vt), Box::new(rest)),
+                        });
+                    }
+                    let t = term.ok_or_else(|| LlvmError::Lowering {
+                        msg: "phi with no incoming".to_string(),
+                    })?;
+                    ssa.insert(result.clone(), Val::Bv(t));
                 }
-                let t = term.ok_or_else(|| LlvmError::Lowering {
-                    msg: "phi with no incoming".to_string(),
-                })?;
-                ssa.insert(result.clone(), Val::Bv(t));
             }
         }
 
@@ -1195,80 +1272,252 @@ fn lower_body(
                     })?;
                     ssa.insert(
                         result.clone(),
-                        Val::Ptr {
+                        Val::Ptr(PtrVal::Base {
                             obj: id,
                             off: Term::bv_lit(0, 64),
-                        },
+                        }),
                     );
                 }
                 Inst::Load { ty, ptr, result } => {
-                    let (obj, off) = operand_to_ptr(ptr, &ssa)?;
+                    let pval = operand_to_ptrval(ptr, &ssa)?;
                     let w = int_width(ty)?;
                     let bytes = w.div_ceil(8) as u64;
-                    let obj_size = mem.objects.get(&obj).map(|o| o.size).ok_or_else(|| {
-                        LlvmError::Lowering {
-                            msg: format!("load from unknown object {obj}"),
+
+                    #[allow(clippy::too_many_arguments)]
+                    fn lower_load(
+                        pval: &PtrVal,
+                        func_name: &str,
+                        bname: &str,
+                        result: &str,
+                        bytes: u64,
+                        w: u32,
+                        running_pc: &[Formula],
+                        mem: &MemCtx,
+                        cur_mem: &HashMap<u64, (Term, Term)>,
+                        obligations: &mut Vec<Obligation>,
+                    ) -> LlvmResult<Term> {
+                        match pval {
+                            PtrVal::Base { obj, off } => {
+                                let obj_size =
+                                    mem.objects.get(obj).map(|o| o.size).ok_or_else(|| {
+                                        LlvmError::Lowering {
+                                            msg: format!("load from unknown object {obj}"),
+                                        }
+                                    })?;
+                                let (cur_m, cur_w) =
+                                    cur_mem.get(obj).cloned().ok_or_else(|| {
+                                        LlvmError::Lowering {
+                                            msg: format!("object {obj} has no memory state"),
+                                        }
+                                    })?;
+                                let label = obligation_label(func_name, bname, result, "Oob");
+                                if mutant!("M118", false, true) {
+                                    obligations.push(Obligation {
+                                        label,
+                                        kind: "Oob".to_string(),
+                                        hypotheses: running_pc.to_vec(),
+                                        goal: oob_goal(off, obj_size, bytes),
+                                    });
+                                }
+                                let label = obligation_label(func_name, bname, result, "Uninit");
+                                if mutant!("M119", false, true) {
+                                    obligations.push(Obligation {
+                                        label,
+                                        kind: "Uninit".to_string(),
+                                        hypotheses: running_pc.to_vec(),
+                                        goal: uninit_goal(&cur_w, off, bytes),
+                                    });
+                                }
+                                Ok(load_bytes(&cur_m, off, bytes, w))
+                            }
+                            PtrVal::Union {
+                                cond,
+                                true_ptr,
+                                false_ptr,
+                            } => {
+                                let mut true_pc = running_pc.to_vec();
+                                true_pc.push((**cond).clone());
+                                let val_true = lower_load(
+                                    true_ptr,
+                                    func_name,
+                                    bname,
+                                    result,
+                                    bytes,
+                                    w,
+                                    &true_pc,
+                                    mem,
+                                    cur_mem,
+                                    obligations,
+                                )?;
+
+                                let mut false_pc = running_pc.to_vec();
+                                false_pc.push(Formula::negate((**cond).clone()));
+                                let val_false = lower_load(
+                                    false_ptr,
+                                    func_name,
+                                    bname,
+                                    result,
+                                    bytes,
+                                    w,
+                                    &false_pc,
+                                    mem,
+                                    cur_mem,
+                                    obligations,
+                                )?;
+
+                                Ok(Term::Ite(
+                                    cond.clone(),
+                                    Box::new(val_true),
+                                    Box::new(val_false),
+                                ))
+                            }
                         }
-                    })?;
-                    let (cur_m, cur_w) =
-                        cur_mem
-                            .get(&obj)
-                            .cloned()
-                            .ok_or_else(|| LlvmError::Lowering {
-                                msg: format!("object {obj} has no memory state"),
-                            })?;
-                    let label = obligation_label(&func.name, bname, result, "Oob");
-                    // M118 drops the load bounds obligation entirely.
-                    if mutant!("M118", false, true) {
-                        obligations.push(Obligation {
-                            label,
-                            kind: "Oob".to_string(),
-                            hypotheses: running_pc.clone(),
-                            goal: oob_goal(&off, obj_size, bytes),
-                        });
                     }
-                    let label = obligation_label(&func.name, bname, result, "Uninit");
-                    // M119 drops the uninitialized-read obligation.
-                    if mutant!("M119", false, true) {
-                        obligations.push(Obligation {
-                            label,
-                            kind: "Uninit".to_string(),
-                            hypotheses: running_pc.clone(),
-                            goal: uninit_goal(&cur_w, &off, bytes),
-                        });
-                    }
-                    ssa.insert(result.clone(), Val::Bv(load_bytes(&cur_m, &off, bytes, w)));
+
+                    let loaded_val = lower_load(
+                        &pval,
+                        &func.name,
+                        bname,
+                        result,
+                        bytes,
+                        w,
+                        &running_pc,
+                        mem,
+                        &cur_mem,
+                        &mut obligations,
+                    )?;
+                    ssa.insert(result.clone(), Val::Bv(loaded_val));
                 }
                 Inst::Store { ty, val, ptr } => {
-                    let (obj, off) = operand_to_ptr(ptr, &ssa)?;
+                    let pval = operand_to_ptrval(ptr, &ssa)?;
                     let w = int_width(ty)?;
                     let bytes = w.div_ceil(8) as u64;
                     let vterm = operand_to_term(val, w, &ssa)?;
-                    let obj_size = mem.objects.get(&obj).map(|o| o.size).ok_or_else(|| {
-                        LlvmError::Lowering {
-                            msg: format!("store to unknown object {obj}"),
+
+                    #[allow(clippy::too_many_arguments)]
+                    fn lower_store(
+                        pval: &PtrVal,
+                        func_name: &str,
+                        bname: &str,
+                        bytes: u64,
+                        w: u32,
+                        vterm: &Term,
+                        path_cond: Formula,
+                        running_pc: &[Formula],
+                        mem: &MemCtx,
+                        cur_mem: &mut HashMap<u64, (Term, Term)>,
+                        obligations: &mut Vec<Obligation>,
+                    ) -> LlvmResult<()> {
+                        match pval {
+                            PtrVal::Base { obj, off } => {
+                                let obj_size =
+                                    mem.objects.get(obj).map(|o| o.size).ok_or_else(|| {
+                                        LlvmError::Lowering {
+                                            msg: format!("store to unknown object {obj}"),
+                                        }
+                                    })?;
+                                let (cur_m, cur_w) =
+                                    cur_mem.get(obj).cloned().ok_or_else(|| {
+                                        LlvmError::Lowering {
+                                            msg: format!("object {obj} has no memory state"),
+                                        }
+                                    })?;
+                                let label = obligation_label(func_name, bname, "store", "Oob");
+                                if mutant!("M118", false, true) {
+                                    obligations.push(Obligation {
+                                        label,
+                                        kind: "Oob".to_string(),
+                                        hypotheses: running_pc.to_vec(),
+                                        goal: oob_goal(off, obj_size, bytes),
+                                    });
+                                }
+                                let updated_m = store_bytes(&cur_m, off, vterm, bytes, w);
+                                let updated_w = store_written(&cur_w, off, bytes);
+
+                                let (final_m, final_w) = if path_cond == Formula::True {
+                                    (updated_m, updated_w)
+                                } else {
+                                    (
+                                        Term::Ite(
+                                            Box::new(path_cond.clone()),
+                                            Box::new(updated_m),
+                                            Box::new(cur_m),
+                                        ),
+                                        Term::Ite(
+                                            Box::new(path_cond),
+                                            Box::new(updated_w),
+                                            Box::new(cur_w),
+                                        ),
+                                    )
+                                };
+                                cur_mem.insert(*obj, (final_m, final_w));
+                                Ok(())
+                            }
+                            PtrVal::Union {
+                                cond,
+                                true_ptr,
+                                false_ptr,
+                            } => {
+                                let mut true_pc = running_pc.to_vec();
+                                true_pc.push((**cond).clone());
+                                let true_cond = if path_cond == Formula::True {
+                                    (**cond).clone()
+                                } else {
+                                    Formula::and(vec![path_cond.clone(), (**cond).clone()])
+                                };
+                                lower_store(
+                                    true_ptr,
+                                    func_name,
+                                    bname,
+                                    bytes,
+                                    w,
+                                    vterm,
+                                    true_cond,
+                                    &true_pc,
+                                    mem,
+                                    cur_mem,
+                                    obligations,
+                                )?;
+
+                                let not_cond = Formula::negate((**cond).clone());
+                                let mut false_pc = running_pc.to_vec();
+                                false_pc.push(not_cond.clone());
+                                let false_cond = if path_cond == Formula::True {
+                                    not_cond
+                                } else {
+                                    Formula::and(vec![path_cond, not_cond])
+                                };
+                                lower_store(
+                                    false_ptr,
+                                    func_name,
+                                    bname,
+                                    bytes,
+                                    w,
+                                    vterm,
+                                    false_cond,
+                                    &false_pc,
+                                    mem,
+                                    cur_mem,
+                                    obligations,
+                                )?;
+                                Ok(())
+                            }
                         }
-                    })?;
-                    let (cur_m, cur_w) =
-                        cur_mem
-                            .get(&obj)
-                            .cloned()
-                            .ok_or_else(|| LlvmError::Lowering {
-                                msg: format!("object {obj} has no memory state"),
-                            })?;
-                    let label = obligation_label(&func.name, bname, "store", "Oob");
-                    // M118 drops the store bounds obligation entirely.
-                    if mutant!("M118", false, true) {
-                        obligations.push(Obligation {
-                            label,
-                            kind: "Oob".to_string(),
-                            hypotheses: running_pc.clone(),
-                            goal: oob_goal(&off, obj_size, bytes),
-                        });
                     }
-                    let new_m = store_bytes(&cur_m, &off, &vterm, bytes, w);
-                    let new_w = store_written(&cur_w, &off, bytes);
-                    cur_mem.insert(obj, (new_m, new_w));
+
+                    lower_store(
+                        &pval,
+                        &func.name,
+                        bname,
+                        bytes,
+                        w,
+                        &vterm,
+                        Formula::True,
+                        &running_pc,
+                        mem,
+                        &mut cur_mem,
+                        &mut obligations,
+                    )?;
                 }
                 Inst::GetElementPtr {
                     inbounds,
@@ -1277,9 +1526,9 @@ fn lower_body(
                     indices,
                     result,
                 } => {
-                    let (obj, base_off) = operand_to_ptr(base, &ssa)?;
+                    let base_pval = operand_to_ptrval(base, &ssa)?;
                     let (delta, oobs) = gep_offset(ty, indices, module, &ssa)?;
-                    let new_off = bv_add64(&base_off, &delta);
+                    let new_pval = base_pval.add_offset(&delta);
                     // M120 drops the in-bounds gep obligation.
                     if mutant!("M120", false, *inbounds) {
                         for g in oobs {
@@ -1292,7 +1541,7 @@ fn lower_body(
                             });
                         }
                     }
-                    ssa.insert(result.clone(), Val::Ptr { obj, off: new_off });
+                    ssa.insert(result.clone(), Val::Ptr(new_pval));
                 }
                 Inst::Unsupported { .. } => {
                     // Rejected up front; unreachable here.

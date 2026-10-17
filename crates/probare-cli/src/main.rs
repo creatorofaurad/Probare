@@ -559,7 +559,7 @@ fn run_audit(args: &[String]) -> ExitCode {
         if !c_source_code.contains("<stdint.h>") {
             harness.push_str("#include <stdint.h>\n");
         }
-        harness.push_str("\n");
+        harness.push('\n');
         harness.push_str(&c_source_code);
         harness.push_str("\n\nint main(void) {\n");
         harness.push_str(&format!(

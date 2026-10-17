@@ -216,3 +216,45 @@ fn non_inbounds_gep_store_refuted_by_oob() {
         .collect();
     assert_eq!(kinds, vec!["Oob"], "only Oob refutes a non-inbounds gep");
 }
+
+#[test]
+fn ptr_union_conditional_select_inbounds_proved() {
+    let src = "define i32 @f(i1 %c) {\n\
+  %a = alloca [4 x i32]\n\
+  %b = alloca [4 x i32]\n\
+  %pa = getelementptr [4 x i32], ptr %a, i64 0, i64 0\n\
+  %pb = getelementptr [4 x i32], ptr %b, i64 0, i64 0\n\
+  store i32 10, ptr %pa\n\
+  store i32 20, ptr %pb\n\
+  %ptr = select i1 %c, ptr %pa, ptr %pb\n\
+  %val = load i32, ptr %ptr\n\
+  ret i32 %val\n\
+}\n";
+    let rep = verify(src);
+    assert_eq!(rep.outcome.code(), "proved", "report: {rep:#?}");
+}
+
+#[test]
+fn ptr_union_conditional_select_oob_refuted() {
+    let src = "define i32 @f(i1 %c) {\n\
+  %a = alloca [2 x i32]\n\
+  %b = alloca [8 x i32]\n\
+  %pa = getelementptr [2 x i32], ptr %a, i64 0, i64 4\n\
+  %pb = getelementptr [8 x i32], ptr %b, i64 0, i64 1\n\
+  %ptr = select i1 %c, ptr %pa, ptr %pb\n\
+  %val = load i32, ptr %ptr\n\
+  ret i32 %val\n\
+}\n";
+    let rep = verify(src);
+    assert_eq!(rep.outcome.code(), "refuted", "report: {rep:#?}");
+    let kinds: Vec<&str> = rep.functions[0]
+        .obligations
+        .iter()
+        .filter(|o| !o.outcome.is_proved())
+        .map(|o| o.kind.as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"Oob"),
+        "Oob must be refuted on the out-of-bounds branch"
+    );
+}
