@@ -3,6 +3,8 @@
 use std::fs;
 use std::process::ExitCode;
 
+mod ui;
+
 use probare_cli::exit;
 use probare_cli::{report_to_data, verify_source, PipelineConfig};
 
@@ -336,13 +338,34 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
         }
     };
 
+    let start_time = std::time::Instant::now();
+
+    let sp = if format == OutputFormat::Text {
+        ui::print_banner();
+        let spinner = ui::create_spinner(&format!("Analyzing {}...", path_str));
+        spinner.set_message("Unrolling loops & constructing SSA path obligations...");
+        Some(spinner)
+    } else {
+        None
+    };
+
+    if let Some(ref s) = sp {
+        let solver_label = solver.as_deref().unwrap_or("dual");
+        s.set_message(format!("Routing SMT obligations to {} backend...", solver_label));
+    }
+
     let report = probare_llvm::verify_module_with_solver(&source, unwind_bound, solver.as_deref());
+    let elapsed = start_time.elapsed();
+
+    if let Some(s) = sp {
+        s.finish_and_clear();
+    }
 
     match format {
         OutputFormat::Json => {
             println!("{}", llvm_report_json(&report));
         }
-        OutputFormat::Text | OutputFormat::Sarif => {
+        OutputFormat::Sarif => {
             println!("{}: {}", report.outcome.code(), path_str);
             if let probare_verdict::Outcome::Unsupported { construct, .. } = &report.outcome {
                 eprintln!("  [DIAGNOSTIC] Unsupported construct: '{construct}'");
@@ -366,6 +389,50 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
             if !report.functions.is_empty() || report.outcome.is_proved() {
                 println!("  replay_engine: {}", report.replay_engine);
             }
+        }
+        OutputFormat::Text => {
+            let mut first_counterexample: Option<String> = None;
+
+            for f in &report.functions {
+                let mut ob_views = Vec::new();
+                for ob in &f.obligations {
+                    let consensus = format!(
+                        "{} | {} | replay({})",
+                        ob.z3_answer, ob.cvc5_answer, ob.replay_result
+                    );
+                    ob_views.push(ui::ObligationView {
+                        label: ob.label.clone(),
+                        kind: ob.kind.clone(),
+                        outcome_code: ob.outcome.code().to_string(),
+                        consensus,
+                    });
+
+                    if first_counterexample.is_none() {
+                        if let Some(m) = &ob.model {
+                            let parts: Vec<String> = m
+                                .bindings
+                                .iter()
+                                .map(|(k, v)| match v {
+                                    probare_driver::ModelValue::BitVec { value, .. } => {
+                                        format!("{k} = {value}")
+                                    }
+                                    probare_driver::ModelValue::Bool(b) => format!("{k} = {b}"),
+                                    _ => format!("{k} = {v:?}"),
+                                })
+                                .collect();
+                            first_counterexample = Some(parts.join(", "));
+                        }
+                    }
+                }
+
+                ui::print_results_table(&f.name, &ob_views);
+            }
+
+            ui::print_verdict(
+                report.outcome.code(),
+                elapsed.as_millis() as u64,
+                first_counterexample.as_deref(),
+            );
         }
     }
 

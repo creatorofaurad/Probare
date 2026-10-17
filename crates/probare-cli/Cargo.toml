@@ -28,6 +28,9 @@ probare-evidence = { path = "../probare-evidence" }
 probare-assume = { path = "../probare-assume" }
 probare-llvm = { path = "../probare-llvm" }
 probare-solver = { path = "../probare-solver" }
+indicatif = "0.17"
+console = "0.15"
+comfy-table = "=7.1.0"
 
 [lib]
 name = "probare_cli"
