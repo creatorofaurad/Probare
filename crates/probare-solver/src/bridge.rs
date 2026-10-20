@@ -124,7 +124,7 @@ impl ProbareSmtEmitter {
             Term::Var(name, sort) => {
                 self.declared_vars.entry(name.clone()).or_insert_with(|| sort.clone());
             }
-            Term::BoolLit(_) | Term::BitVecLit(_, _) => {}
+            Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) => {}
             Term::BVAdd(a, b)
             | Term::BVSub(a, b)
             | Term::BVMul(a, b)
@@ -174,7 +174,7 @@ impl ProbareSmtEmitter {
 
     pub fn emit_term(&mut self, term: &Term) -> String {
         let h = Self::hash_term(term);
-        let is_leaf = matches!(term, Term::Var(_, _) | Term::BoolLit(_) | Term::BitVecLit(_, _));
+        let is_leaf = matches!(term, Term::Var(_, _) | Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _));
 
         if !is_leaf {
             if let Some(existing_binding) = self.let_bindings.get(&h) {
@@ -202,6 +202,7 @@ impl ProbareSmtEmitter {
             Term::BoolLit(true) => "true".to_string(),
             Term::BoolLit(false) => "false".to_string(),
             Term::BitVecLit(v, w) => format!("(_ bv{} {})", v, w),
+            Term::BigBitVecLit(bv, w) => bv.to_smt_hex(*w),
 
             Term::BVAdd(a, b) => {
                 let sa = self.emit_term(a);

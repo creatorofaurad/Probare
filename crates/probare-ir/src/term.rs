@@ -12,6 +12,8 @@ pub enum Term {
     BoolLit(bool),
     /// Bit-vector constant with exact bit width (value masked to width).
     BitVecLit(u128, u32),
+    /// Arbitrary wide bit-vector literal up to 1026 bits.
+    BigBitVecLit(crate::bigint::BigBv, u32),
 
     /// Bit-vector addition `bvadd`.
     BVAdd(Box<Term>, Box<Term>),
@@ -80,12 +82,19 @@ impl Term {
         Term::BitVecLit(val & mask, width)
     }
 
+    /// Constructs an arbitrary wide bit-vector literal up to 1026 bits.
+    pub fn big_bv_lit(bv: crate::bigint::BigBv, width: u32) -> Self {
+        let mut b = bv;
+        b.mask_to_width(width);
+        Term::BigBitVecLit(b, width)
+    }
+
     /// Returns the sort of the term if easily determined without context.
     pub fn sort(&self) -> Option<Sort> {
         match self {
             Term::Var(_, sort) => Some(sort.clone()),
             Term::BoolLit(_) => Some(Sort::Bool),
-            Term::BitVecLit(_, w) => Some(Sort::BitVec(*w)),
+            Term::BitVecLit(_, w) | Term::BigBitVecLit(_, w) => Some(Sort::BitVec(*w)),
             Term::BVAdd(a, _)
             | Term::BVSub(a, _)
             | Term::BVMul(a, _)
@@ -131,7 +140,7 @@ impl Term {
             Term::Var(name, _) => {
                 set.insert(name.clone());
             }
-            Term::BoolLit(_) | Term::BitVecLit(_, _) => {}
+            Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) => {}
             Term::BVAdd(a, b)
             | Term::BVSub(a, b)
             | Term::BVMul(a, b)
@@ -180,7 +189,7 @@ impl Term {
                     self.clone()
                 }
             }
-            Term::BoolLit(_) | Term::BitVecLit(_, _) => self.clone(),
+            Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) => self.clone(),
             Term::BVAdd(a, b) => Term::BVAdd(
                 Box::new(a.substitute(target_var, replacement)),
                 Box::new(b.substitute(target_var, replacement)),

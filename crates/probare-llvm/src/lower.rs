@@ -259,11 +259,7 @@ fn topo_order(cfg: &Cfg, entry: &str) -> LlvmResult<Vec<String>> {
 /// The bit width of a supported integer type, or an error.
 fn int_width(ty: &Type) -> LlvmResult<u32> {
     match ty {
-        Type::Int(w) if matches!(w, 1 | 8 | 16 | 32 | 64) => Ok(*w),
-        Type::Int(w) => Err(LlvmError::Unsupported {
-            construct: format!("i{w}"),
-            line: 0,
-        }),
+        Type::Int(w) if *w >= 1 && *w <= 1026 => Ok(*w),
         other => Err(LlvmError::Unsupported {
             construct: other.unsupported_name(),
             line: 0,
@@ -299,6 +295,12 @@ fn operand_to_term(op: &Operand, width: u32, ssa: &HashMap<String, Val>) -> Llvm
             }
         }
         Operand::ConstInt(v) => Ok(Term::bv_lit(to_twos_complement(*v, width), width)),
+        Operand::ConstBigInt(s) => {
+            let bv = probare_ir::BigBv::parse_str(s, width).map_err(|e| LlvmError::Lowering {
+                msg: format!("failed to parse big integer '{s}': {e}"),
+            })?;
+            Ok(Term::big_bv_lit(bv, width))
+        }
         Operand::ConstBool(b) => Ok(Term::bv_lit(if *b { 1 } else { 0 }, width)),
         Operand::ConstNull => Ok(Term::bv_lit(0, width)),
         other => Err(LlvmError::Unsupported {
@@ -652,6 +654,25 @@ fn lower_inst(
                 BinOp::And => Term::BVAnd(Box::new(lt.clone()), Box::new(rt.clone())),
                 BinOp::Or => Term::BVOr(Box::new(lt.clone()), Box::new(rt.clone())),
                 BinOp::Xor => Term::BVXor(Box::new(lt.clone()), Box::new(rt.clone())),
+                BinOp::UAddSat => {
+                    let max = if w <= 128 {
+                        Term::bv_lit(if w >= 128 { u128::MAX } else { (1u128 << w) - 1 }, w)
+                    } else {
+                        let mut bv = probare_ir::BigBv::zero();
+                        bv.limbs = vec![u64::MAX; (w as usize).div_ceil(64)];
+                        bv.mask_to_width(w);
+                        Term::big_bv_lit(bv, w)
+                    };
+                    let sum = Term::BVAdd(Box::new(lt.clone()), Box::new(rt.clone()));
+                    let no_overflow = Formula::BvULt(Box::new(lt.clone()), Box::new(Term::BVSub(Box::new(max.clone()), Box::new(rt.clone()))));
+                    Term::Ite(Box::new(no_overflow), Box::new(sum), Box::new(max))
+                }
+                BinOp::USubSat => {
+                    let zero = Term::bv_lit(0, w);
+                    let diff = Term::BVSub(Box::new(lt.clone()), Box::new(rt.clone()));
+                    let no_underflow = Formula::BvUGe(Box::new(lt.clone()), Box::new(rt.clone()));
+                    Term::Ite(Box::new(no_underflow), Box::new(diff), Box::new(zero))
+                }
             };
 
             // Definedness obligations.
@@ -751,7 +772,7 @@ fn lower_inst(
                     "ShiftRange",
                     probare_ir::c_ashr(lt.clone(), rt.clone(), w),
                 ),
-                BinOp::And | BinOp::Or | BinOp::Xor => {}
+                BinOp::And | BinOp::Or | BinOp::Xor | BinOp::UAddSat | BinOp::USubSat => {}
             }
 
             Val::Bv(result)

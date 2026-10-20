@@ -60,6 +60,7 @@ pub fn eval_term(term: &Term, env: &HashMap<String, ModelValue>) -> Result<Model
             .ok_or_else(|| EvalError::UnboundVariable(name.clone())),
         Term::BoolLit(b) => Ok(ModelValue::Bool(*b)),
         Term::BitVecLit(v, w) => Ok(ModelValue::BitVec(*v, *w)),
+        Term::BigBitVecLit(bv, w) => Ok(ModelValue::BitVec(bv.as_u64() as u128, *w)),
 
         Term::BVAdd(a, b) => {
             let (va, wa) = eval_term(a, env)?.as_bv()?;

@@ -18,7 +18,7 @@ pub fn collect_term_vars(t: &Term, vars: &mut BTreeMap<String, Sort>) {
         Term::Var(name, sort) => {
             vars.insert(name.clone(), sort.clone());
         }
-        Term::BoolLit(_) | Term::BitVecLit(_, _) => {}
+        Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) => {}
         Term::BVAdd(a, b)
         | Term::BVSub(a, b)
         | Term::BVMul(a, b)
@@ -147,7 +147,7 @@ fn collect_select_indices_term(t: &Term, target_arr: &str, indices: &mut BTreeSe
             collect_select_indices_term(a, target_arr, indices);
             collect_select_indices_term(b, target_arr, indices);
         }
-        Term::Var(..) | Term::BoolLit(..) | Term::BitVecLit(..) => {}
+        Term::Var(..) | Term::BoolLit(..) | Term::BitVecLit(..) | Term::BigBitVecLit(..) => {}
     }
 }
 

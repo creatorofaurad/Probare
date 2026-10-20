@@ -66,6 +66,9 @@ pub fn emit_term(term: &Term) -> String {
             let width = mutant!("M108", w + 1, *w);
             format!("(_ bv{v} {width})")
         }
+        Term::BigBitVecLit(bv, w) => {
+            bv.to_smt_hex(*w)
+        }
 
         Term::BVAdd(a, b) => {
             if mutant!("M49", true, false) {
@@ -215,7 +218,7 @@ fn collect_term_vars(term: &Term, vars: &mut BTreeMap<String, Sort>) {
         Term::Var(name, sort) => {
             vars.insert(name.clone(), sort.clone());
         }
-        Term::BoolLit(_) | Term::BitVecLit(_, _) => {}
+        Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) => {}
         Term::BVAdd(a, b)
         | Term::BVSub(a, b)
         | Term::BVMul(a, b)

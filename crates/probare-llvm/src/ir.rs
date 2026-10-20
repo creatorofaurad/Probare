@@ -38,11 +38,11 @@ impl Type {
         }
     }
 
-    /// Whether the lowering supports this type (T5 subset).
+    /// Whether the lowering supports this type (T5 subset + arbitrary bitvectors up to 1026 bits).
     pub fn is_supported(&self) -> bool {
         match self {
             Type::Void | Type::Array(_, _) | Type::Ptr => true,
-            Type::Int(w) => matches!(w, 1 | 8 | 16 | 32 | 64),
+            Type::Int(w) => *w >= 1 && *w <= 1026,
             Type::Float(_) | Type::Vector(_, _) | Type::Label | Type::Metadata | Type::Other(_) => {
                 false
             }
@@ -96,6 +96,8 @@ pub enum Operand {
     /// (e.g. `-1`, `1000`, `-2147483648`). The bit width is determined from
     /// the surrounding instruction type during lowering.
     ConstInt(i128),
+    /// Arbitrary wide integer constant literal string (supports up to 1026 bits, decimal or hex).
+    ConstBigInt(String),
     /// `true` / `false`.
     ConstBool(bool),
     /// `null`.
@@ -189,6 +191,10 @@ pub enum BinOp {
     Or,
     /// Bitwise xor.
     Xor,
+    /// Unsigned saturating add.
+    UAddSat,
+    /// Unsigned saturating sub.
+    USubSat,
 }
 
 impl BinOp {

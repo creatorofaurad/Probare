@@ -368,6 +368,9 @@ fn parse_operand(c: &mut Cursor) -> LlvmResult<Operand> {
     if let Ok(v) = parse_int_literal(&t) {
         return Ok(Operand::ConstInt(v));
     }
+    if is_wide_int_literal(&t) {
+        return Ok(Operand::ConstBigInt(t));
+    }
     if t.contains('.')
         || t.contains('e')
         || t.contains('E')
@@ -385,6 +388,15 @@ fn parse_int_literal(s: &str) -> Result<i128, ()> {
         return i128::from_str_radix(hex, 16).map_err(|_| ());
     }
     s.parse::<i128>().map_err(|_| ())
+}
+
+fn is_wide_int_literal(s: &str) -> bool {
+    let clean = s.strip_prefix('-').unwrap_or(s);
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+    } else {
+        !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit())
+    }
 }
 
 /// Parses a parameter list entry: `<type> [attrs...] %name`.
@@ -812,7 +824,7 @@ fn parse_select(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
 fn parse_cast(c: &mut Cursor, op: &str, result: Option<String>) -> LlvmResult<Inst> {
     let result = result.ok_or_else(|| c.err(format!("'{op}' requires a result")))?;
     while let Some(t) = c.peek() {
-        if matches!(t, "nuw" | "nsw") {
+        if matches!(t, "nuw" | "nsw" | "nneg") {
             c.next();
         } else {
             break;
@@ -922,6 +934,26 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         };
         return Ok(Inst::MinMax {
             pred,
+            ty: args[0].1.clone(),
+            lhs: args[0].0.clone(),
+            rhs: args[1].0.clone(),
+            result: res_name,
+        });
+    }
+    if callee.starts_with("llvm.uadd.sat.") || callee.starts_with("llvm.usub.sat.") {
+        let res_name = result.ok_or_else(|| c.err(format!("intrinsic '@{callee}' requires a result")))?;
+        if args.len() != 2 {
+            return Err(c.err(format!("intrinsic '@{callee}' expects 2 arguments")));
+        }
+        let op = if callee.starts_with("llvm.uadd.sat.") {
+            BinOp::UAddSat
+        } else {
+            BinOp::USubSat
+        };
+        return Ok(Inst::BinOp {
+            op,
+            nsw: false,
+            nuw: false,
             ty: args[0].1.clone(),
             lhs: args[0].0.clone(),
             rhs: args[1].0.clone(),
