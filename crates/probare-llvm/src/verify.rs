@@ -109,8 +109,8 @@ fn solve_obligation(
             .unwrap();
 
         let (bin_name, args): (&str, &[&str]) = match chosen_solver {
-            "bitwuzla" => ("bitwuzla", &["--lang=smt2"]),
-            "cvc5" => ("cvc5", &["--lang=smt2"]),
+            "bitwuzla" => ("bitwuzla", &["--lang=smt2", "--produce-models"]),
+            "cvc5" => ("cvc5", &["--lang=smt2", "--produce-models"]),
             _ => ("z3", &["-in", "-smt2"]),
         };
 
@@ -330,6 +330,7 @@ pub fn verify_module_with_options(
     let module = match parse_module(source) {
         Ok(m) => m,
         Err(e) => {
+            eprintln!("  [DIAGNOSTIC] LLVM parse error: {e}");
             return LlvmVerificationReport {
                 functions: Vec::new(),
                 outcome: error_to_outcome(&e),

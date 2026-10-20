@@ -867,9 +867,34 @@ fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
                 escape_json(&ob.cvc5_answer)
             ));
             out.push_str(&format!(
-                "          \"replay_result\": \"{}\"\n",
+                "          \"replay_result\": \"{}\"",
                 escape_json(&ob.replay_result)
             ));
+            if let Some(ref model) = ob.model {
+                out.push_str(",\n          \"model\": {\n");
+                let mut first = true;
+                for (var, val) in &model.bindings {
+                    if !first {
+                        out.push_str(",\n");
+                    }
+                    first = false;
+                    let val_str = match val {
+                        probare_driver::ModelValue::BitVec { value, width } => {
+                            format!("\"#x{:0width$x}\"", value, width = ((*width + 3) / 4) as usize)
+                        }
+                        probare_driver::ModelValue::Bool(b) => b.to_string(),
+                        _ => "\"unknown\"".to_string(),
+                    };
+                    out.push_str(&format!(
+                        "            \"{}\": {}",
+                        escape_json(var),
+                        val_str
+                    ));
+                }
+                out.push_str("\n          }\n");
+            } else {
+                out.push('\n');
+            }
             out.push_str("        }");
             if j + 1 < f.obligations.len() {
                 out.push(',');

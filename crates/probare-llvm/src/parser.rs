@@ -189,16 +189,18 @@ impl Cursor {
                             | "align"
                     ) =>
                 {
-                    self.next(); // consume the keyword
+                    let kw = self.next().unwrap(); // consume the keyword
 
                     // Some attributes are followed by a numeric argument (e.g., align 4)
-                    if let Some(next_tok) = self.peek() {
-                        if next_tok.chars().all(|c| c.is_ascii_digit())
-                            || (next_tok.starts_with('-')
-                                && next_tok.len() > 1
-                                && next_tok[1..].chars().all(|c| c.is_ascii_digit()))
-                        {
-                            self.next();
+                    if kw == "align" {
+                        if let Some(next_tok) = self.peek() {
+                            if next_tok.chars().all(|c| c.is_ascii_digit())
+                                || (next_tok.starts_with('-')
+                                    && next_tok.len() > 1
+                                    && next_tok[1..].chars().all(|c| c.is_ascii_digit()))
+                            {
+                                self.next();
+                            }
                         }
                     }
                 }
@@ -866,9 +868,11 @@ fn parse_phi(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
 }
 
 fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
-    // `call <ret> @name(args)` — result is None for void calls.
+    // `call [ret-attrs] <ret> @name(args)` — result is None for void calls.
+    c.skip_attributes()?;
     let t = c.next().ok_or_else(|| c.err("expected call return type"))?;
     let ret_ty = parse_type_token(&t, c);
+    c.skip_attributes()?;
     // `call void @llvm.assume(i1 %c)` and `call void @llvm.trap()`.
     let name_tok = c.next().ok_or_else(|| c.err("expected callee"))?;
     let callee = name_tok
