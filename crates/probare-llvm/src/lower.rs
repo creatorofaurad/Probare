@@ -260,6 +260,7 @@ fn topo_order(cfg: &Cfg, entry: &str) -> LlvmResult<Vec<String>> {
 fn int_width(ty: &Type) -> LlvmResult<u32> {
     match ty {
         Type::Int(w) if *w >= 1 && *w <= 1026 => Ok(*w),
+        Type::Float(w) => Ok(*w),
         other => Err(LlvmError::Unsupported {
             construct: other.unsupported_name(),
             line: 0,

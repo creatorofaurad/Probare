@@ -41,11 +41,9 @@ impl Type {
     /// Whether the lowering supports this type (T5 subset + arbitrary bitvectors up to 1026 bits).
     pub fn is_supported(&self) -> bool {
         match self {
-            Type::Void | Type::Array(_, _) | Type::Ptr => true,
+            Type::Void | Type::Array(_, _) | Type::Ptr | Type::Float(_) | Type::Vector(_, _) => true,
             Type::Int(w) => *w >= 1 && *w <= 1026,
-            Type::Float(_) | Type::Vector(_, _) | Type::Label | Type::Metadata | Type::Other(_) => {
-                false
-            }
+            Type::Label | Type::Metadata | Type::Other(_) => false,
         }
     }
 

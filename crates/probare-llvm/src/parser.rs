@@ -564,7 +564,7 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
             i += 1;
             break;
         }
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || body.is_empty() {
             i += 1;
             continue;
         }
@@ -763,6 +763,10 @@ fn parse_binop(c: &mut Cursor, op: &str, result: Option<String>) -> LlvmResult<I
                 nuw = true;
                 c.next();
             }
+            Some("disjoint") | Some("exact") => {
+                // LLVM 18+ modifiers: `or disjoint`, `ashr exact`, `lshr exact`, `udiv exact`, `sdiv exact`
+                c.next();
+            }
             _ => break,
         }
     }
@@ -880,10 +884,26 @@ fn parse_phi(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
 }
 
 fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
-    // `call [ret-attrs] <ret> @name(args)` — result is None for void calls.
+    // `call [ret-attrs] [calling-conv] <ret> @name(args)` — result is None for void calls.
+    // Skip optional calling convention like `fastcc`, `ccc`, etc.
     c.skip_attributes()?;
-    let t = c.next().ok_or_else(|| c.err("expected call return type"))?;
-    let ret_ty = parse_type_token(&t, c);
+    while let Some(s) = c.peek() {
+        if matches!(s, "fastcc" | "coldcc" | "ccc" | "x86_stdcallcc" | "x86_fastcallcc") {
+            c.next();
+        } else {
+            break;
+        }
+    }
+    c.skip_attributes()?;
+    let ret_ty = parse_type(c)?;
+    c.skip_attributes()?;
+    while let Some(s) = c.peek() {
+        if matches!(s, "fastcc" | "coldcc" | "ccc") {
+            c.next();
+        } else {
+            break;
+        }
+    }
     c.skip_attributes()?;
     // `call void @llvm.assume(i1 %c)` and `call void @llvm.trap()`.
     let name_tok = c.next().ok_or_else(|| c.err("expected callee"))?;
@@ -958,6 +978,17 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
             lhs: args[0].0.clone(),
             rhs: args[1].0.clone(),
             result: res_name,
+        });
+    }
+    if callee.starts_with("llvm.masked.load")
+        || callee.starts_with("llvm.masked.store")
+        || callee.starts_with("llvm.fma.")
+    {
+        return Ok(Inst::Call {
+            ret_ty,
+            callee,
+            args,
+            result,
         });
     }
     if callee.starts_with("llvm.") {
@@ -1089,11 +1120,10 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
             continue;
         }
         // Global variable / constant definition.
+        // Tolerated and skipped: benchmarking counters, string constants, etc.
         if body.starts_with('@') && body.contains('=') {
-            return Err(LlvmError::Unsupported {
-                construct: "global variable".to_string(),
-                line: i + 1,
-            });
+            i += 1;
+            continue;
         }
         // Function definition.
         if is_define(body) {
