@@ -1,0 +1,48 @@
+name: Physical AVX-512 Benchmark (Bare Metal)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'benchmarks/bench_dense.c'
+      - '.github/workflows/bench_avx512.yml'
+
+jobs:
+  bench-avx512:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Hardware Silicon & SIMD Vector Flags
+        run: |
+          echo "=== CPU Hardware Inspection ==="
+          lscpu | grep -E "Model name|Flags|Architecture|CPU\(s\):|Thread|Core"
+          echo -e "\n=== Checking for AVX-512 Support ==="
+          if grep -q "avx512f" /proc/cpuinfo; then
+            echo "[SUCCESS] Host CPU provides native hardware AVX-512!"
+            grep -o -E "avx512[a-z0-9_]*" /proc/cpuinfo | sort -u | tr '\n' ' '
+            echo ""
+          else
+            echo "[FAIL] Host CPU lacks AVX-512F."
+            exit 1
+          fi
+
+      - name: Compile Real Hardware AVX-512 Benchmark
+        run: |
+          clang -O3 -march=icelake-server -mprefer-vector-width=512 -ffast-math \
+            benchmarks/bench_dense.c -o bench_dense
+          
+          echo "=== Disassembling evex_dense (Confirming 512-bit ZMM / EVEX Bytecode) ==="
+          objdump -d --no-show-raw-insn bench_dense | grep -A 25 "<evex_dense>:"
+
+      - name: Run Cycle-Accurate Benchmark (Pinned to Core 1)
+        run: |
+          echo "=== Running Hardware Benchmark (100,000 iterations per kernel) ==="
+          taskset -c 1 ./bench_dense | tee bench_results.txt
+
+      - name: Upload Benchmark Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: avx512-benchmark-results
+          path: bench_results.txt
