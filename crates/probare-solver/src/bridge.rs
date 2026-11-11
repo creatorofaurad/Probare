@@ -165,6 +165,11 @@ impl ProbareSmtEmitter {
                 self.count_terms(a);
                 self.count_terms(b);
             }
+            Term::Fma(a, b, c) => {
+                self.count_terms(a);
+                self.count_terms(b);
+                self.count_terms(c);
+            }
         }
     }
 
@@ -313,6 +318,12 @@ impl ProbareSmtEmitter {
                 let sa = self.emit_term(a);
                 let sb = self.emit_term(b);
                 format!("(ite {} {} {})", sc, sa, sb)
+            }
+            Term::Fma(a, b, c) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                let sc = self.emit_term(c);
+                format!("(fp.fma roundNearestEven {} {} {})", sa, sb, sc)
             }
         }
     }

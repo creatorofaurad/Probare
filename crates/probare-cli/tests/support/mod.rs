@@ -44,7 +44,7 @@ pub fn collect_term_vars(t: &Term, vars: &mut BTreeMap<String, Sort>) {
         | Term::Extract(_, _, a) => {
             collect_term_vars(a, vars);
         }
-        Term::Store(a, b, c) => {
+        Term::Store(a, b, c) | Term::Fma(a, b, c) => {
             collect_term_vars(a, vars);
             collect_term_vars(b, vars);
             collect_term_vars(c, vars);
@@ -113,7 +113,7 @@ fn collect_select_indices_term(t: &Term, target_arr: &str, indices: &mut BTreeSe
             collect_select_indices_term(arr, target_arr, indices);
             collect_select_indices_term(idx, target_arr, indices);
         }
-        Term::Store(arr, idx, val) => {
+        Term::Store(arr, idx, val) | Term::Fma(arr, idx, val) => {
             collect_select_indices_term(arr, target_arr, indices);
             collect_select_indices_term(idx, target_arr, indices);
             collect_select_indices_term(val, target_arr, indices);

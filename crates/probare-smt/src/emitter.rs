@@ -129,6 +129,7 @@ pub fn emit_term(term: &Term) -> String {
             emit_term(a),
             emit_term(b)
         ),
+        Term::Fma(a, b, c) => crate::fp_emitter::emit_fp_fma_round_nearest(a, b, c),
     }
 }
 
@@ -244,7 +245,7 @@ fn collect_term_vars(term: &Term, vars: &mut BTreeMap<String, Sort>) {
         | Term::Extract(_, _, a) => {
             collect_term_vars(a, vars);
         }
-        Term::Store(a, b, c) => {
+        Term::Store(a, b, c) | Term::Fma(a, b, c) => {
             collect_term_vars(a, vars);
             collect_term_vars(b, vars);
             collect_term_vars(c, vars);
@@ -369,17 +370,78 @@ fn term_has_quantifiers(term: &Term) -> bool {
     }
 }
 
+fn term_has_fp(term: &Term) -> bool {
+    match term {
+        Term::Fma(_, _, _) => true,
+        Term::BVAdd(a, b)
+        | Term::BVSub(a, b)
+        | Term::BVMul(a, b)
+        | Term::BVUDiv(a, b)
+        | Term::BVSDiv(a, b)
+        | Term::BVURem(a, b)
+        | Term::BVSRem(a, b)
+        | Term::BVAnd(a, b)
+        | Term::BVOr(a, b)
+        | Term::BVXor(a, b)
+        | Term::BVShl(a, b)
+        | Term::BVLshr(a, b)
+        | Term::BVAshr(a, b)
+        | Term::Select(a, b)
+        | Term::BVConcat(a, b) => term_has_fp(a) || term_has_fp(b),
+        Term::BVNeg(a)
+        | Term::BVNot(a)
+        | Term::ZeroExtend(_, a)
+        | Term::SignExtend(_, a)
+        | Term::Extract(_, _, a) => term_has_fp(a),
+        Term::Store(a, b, c) => term_has_fp(a) || term_has_fp(b) || term_has_fp(c),
+        Term::Ite(c, a, b) => formula_has_fp(c) || term_has_fp(a) || term_has_fp(b),
+        _ => false,
+    }
+}
+
+fn formula_has_fp(formula: &Formula) -> bool {
+    match formula {
+        Formula::Not(p) => formula_has_fp(p),
+        Formula::And(list) | Formula::Or(list) => list.iter().any(formula_has_fp),
+        Formula::Implies(a, b) | Formula::Iff(a, b) => {
+            formula_has_fp(a) || formula_has_fp(b)
+        }
+        Formula::Eq(a, b)
+        | Formula::BvULt(a, b)
+        | Formula::BvULe(a, b)
+        | Formula::BvUGt(a, b)
+        | Formula::BvUGe(a, b)
+        | Formula::BvSLt(a, b)
+        | Formula::BvSLe(a, b)
+        | Formula::BvSGt(a, b)
+        | Formula::BvSGe(a, b) => term_has_fp(a) || term_has_fp(b),
+        Formula::Forall { body, .. } | Formula::Exists { body, .. } => {
+            formula_has_fp(body)
+        }
+        _ => false,
+    }
+}
+
 /// Detects the minimal appropriate SMT-LIB logic name for given formulas.
 pub fn detect_logic(hypotheses: &[Formula], goal: &Formula) -> &'static str {
     let has_arrays = hypotheses.iter().any(formula_has_arrays) || formula_has_arrays(goal);
     let has_quantifiers =
         hypotheses.iter().any(formula_has_quantifiers) || formula_has_quantifiers(goal);
+    let has_fp = hypotheses.iter().any(formula_has_fp) || formula_has_fp(goal);
 
-    match (has_quantifiers, has_arrays) {
-        (true, true) => "ABV",
-        (true, false) => "BV",
-        (false, true) => "QF_ABV",
-        (false, false) => "QF_BV",
+    if has_fp {
+        if has_arrays {
+            "QF_FPABV"
+        } else {
+            "QF_FPBV"
+        }
+    } else {
+        match (has_quantifiers, has_arrays) {
+            (true, true) => "ABV",
+            (true, false) => "BV",
+            (false, true) => "QF_ABV",
+            (false, false) => "QF_BV",
+        }
     }
 }
 

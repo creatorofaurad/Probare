@@ -64,6 +64,9 @@ pub enum Term {
 
     /// If-then-else term `ite(cond, then, else)`.
     Ite(Box<Formula>, Box<Term>, Box<Term>),
+
+    /// Floating-point Fused Multiply-Add `(fp.fma roundNearestEven a b c)`.
+    Fma(Box<Term>, Box<Term>, Box<Term>),
 }
 
 impl Term {
@@ -126,6 +129,7 @@ impl Term {
                 Some(Sort::BitVec(wa + wb))
             }
             Term::Ite(_, a, _) => a.sort(),
+            Term::Fma(a, _, _) => a.sort(),
         }
     }
 
@@ -166,7 +170,7 @@ impl Term {
             | Term::Extract(_, _, a) => {
                 a.free_vars(set);
             }
-            Term::Store(a, b, c) => {
+            Term::Store(a, b, c) | Term::Fma(a, b, c) => {
                 a.free_vars(set);
                 b.free_vars(set);
                 c.free_vars(set);
@@ -270,6 +274,11 @@ impl Term {
                 Box::new(c.substitute(target_var, replacement)),
                 Box::new(a.substitute(target_var, replacement)),
                 Box::new(b.substitute(target_var, replacement)),
+            ),
+            Term::Fma(a, b, c) => Term::Fma(
+                Box::new(a.substitute(target_var, replacement)),
+                Box::new(b.substitute(target_var, replacement)),
+                Box::new(c.substitute(target_var, replacement)),
             ),
         }
     }

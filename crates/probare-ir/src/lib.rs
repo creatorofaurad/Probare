@@ -7,6 +7,7 @@ pub mod bigint;
 pub mod c_path;
 pub mod eval;
 pub mod formula;
+pub mod memory;
 pub mod predicates;
 pub mod sort;
 pub mod term;

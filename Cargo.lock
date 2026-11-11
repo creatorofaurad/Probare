@@ -493,9 +493,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "probare-evex"
+version = "0.1.0"
+dependencies = [
+ "probare-core",
+ "probare-ir",
+ "probare-smt",
+ "probare-solver",
+ "tokio",
+]
+
+[[package]]
 name = "probare-evidence"
 version = "0.0.0"
 dependencies = [
+ "ed25519-dalek",
+ "hex",
  "probare-core",
  "probare-report",
  "probare-verdict",
@@ -522,6 +535,7 @@ version = "0.0.0"
 dependencies = [
  "probare-core",
  "probare-driver",
+ "probare-evex",
  "probare-ir",
  "probare-smt",
  "probare-solver",

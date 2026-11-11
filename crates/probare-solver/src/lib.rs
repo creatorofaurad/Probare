@@ -12,9 +12,17 @@ use tokio::time::timeout;
 
 pub mod bridge;
 pub mod chc_emitter;
+pub mod invariant_check;
+pub mod pantheon;
+pub mod proof_checker;
+pub mod spacer;
 
 pub use bridge::emit_probare_formula;
 pub use chc_emitter::{emit_chc, parse_invariant};
+pub use invariant_check::{verify_invariant, InvariantVerdict};
+pub use pantheon::{verify_with_pantheon, verify_with_pantheon_options, ConsensusVerdict, OmniResult, SolverId};
+pub use proof_checker::verify_drat_proof;
+pub use spacer::{synthesize_invariant, InductiveInvariant};
 
 // ============================================================================
 // PART 1: DATA STRUCTURES & SMT-LIB2 EMITTER WITH LET-BINDING COMPRESSION
@@ -29,6 +37,7 @@ pub enum Term {
     Ite(Box<Formula>, Box<Term>, Box<Term>),
     Select(Box<Term>, Box<Term>),           // Array, Index
     Store(Box<Term>, Box<Term>, Box<Term>), // Array, Index, Value
+    Fma(Box<Term>, Box<Term>, Box<Term>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -118,6 +127,11 @@ impl SmtEmitter {
                 self.count_terms(idx);
                 self.count_terms(val);
             }
+            Term::Fma(a, b, c) => {
+                self.count_terms(a);
+                self.count_terms(b);
+                self.count_terms(c);
+            }
         }
     }
 
@@ -191,6 +205,12 @@ impl SmtEmitter {
                 let s_i = self.emit_term(i);
                 let s_v = self.emit_term(v);
                 format!("(store {} {} {})", s_a, s_i, s_v)
+            }
+            Term::Fma(a, b, c) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                let sc = self.emit_term(c);
+                format!("(fp.fma roundNearestEven {} {} {})", sa, sb, sc)
             }
         }
     }
@@ -279,6 +299,7 @@ pub fn generate_smtlib2(formula: &Formula) -> String {
 pub enum SolverOutcome {
     Sat(String),
     Unsat,
+    UnsatWithProof(String),
     Unknown,
     Timeout,
 }
@@ -321,7 +342,11 @@ pub async fn run_solver(
             
             let trimmed = stdout_output.trim();
             if trimmed.contains("unsat") {
-                Ok(SolverOutcome::Unsat)
+                if trimmed.contains("proof") || trimmed.contains("define-fun") {
+                    Ok(SolverOutcome::UnsatWithProof(stdout_output))
+                } else {
+                    Ok(SolverOutcome::Unsat)
+                }
             } else if trimmed.contains("sat") {
                 Ok(SolverOutcome::Sat(stdout_output))
             } else {

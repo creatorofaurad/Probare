@@ -94,7 +94,7 @@ fn solve_obligation(
 
     if !is_dual {
         let chosen_solver = solver_choice_norm.as_deref().unwrap_or("z3");
-        
+
         let smt_query = if ob.hypotheses.is_empty() {
             probare_solver::emit_probare_formula(&probare_ir::Formula::Not(Box::new(ob.goal.clone())))
         } else {
@@ -108,6 +108,83 @@ fn solve_obligation(
             .build()
             .unwrap();
 
+        if chosen_solver == "pantheon" || chosen_solver == "omni" {
+            let omni_res = rt.block_on(async {
+                probare_solver::verify_with_pantheon(smt_query.as_bytes()).await
+            });
+
+            match omni_res.verdict {
+                probare_solver::ConsensusVerdict::Safe => {
+                    let ans_str = "pantheon(unsat)".to_string();
+                    let proved_outcome = combine_dual_solver(
+                        &probare_core::SolverResult::Unsat,
+                        &probare_core::SolverResult::Unsat,
+                        None,
+                        None,
+                    );
+                    return (proved_outcome, ans_str.clone(), ans_str, "not_applicable".to_string(), None);
+                }
+                probare_solver::ConsensusVerdict::Vulnerable => {
+                    // Refuted by the 7-solver pantheon. Run extraction pass to synthesize model.
+                    let (ans_str, model) = if is_available("bitwuzla") {
+                        let bz_res = rt.block_on(async {
+                            probare_solver::run_solver("bitwuzla", &["--lang=smt2", "--produce-models"], &smt_query, timeout).await
+                        });
+                        if let Ok(probare_solver::SolverOutcome::Sat(m_str)) = bz_res {
+                            let parsed = probare_solver::parse_model(&m_str);
+                            let mut m = Model::default();
+                            for (k, v) in parsed {
+                                if let Some(hex_str) = v.strip_prefix("#x") {
+                                    if let Ok(val) = i128::from_str_radix(hex_str, 16) {
+                                        let width = (hex_str.len() * 4) as u32;
+                                        m.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                                    }
+                                } else if let Some(bin_str) = v.strip_prefix("#b") {
+                                    if let Ok(val) = i128::from_str_radix(bin_str, 2) {
+                                        let width = bin_str.len() as u32;
+                                        m.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                                    }
+                                } else if v == "true" {
+                                    m.insert(k, probare_driver::ModelValue::Bool(true));
+                                } else if v == "false" {
+                                    m.insert(k, probare_driver::ModelValue::Bool(false));
+                                }
+                            }
+                            ("pantheon:bitwuzla(sat)".to_string(), Some(m))
+                        } else {
+                            (format!("pantheon(sat:0x{:02x})", omni_res.solver_matrix), None)
+                        }
+                    } else {
+                        (format!("pantheon(sat:0x{:02x})", omni_res.solver_matrix), None)
+                    };
+
+                    let is_confirmed = if let Some(ref m) = model {
+                        replay_confirms(&ob.hypotheses, &ob.goal, m)
+                    } else {
+                        false
+                    };
+                    let rep_res = if is_confirmed { "confirmed" } else { "not_reproduced" };
+                    return (
+                        Outcome::Refuted,
+                        ans_str.clone(),
+                        ans_str,
+                        rep_res.to_string(),
+                        model,
+                    );
+                }
+                probare_solver::ConsensusVerdict::Divergence => {
+                    let ans_str = format!("pantheon(divergence:0x{:02x})", omni_res.solver_matrix);
+                    return (
+                        Outcome::Unknown(probare_verdict::UnknownReason::SolverUnknown),
+                        ans_str.clone(),
+                        ans_str,
+                        "not_applicable".to_string(),
+                        None,
+                    );
+                }
+            }
+        }
+
         let (bin_name, args): (&str, &[&str]) = match chosen_solver {
             "bitwuzla" => ("bitwuzla", &["--lang=smt2", "--produce-models"]),
             "cvc5" => ("cvc5", &["--lang=smt2", "--produce-models"]),
@@ -119,7 +196,7 @@ fn solve_obligation(
         });
 
         match solver_outcome {
-            Ok(probare_solver::SolverOutcome::Unsat) => {
+            Ok(probare_solver::SolverOutcome::Unsat) | Ok(probare_solver::SolverOutcome::UnsatWithProof(_)) => {
                 let ans_str = format!("{}(unsat)", chosen_solver);
                 let proved_outcome = combine_dual_solver(
                     &probare_core::SolverResult::Unsat,

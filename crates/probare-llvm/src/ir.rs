@@ -469,6 +469,8 @@ pub struct Function {
     pub params: Vec<(String, Type)>,
     /// Basic blocks in source order.
     pub blocks: Vec<Block>,
+    /// Preconditions (e.g. from `__probare_requires` contracts or `.pre` files).
+    pub preconditions: Vec<String>,
 }
 
 /// A parsed LLVM IR module.
@@ -503,6 +505,11 @@ pub fn size_and_align(ty: &Type) -> Option<(u64, u64)> {
         Type::Array(n, elem) => {
             let (esz, ealign) = size_and_align(elem)?;
             Some((n * esz, ealign))
+        }
+        Type::Ptr => Some((8, 8)),
+        Type::Float(w) => {
+            let bytes = w.div_ceil(8);
+            Some((bytes as u64, bytes as u64))
         }
         _ => None,
     }

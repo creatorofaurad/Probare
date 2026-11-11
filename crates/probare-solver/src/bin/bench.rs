@@ -31,7 +31,7 @@ async fn main() {
     let z3_dur = start_z3.elapsed();
     let z3_summary = match &res_z3 {
         probare_solver::SolverOutcome::Sat(_) => "Sat",
-        probare_solver::SolverOutcome::Unsat => "Unsat",
+        probare_solver::SolverOutcome::Unsat | probare_solver::SolverOutcome::UnsatWithProof(_) => "Unsat",
         probare_solver::SolverOutcome::Unknown => "Unknown",
         probare_solver::SolverOutcome::Timeout => "Timeout",
     };
@@ -42,7 +42,7 @@ async fn main() {
     let bz_dur = start_bz.elapsed();
     let bz_summary = match &res_bz {
         probare_solver::SolverOutcome::Sat(_) => "Sat",
-        probare_solver::SolverOutcome::Unsat => "Unsat",
+        probare_solver::SolverOutcome::Unsat | probare_solver::SolverOutcome::UnsatWithProof(_) => "Unsat",
         probare_solver::SolverOutcome::Unknown => "Unknown",
         probare_solver::SolverOutcome::Timeout => "Timeout",
     };

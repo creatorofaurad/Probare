@@ -5,6 +5,8 @@
 
 /// SMT-LIB 2 emitter implementation for sorts, terms, formulas, and queries.
 pub mod emitter;
+/// Floating-point SMT-LIB 2 emitter for QF_FPBV.
+pub mod fp_emitter;
 /// S-expression syntax and balance validator.
 pub mod validate;
 

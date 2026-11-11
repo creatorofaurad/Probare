@@ -4,6 +4,7 @@
 
 pub mod canonical_json;
 pub mod sha256;
+pub mod signer;
 
 use std::collections::BTreeMap;
 use std::fs;

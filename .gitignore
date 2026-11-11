@@ -16,3 +16,12 @@ docs/specs/probare_gemini_playbook.md
 docs/handoff/
 docs/progress/
 reports/
+
+# Build artifacts and binaries
+*.o
+bench_dense
+bench_dense_512
+probare_out/
+corpus_evidence/
+stress_results/
+trusted_hashes.json

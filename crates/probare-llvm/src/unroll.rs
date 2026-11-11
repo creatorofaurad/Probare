@@ -1026,5 +1026,6 @@ pub fn unroll_function(func: &Function, k: u64) -> LlvmResult<Function> {
         ret_ty: func.ret_ty.clone(),
         params: func.params.clone(),
         blocks,
+        preconditions: func.preconditions.clone(),
     })
 }

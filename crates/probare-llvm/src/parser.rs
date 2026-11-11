@@ -610,12 +610,25 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
         });
     }
 
+    // Check preceding lines or current line for `__probare_requires` contracts
+    let mut preconditions = Vec::new();
+    let scan_start = start.saturating_sub(10);
+    for l in &lines[scan_start..=start] {
+        if let Some(pos) = l.find("__probare_requires(") {
+            let after = &l[pos + "__probare_requires(".len()..];
+            if let Some(end) = after.find(')') {
+                preconditions.push(after[..end].trim().to_string());
+            }
+        }
+    }
+
     Ok((
         Function {
             name,
             ret_ty,
             params,
             blocks,
+            preconditions,
         },
         i,
     ))
@@ -983,6 +996,7 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     if callee.starts_with("llvm.masked.load")
         || callee.starts_with("llvm.masked.store")
         || callee.starts_with("llvm.fma.")
+        || callee.starts_with("llvm.fmuladd.")
     {
         return Ok(Inst::Call {
             ret_ty,

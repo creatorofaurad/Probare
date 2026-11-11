@@ -4,8 +4,10 @@
 //! function against the existing SMT back end. Everything outside the
 //! supported subset is reported as `Unsupported`, never silently ignored.
 
+pub mod cegar;
 pub mod debuginfo;
 pub mod error;
+pub mod evex_lowering;
 pub mod ir;
 pub mod labels;
 pub mod loop_estimator;
@@ -15,7 +17,9 @@ pub mod replay;
 pub mod unroll;
 pub mod verify;
 
+pub use cegar::verify_with_cegar;
 pub use error::{LlvmError, LlvmResult};
+pub use evex_lowering::{lower_and_validate_evex, VectorizedLoopEmission};
 pub use ir::{Module, Type};
 pub use loop_estimator::{estimate_function_loop_bounds, LoopBoundEstimate};
 pub use lower::{lower_function, lower_module, LoweredFunction, Obligation, ParamInfo};

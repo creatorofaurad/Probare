@@ -7,6 +7,7 @@ pub mod error;
 pub mod int;
 pub mod mutation;
 pub mod mutation_g;
+pub mod pch;
 pub mod solver;
 pub mod span;
 

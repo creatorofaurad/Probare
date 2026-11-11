@@ -26,8 +26,58 @@ enum OutputFormat {
     Sarif,
 }
 
+use sha2::Digest;
+
+/// Verifies the integrity of the 7-solver Pantheon binaries against trusted_hashes.json.
+fn verify_trusted_computing_base() -> Result<(), String> {
+    let hash_path = std::path::Path::new("trusted_hashes.json");
+    if !hash_path.exists() {
+        return Ok(());
+    }
+
+    let content = fs::read_to_string(hash_path).map_err(|e| e.to_string())?;
+    let map: std::collections::HashMap<String, String> =
+        serde_json::from_str(&content).map_err(|e| e.to_string())?;
+
+    let search_paths = [
+        "/usr/local/bin",
+        "/home/charles/.local/bin",
+        "/usr/bin",
+        "/bin",
+    ];
+
+    for (bin_name, expected_hash) in map {
+        let mut found_path = None;
+        for dir in &search_paths {
+            let p = std::path::Path::new(dir).join(&bin_name);
+            if p.exists() {
+                found_path = Some(p);
+                break;
+            }
+        }
+
+        if let Some(path) = found_path {
+            if let Ok(bytes) = fs::read(&path) {
+                let actual_hash = hex::encode(sha2::Sha256::digest(&bytes));
+                if actual_hash != expected_hash {
+                    return Err(format!(
+                        "Trusted Computing Base compromised: binary '{bin_name}' hash mismatch"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Main entrypoint for the command-line application.
 pub fn main() -> ExitCode {
+    if let Err(e) = verify_trusted_computing_base() {
+        eprintln!("{e}");
+        return ExitCode::from(exit::ERROR);
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("{USAGE}");
@@ -568,9 +618,13 @@ fn run_audit(args: &[String]) -> ExitCode {
 
     // Auto-detect include directory relative to input_path
     if let Some(parent) = input_path.parent() {
-        clang_cmd.arg(format!("-I{}", parent.display()));
-        if let Some(grandparent) = parent.parent() {
-            clang_cmd.arg(format!("-I{}", grandparent.display()));
+        if !parent.as_os_str().is_empty() {
+            clang_cmd.arg(format!("-I{}", parent.display()));
+            if let Some(grandparent) = parent.parent() {
+                if !grandparent.as_os_str().is_empty() {
+                    clang_cmd.arg(format!("-I{}", grandparent.display()));
+                }
+            }
         }
     }
 
@@ -603,9 +657,9 @@ fn run_audit(args: &[String]) -> ExitCode {
         }
     };
 
-    // 2. Run Formal Verification
-    println!("[Leibniz] Running formal verification (K={unwind_bound})...");
-    let report = probare_llvm::verify_module_with_bound(&ir_source, unwind_bound);
+    // 2. Run Formal Verification backed by the 7-Solver Omni-Consensus Pantheon
+    println!("[Leibniz] Running formal verification (K={unwind_bound}, Engine=Omni-Consensus Pantheon 7-Solver)...");
+    let report = probare_llvm::verify_module_with_options(&ir_source, unwind_bound, Some("pantheon"), false);
 
     // 3. Generate Cryptographic Evidence Manifest
     println!("[Leibniz] Generating cryptographic evidence manifest...");

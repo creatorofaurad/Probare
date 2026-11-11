@@ -19,6 +19,7 @@ probare-smt = { path = "../probare-smt" }
 probare-driver = { path = "../probare-driver" }
 probare-verdict = { path = "../probare-verdict" }
 probare-solver = { path = "../probare-solver" }
+probare-evex = { path = "../probare-evex" }
 tokio = { version = "1", features = ["rt", "macros"] }
 
 [features]

@@ -303,6 +303,24 @@ pub fn eval_term(term: &Term, env: &HashMap<String, ModelValue>) -> Result<Model
                 eval_term(else_t, env)
             }
         }
+        Term::Fma(a, b, c) => {
+            let (va, wa) = eval_term(a, env)?.as_bv()?;
+            let (vb, _) = eval_term(b, env)?.as_bv()?;
+            let (vc, _) = eval_term(c, env)?.as_bv()?;
+            if wa == 32 {
+                let fa = f32::from_bits(va as u32);
+                let fb = f32::from_bits(vb as u32);
+                let fc = f32::from_bits(vc as u32);
+                let res = fa.mul_add(fb, fc);
+                Ok(ModelValue::BitVec(res.to_bits() as u128, 32))
+            } else {
+                let fa = f64::from_bits(va as u64);
+                let fb = f64::from_bits(vb as u64);
+                let fc = f64::from_bits(vc as u64);
+                let res = fa.mul_add(fb, fc);
+                Ok(ModelValue::BitVec(res.to_bits() as u128, 64))
+            }
+        }
     }
 }
 
