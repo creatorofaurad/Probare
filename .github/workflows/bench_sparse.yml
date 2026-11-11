@@ -1,0 +1,44 @@
+name: Physical 10% Sparsity Benchmark (Bare Metal AVX-512)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'benchmarks/bench_sparse.c'
+      - '.github/workflows/bench_sparse.yml'
+
+jobs:
+  bench-sparse:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Hardware Silicon & SIMD Vector Flags
+        run: |
+          echo "=== CPU Hardware Inspection ==="
+          lscpu | grep -E "Model name|Flags|Architecture|CPU\(s\):|Thread|Core"
+          if grep -q "avx512f" /proc/cpuinfo; then
+            echo "[SUCCESS] Host CPU provides native hardware AVX-512!"
+          else
+            echo "[FAIL] Host CPU lacks AVX-512F."
+            exit 1
+          fi
+
+      - name: Compile 10% Sparsity Kernel (Fenced TSC + Native Opmask)
+        run: |
+          clang -O3 -march=icelake-server -mprefer-vector-width=512 -ffast-math \
+            benchmarks/bench_sparse.c -o bench_sparse
+          
+          echo "=== Disassembling probare_evex_accumulate ==="
+          objdump -d --no-show-raw-insn bench_sparse | grep -A 25 "<probare_evex_accumulate>:"
+
+      - name: Run Core-Isolated Hardware Benchmark (1,000,000 iterations)
+        run: |
+          taskset -c 1 ./bench_sparse | tee sparse_fenced_results.txt
+
+      - name: Upload Benchmark Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparse-fenced-benchmark-results
+          path: sparse_fenced_results.txt
