@@ -4,6 +4,7 @@ description = "The probare command-line tool"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [package.metadata.probare]
@@ -20,7 +21,6 @@ probare-interp = { path = "../probare-interp" }
 probare-ir = { path = "../probare-ir" }
 probare-vcgen = { path = "../probare-vcgen" }
 probare-smt = { path = "../probare-smt" }
-probare-why3 = { path = "../probare-why3" }
 probare-driver = { path = "../probare-driver" }
 probare-verdict = { path = "../probare-verdict" }
 probare-report = { path = "../probare-report" }

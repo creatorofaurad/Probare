@@ -3,6 +3,7 @@
 //! SPEC: T13.R001..T13.R041
 
 pub mod canonical_json;
+pub mod pch_bundle;
 pub mod sha256;
 pub mod signer;
 

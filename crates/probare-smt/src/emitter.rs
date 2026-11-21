@@ -66,9 +66,7 @@ pub fn emit_term(term: &Term) -> String {
             let width = mutant!("M108", w + 1, *w);
             format!("(_ bv{v} {width})")
         }
-        Term::BigBitVecLit(bv, w) => {
-            bv.to_smt_hex(*w)
-        }
+        Term::BigBitVecLit(bv, w) => bv.to_smt_hex(*w),
 
         Term::BVAdd(a, b) => {
             if mutant!("M49", true, false) {
@@ -403,9 +401,7 @@ fn formula_has_fp(formula: &Formula) -> bool {
     match formula {
         Formula::Not(p) => formula_has_fp(p),
         Formula::And(list) | Formula::Or(list) => list.iter().any(formula_has_fp),
-        Formula::Implies(a, b) | Formula::Iff(a, b) => {
-            formula_has_fp(a) || formula_has_fp(b)
-        }
+        Formula::Implies(a, b) | Formula::Iff(a, b) => formula_has_fp(a) || formula_has_fp(b),
         Formula::Eq(a, b)
         | Formula::BvULt(a, b)
         | Formula::BvULe(a, b)
@@ -415,9 +411,7 @@ fn formula_has_fp(formula: &Formula) -> bool {
         | Formula::BvSLe(a, b)
         | Formula::BvSGt(a, b)
         | Formula::BvSGe(a, b) => term_has_fp(a) || term_has_fp(b),
-        Formula::Forall { body, .. } | Formula::Exists { body, .. } => {
-            formula_has_fp(body)
-        }
+        Formula::Forall { body, .. } | Formula::Exists { body, .. } => formula_has_fp(body),
         _ => false,
     }
 }
@@ -431,9 +425,9 @@ pub fn detect_logic(hypotheses: &[Formula], goal: &Formula) -> &'static str {
 
     if has_fp {
         if has_arrays {
-            "QF_FPABV"
+            "QF_AUFFPBV"
         } else {
-            "QF_FPBV"
+            "QF_UFFPBV"
         }
     } else {
         match (has_quantifiers, has_arrays) {
@@ -468,6 +462,9 @@ pub fn emit_query(hypotheses: &[Formula], goal: &Formula) -> String {
     let logic = detect_logic(hypotheses, goal);
     out.push_str(&format!("(set-logic {logic})\n"));
     out.push_str("(set-option :produce-models true)\n");
+    if logic == "QF_UFFPBV" || logic == "QF_AUFFPBV" {
+        out.push_str("(declare-fun __fp32_bits ((_ FloatingPoint 8 24)) (_ BitVec 32))\n");
+    }
 
     // Collect and declare all free variables deterministically
     let mut vars = BTreeMap::new();

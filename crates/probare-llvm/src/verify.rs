@@ -20,7 +20,7 @@ use crate::unroll::{has_loop, unroll_function};
 use crate::REPLAY_ENGINE;
 
 /// Default per-obligation per-solver timeout.
-const SOLVER_TIMEOUT_SECS: u64 = 5;
+const SOLVER_TIMEOUT_SECS: u64 = 60;
 
 /// Per-obligation verification result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +39,10 @@ pub struct LlvmObligationReport {
     pub replay_result: String,
     /// Counter-model, if any solver reported Sat.
     pub model: Option<Model>,
+    /// Optional `!dbg` metadata ID for the originating instruction.
+    pub dbg_id: Option<u64>,
+    /// Optional source line number resolved from `!DILocation` metadata.
+    pub source_line: Option<u32>,
 }
 
 /// Per-function verification result.
@@ -96,17 +100,30 @@ fn solve_obligation(
         let chosen_solver = solver_choice_norm.as_deref().unwrap_or("z3");
 
         let smt_query = if ob.hypotheses.is_empty() {
-            probare_solver::emit_probare_formula(&probare_ir::Formula::Not(Box::new(ob.goal.clone())))
+            probare_solver::emit_probare_formula(&probare_ir::Formula::Not(Box::new(
+                ob.goal.clone(),
+            )))
         } else {
             let mut all_hyps = ob.hypotheses.to_vec();
             all_hyps.push(probare_ir::Formula::Not(Box::new(ob.goal.clone())));
             probare_solver::emit_probare_formula(&probare_ir::Formula::And(all_hyps))
         };
 
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
+        {
+            Ok(rt) => rt,
+            Err(_) => {
+                return (
+                    Outcome::Error(ErrorReason::Internal),
+                    "runtime_error".to_string(),
+                    "runtime_error".to_string(),
+                    "not_applicable".to_string(),
+                    None,
+                );
+            }
+        };
 
         if chosen_solver == "pantheon" || chosen_solver == "omni" {
             let omni_res = rt.block_on(async {
@@ -116,33 +133,56 @@ fn solve_obligation(
             match omni_res.verdict {
                 probare_solver::ConsensusVerdict::Safe => {
                     let ans_str = "pantheon(unsat)".to_string();
-                    let proved_outcome = combine_dual_solver(
-                        &probare_core::SolverResult::Unsat,
-                        &probare_core::SolverResult::Unsat,
-                        None,
+                    let single_outcome = Outcome::ProvedSingleSolver {
+                        solver: "pantheon".to_string(),
+                        detail: None,
+                    };
+                    return (
+                        single_outcome,
+                        ans_str.clone(),
+                        ans_str,
+                        "not_applicable".to_string(),
                         None,
                     );
-                    return (proved_outcome, ans_str.clone(), ans_str, "not_applicable".to_string(), None);
                 }
                 probare_solver::ConsensusVerdict::Vulnerable => {
-                    // Refuted by the 7-solver pantheon. Run extraction pass to synthesize model.
-                    let (ans_str, model) = if is_available("bitwuzla") {
-                        let bz_res = rt.block_on(async {
-                            probare_solver::run_solver("bitwuzla", &["--lang=smt2", "--produce-models"], &smt_query, timeout).await
+                    // Refuted by the pantheon. Run extraction pass to synthesize model.
+                    let extract_bin = if is_available("bitwuzla") {
+                        Some(("bitwuzla", &["--lang=smt2", "--produce-models"][..]))
+                    } else if is_available("z3") {
+                        Some(("z3", &["-in", "-smt2"][..]))
+                    } else {
+                        None
+                    };
+                    let (ans_str, model) = if let Some((bin, bin_args)) = extract_bin {
+                        let m_res = rt.block_on(async {
+                            probare_solver::run_solver(bin, bin_args, &smt_query, timeout).await
                         });
-                        if let Ok(probare_solver::SolverOutcome::Sat(m_str)) = bz_res {
+                        if let Ok(probare_solver::SolverOutcome::Sat(m_str)) = m_res {
                             let parsed = probare_solver::parse_model(&m_str);
                             let mut m = Model::default();
                             for (k, v) in parsed {
                                 if let Some(hex_str) = v.strip_prefix("#x") {
                                     if let Ok(val) = i128::from_str_radix(hex_str, 16) {
                                         let width = (hex_str.len() * 4) as u32;
-                                        m.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                                        m.insert(
+                                            k,
+                                            probare_driver::ModelValue::BitVec {
+                                                width,
+                                                value: val,
+                                            },
+                                        );
                                     }
                                 } else if let Some(bin_str) = v.strip_prefix("#b") {
                                     if let Ok(val) = i128::from_str_radix(bin_str, 2) {
                                         let width = bin_str.len() as u32;
-                                        m.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                                        m.insert(
+                                            k,
+                                            probare_driver::ModelValue::BitVec {
+                                                width,
+                                                value: val,
+                                            },
+                                        );
                                     }
                                 } else if v == "true" {
                                     m.insert(k, probare_driver::ModelValue::Bool(true));
@@ -150,12 +190,18 @@ fn solve_obligation(
                                     m.insert(k, probare_driver::ModelValue::Bool(false));
                                 }
                             }
-                            ("pantheon:bitwuzla(sat)".to_string(), Some(m))
+                            (format!("pantheon:{bin}(sat)"), Some(m))
                         } else {
-                            (format!("pantheon(sat:0x{:02x})", omni_res.solver_matrix), None)
+                            (
+                                format!("pantheon(sat:0x{:02x})", omni_res.solver_matrix),
+                                None,
+                            )
                         }
                     } else {
-                        (format!("pantheon(sat:0x{:02x})", omni_res.solver_matrix), None)
+                        (
+                            format!("pantheon(sat:0x{:02x})", omni_res.solver_matrix),
+                            None,
+                        )
                     };
 
                     let is_confirmed = if let Some(ref m) = model {
@@ -163,9 +209,18 @@ fn solve_obligation(
                     } else {
                         false
                     };
-                    let rep_res = if is_confirmed { "confirmed" } else { "not_reproduced" };
+                    let (verdict, rep_res) = if is_confirmed {
+                        (
+                            Outcome::RefutedConfirmed {
+                                solver_unsound_suspected: false,
+                            },
+                            "confirmed",
+                        )
+                    } else {
+                        (Outcome::PossibleViolation, "not_reproduced")
+                    };
                     return (
-                        Outcome::Refuted,
+                        verdict,
                         ans_str.clone(),
                         ans_str,
                         rep_res.to_string(),
@@ -196,15 +251,20 @@ fn solve_obligation(
         });
 
         match solver_outcome {
-            Ok(probare_solver::SolverOutcome::Unsat) | Ok(probare_solver::SolverOutcome::UnsatWithProof(_)) => {
-                let ans_str = format!("{}(unsat)", chosen_solver);
-                let proved_outcome = combine_dual_solver(
-                    &probare_core::SolverResult::Unsat,
-                    &probare_core::SolverResult::Unsat,
+            Ok(probare_solver::SolverOutcome::Unsat)
+            | Ok(probare_solver::SolverOutcome::UnsatWithProof(_)) => {
+                let ans_str = format!("{chosen_solver}(unsat)");
+                let single_outcome = Outcome::ProvedSingleSolver {
+                    solver: chosen_solver.to_string(),
+                    detail: None,
+                };
+                (
+                    single_outcome,
+                    ans_str.clone(),
+                    ans_str,
+                    "not_applicable".to_string(),
                     None,
-                    None,
-                );
-                (proved_outcome, ans_str.clone(), ans_str, "not_applicable".to_string(), None)
+                )
             }
             Ok(probare_solver::SolverOutcome::Sat(model_str)) => {
                 let parsed_map = probare_solver::parse_model(&model_str);
@@ -213,12 +273,18 @@ fn solve_obligation(
                     if let Some(hex_str) = v.strip_prefix("#x") {
                         if let Ok(val) = i128::from_str_radix(hex_str, 16) {
                             let width = (hex_str.len() * 4) as u32;
-                            model.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                            model.insert(
+                                k,
+                                probare_driver::ModelValue::BitVec { width, value: val },
+                            );
                         }
                     } else if let Some(bin_str) = v.strip_prefix("#b") {
                         if let Ok(val) = i128::from_str_radix(bin_str, 2) {
                             let width = bin_str.len() as u32;
-                            model.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+                            model.insert(
+                                k,
+                                probare_driver::ModelValue::BitVec { width, value: val },
+                            );
                         }
                     } else if v == "true" {
                         model.insert(k, probare_driver::ModelValue::Bool(true));
@@ -228,10 +294,19 @@ fn solve_obligation(
                 }
 
                 let is_confirmed = replay_confirms(&ob.hypotheses, &ob.goal, &model);
-                let rep_res = if is_confirmed { "confirmed" } else { "not_reproduced" };
-                let ans_str = format!("{}(sat)", chosen_solver);
+                let (verdict, rep_res) = if is_confirmed {
+                    (
+                        Outcome::RefutedConfirmed {
+                            solver_unsound_suspected: false,
+                        },
+                        "confirmed",
+                    )
+                } else {
+                    (Outcome::PossibleViolation, "not_reproduced")
+                };
+                let ans_str = format!("{chosen_solver}(sat)");
                 (
-                    Outcome::Refuted,
+                    verdict,
                     ans_str.clone(),
                     ans_str,
                     rep_res.to_string(),
@@ -240,11 +315,23 @@ fn solve_obligation(
             }
             Ok(probare_solver::SolverOutcome::Timeout) => {
                 let ans_str = format!("{}(timeout)", chosen_solver);
-                (Outcome::Unknown(probare_verdict::UnknownReason::SolverTimeout), ans_str.clone(), ans_str, "not_applicable".to_string(), None)
+                (
+                    Outcome::Unknown(probare_verdict::UnknownReason::SolverTimeout),
+                    ans_str.clone(),
+                    ans_str,
+                    "not_applicable".to_string(),
+                    None,
+                )
             }
             Ok(probare_solver::SolverOutcome::Unknown) | Err(_) => {
                 let ans_str = format!("{}(unknown)", chosen_solver);
-                (Outcome::Unknown(probare_verdict::UnknownReason::SolverUnknown), ans_str.clone(), ans_str, "not_applicable".to_string(), None)
+                (
+                    Outcome::Unknown(probare_verdict::UnknownReason::SolverUnknown),
+                    ans_str.clone(),
+                    ans_str,
+                    "not_applicable".to_string(),
+                    None,
+                )
             }
         }
     } else {
@@ -339,6 +426,8 @@ fn verify_lowered(
             cvc5_answer: cvc5,
             replay_result: replay,
             model,
+            dbg_id: ob.dbg_id,
+            source_line: ob.source_line,
         });
     }
 
@@ -469,12 +558,28 @@ pub fn verify_module_with_options(
                 probare_ir::Formula::And(safe_conj)
             };
 
-            let chc_script = probare_solver::emit_chc(&init_formula, &transition_formula, &safety_query);
+            let chc_script =
+                probare_solver::emit_chc(&init_formula, &transition_formula, &safety_query);
 
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .unwrap();
+            {
+                Ok(rt) => rt,
+                Err(_) => {
+                    let fr_err = Outcome::Error(ErrorReason::Internal);
+                    let fr = LlvmFunctionReport {
+                        name: func.name.clone(),
+                        outcome: fr_err.clone(),
+                        obligations: Vec::new(),
+                        unwind_bound: None,
+                        recommended_k: rec_k,
+                    };
+                    fn_outcomes.push(fr_err);
+                    func_reports.push(fr);
+                    continue;
+                }
+            };
 
             let solver_outcome = rt.block_on(async {
                 probare_solver::run_solver("z3", &["-in", "-smt2"], &chc_script, timeout).await
@@ -484,27 +589,39 @@ pub fn verify_module_with_options(
                 Ok(probare_solver::SolverOutcome::Sat(stdout)) => {
                     let inv = probare_solver::parse_invariant(&stdout)
                         .unwrap_or_else(|| "inductive_invariant_envelope".to_string());
-                    (Outcome::UnboundedProved(inv.clone()), Some(inv))
+                    (
+                        Outcome::ProvedSingleSolver {
+                            solver: "z3-spacer".to_string(),
+                            detail: Some(inv.clone()),
+                        },
+                        Some(inv),
+                    )
                 }
-                Ok(probare_solver::SolverOutcome::Unsat) => {
-                    (Outcome::Refuted, None)
-                }
-                Ok(probare_solver::SolverOutcome::Timeout) => {
-                    (Outcome::Unknown(probare_verdict::UnknownReason::SolverTimeout), None)
-                }
-                _ => {
-                    (Outcome::Unknown(probare_verdict::UnknownReason::SolverUnknown), None)
-                }
+                Ok(probare_solver::SolverOutcome::Unsat) => (Outcome::PossibleViolation, None),
+                Ok(probare_solver::SolverOutcome::Timeout) => (
+                    Outcome::Unknown(probare_verdict::UnknownReason::SolverTimeout),
+                    None,
+                ),
+                _ => (
+                    Outcome::Unknown(probare_verdict::UnknownReason::SolverUnknown),
+                    None,
+                ),
             };
 
             let ob_report = LlvmObligationReport {
                 label: format!("{}:unbounded_loop_chc", func.name),
                 kind: "HornInvariant".to_string(),
                 outcome: fr_outcome.clone(),
-                z3_answer: if syn_inv_opt.is_some() { "z3(sat:synthesized_invariant)".to_string() } else { "z3(unsat/unknown)".to_string() },
+                z3_answer: if syn_inv_opt.is_some() {
+                    "z3(sat:synthesized_invariant)".to_string()
+                } else {
+                    "z3(unsat/unknown)".to_string()
+                },
                 cvc5_answer: "spacer_exclusive".to_string(),
                 replay_result: "inductive_spacer_proof".to_string(),
                 model: None,
+                dbg_id: None,
+                source_line: None,
             };
 
             let fr = LlvmFunctionReport {
@@ -537,7 +654,12 @@ pub fn verify_module_with_options(
         };
 
         let mut fr = match lower_function(&unrolled, &module) {
-            Ok(lowered) => verify_lowered(&lowered, timeout, if looped { Some(k) } else { None }, solver),
+            Ok(lowered) => verify_lowered(
+                &lowered,
+                timeout,
+                if looped { Some(k) } else { None },
+                solver,
+            ),
             Err(e) => {
                 eprintln!("  [DIAGNOSTIC] lower_function error: {e}");
                 LlvmFunctionReport {
@@ -569,7 +691,11 @@ pub fn verify_module_with_options(
 }
 
 /// Verifies a whole `.ll` module with the given unwind bound `k` and optional solver backend.
-pub fn verify_module_with_solver(source: &str, k: u64, solver: Option<&str>) -> LlvmVerificationReport {
+pub fn verify_module_with_solver(
+    source: &str,
+    k: u64,
+    solver: Option<&str>,
+) -> LlvmVerificationReport {
     verify_module_with_options(source, k, solver, false)
 }
 

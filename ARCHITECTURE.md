@@ -1,51 +1,113 @@
-# Architecture
+# Probare Architecture
 
-## Pipeline
-```
-source -> syntax -> sema -> vcgen -> ir -> why3 -> (z3, cvc5)
-                      \                \-> smt (test-only cross-check)
-                       \-> interp (reference semantics, replays models)
-solver answers + replay -> verdict -> report -> cli
+Probare combines **dual-solver bounded/inductive formal verification**, **SMT-directed hybrid fuzzing**, **automated C crash-reproducer synthesis**, and **256-byte Ed25519 Proof-Carrying Hardware (`.pch` v2) certificates** inside a strict Trusted Computing Base (TCB) boundary.
+
+---
+
+## 1. End-to-End System Pipeline
+
+```text
+                       ┌────────────────────────────┐
+                       │  C Source (.c) / LLVM (.ll)│
+                       │  or Probare Spec (.prb)    │
+                       └─────────────┬──────────────┘
+                                     │ clang -O1 -g -S -emit-llvm
+                                     ▼
+                  ┌──────────────────────────────────────┐
+                  │ probare-llvm (Parser + Loop Unroller)│
+                  │ + Tseitin O(|V|+|E|) Block Lowering  │
+                  └────────┬────────────────────┬────────┘
+                           │                    │
+          Formal Audit     │                    │  probare-fuzz map
+                           ▼                    ▼
+             ┌───────────────────┐    ┌──────────────────────────┐
+             │   probare-smt     │    │ Per-Block Path Condition │
+             │ QF_ABV / QF_UFFPBV│    │ + Safety Obligations     │
+             └─────────┬─────────┘    └────────────┬─────────────┘
+                       │                           │
+                       └─────────────┬─────────────┘
+                                     ▼
+                 ┌────────────────────────────────────────┐
+                 │  Dual-Solver Consensus (Z3 + cvc5)     │
+                 │  + Concrete Replay (probare-ir::eval)  │
+                 └─────┬──────────────┬─────────────┬─────┘
+                       │              │             │
+              Both UNSAT          Confirmed     Timeout / Unwind /
+                       │             SAT         External Call
+                       ▼              ▼             ▼
+                  ┌────────┐     ┌─────────┐   ┌─────────┐
+                  │ PROVED │     │ REFUTED │   │ UNKNOWN │
+                  └───┬────┘     └────┬────┘   └────┬────┘
+                      │               │             │ probare-fuzz seeds (Z3)
+                      │               │             ▼
+                      │               │    ┌─────────────────────────┐
+                      │               │    │ AFL++ + libprobare_     │
+                      │               │    │ mutator.so ◄─► daemon   │
+                      │               │    └────────────┬────────────┘
+                      │               │                 │ crashes/
+                      │               │                 ▼
+                      │               │    ┌─────────────────────────┐
+                      │               └───►│ probare-fuzz triage     │
+                      │                    │ Confirm + Minimize +    │
+                      │                    │ Synthesize exploit.c    │
+                      │                    └────────────┬────────────┘
+                      └───────────────┬─────────────────┘
+                                      ▼
+                   ┌──────────────────────────────────────┐
+                   │ .pch v2 (256B LPCH Header + Ed25519) │
+                   │ Verified offline by probare-verify   │
+                   └──────────────────────────────────────┘
 ```
 
-## Crates and trust tiers
-| Crate | Role | Trust |
+---
+
+## 2. Workspace Crates & Trust Boundary
+
+A `trusted` crate never depends on an `untrusted` crate. Bugs in `untrusted` crates can degrade completeness (`UNKNOWN` / `ERROR`) or get caught by concrete replay, **never** forge `ProvedToken`.
+
+| Crate | Tier | Responsibility |
 |---|---|---|
-| probare-core | spans, int types, error kinds, spec version | trusted |
-| probare-syntax | parser, AST | trusted |
-| probare-sema | type checker, typed IR | trusted |
-| probare-interp | reference interpreter and test oracle | trusted |
-| probare-vcgen | wp VC generator | trusted |
-| probare-verdict | result combiner; only creator of `Proved` | trusted |
-| probare-ir | logic IR | untrusted |
-| probare-smt | SMT-LIB emitter (cross-check) | untrusted |
-| probare-why3 | WhyML emitter, Why3 driver | untrusted |
-| probare-driver | subprocess runner | untrusted |
-| probare-report | JSON / SARIF | untrusted |
-| probare-cli | command line | untrusted |
+| `probare-core` | **Trusted** | Spans, fixed-width integers, mutation registry, canonical 256-byte `PchHeaderV2` binary codec (`#forbid`/`deny(unsafe_code)`). |
+| `probare-syntax` | **Trusted** | `.prb` lexer, recursive-descent parser, untyped AST. |
+| `probare-sema` | **Trusted** | Type checker, parameter immutability enforcement, typed IR. |
+| `probare-interp` | **Trusted** | Executable reference semantics & concrete counterexample replay oracle. |
+| `probare-vcgen` | **Trusted** | Weakest-precondition verification condition generator. |
+| `probare-verdict` | **Trusted** | `#![forbid(unsafe_code)]`; sole owner of private `ProvedToken`; implements `combine_dual_solver` and `aggregate`. |
+| `probare-ir` | Untrusted | Arbitrary-width bit-vector (`BigBv`) & array (`QF_ABV`) Logic IR, safety predicates, concrete evaluator. |
+| `probare-smt` | Untrusted | Standard SMT-LIB 2 (`QF_ABV` / `QF_UFFPBV`) emitter and model query builder. |
+| `probare-driver` | Untrusted | Subprocess execution with hard timeouts and `APPROVED_SOLVER_VERSIONS` manifest enforcement. |
+| `probare-solver` | Untrusted | DAG-compressing SMT emitter, async solver runner, DRAT/LRAT proof checker bridge, optional Pantheon consensus. |
+| `probare-llvm` | Untrusted | Textual LLVM SSA parser, `!dbg` source-line table, natural-loop unroller, `lower.rs` & linear-space `block_lower.rs`. |
+| `probare-evex` | Untrusted | AVX-512 EVEX K-mask lowering and SMT translation validation (`QF_UFFPBV`). |
+| `probare-assume` | Untrusted | `probare.assume.toml` parser, range validator, and entry precondition injector. |
+| `probare-report` | Untrusted | Canonical versioned JSON and SARIF 2.1.0 emitters. |
+| `probare-evidence` | Untrusted | Content-addressed evidence packs, Ed25519 `PchSigner`, and `.pch` v2 bundle builder/verifier. |
+| `probare-cli` | Untrusted | `probare` CLI (`check`, `verify-ll`, `audit`, `export-pch`, `verify-pch`, `evidence`). |
+| `probare-fuzz` | Untrusted | `probare-fuzz` (`map`, `run`, `triage`, `audit`), Unix-socket IPC daemon, C harness generator, and AFL++ custom mutator. |
+| `probare-verify` | **Verifier** | Standalone `< 2 MB`, `< 10 ms` offline `.pch` v2 verifier (`probare-core` + Ed25519 + SHA-256 + `tar.gz`). |
 
-"Untrusted" means a bug there can cause a wrong `Unknown`/`Error` or be caught
-by the cross-checks, but cannot by itself produce `Proved` (the token in
-`probare-verdict` cannot be forged).
+---
 
-## Dependency rule
-Dependencies point down the pipeline only. `core` depends on nothing. A
-trusted crate never depends on an untrusted one. Enforced in review and CI.
+## 3. Canonical `.pch` v2 256-Byte Header Layout
 
-## Durability rules (so this still makes sense in ten years)
-1. **Spec and conformance suite outlive the code.** Spec versions are immutable;
-   conformance cases are append-only.
-2. **Every external format is versioned from day one:** spec, JSON report,
-   certificate format. Never change meaning in place.
-3. **Public enums are `#[non_exhaustive]`;** stable string codes for errors and
-   outcomes are never renamed.
-4. **Tiny trusted core, no `unsafe`** (`unsafe_code = "forbid"` workspace-wide).
-5. **Zero dependencies until a gate needs one;** each is pinned exactly and
-   justified in an ADR.
-6. **Pin everything:** Rust toolchain, Lean toolchain, solver versions
-   (recorded in every report). Bump in its own commit.
-7. **Decisions are recorded** in `docs/adr/`, so a future maintainer can tell
-   what was deliberate.
+Shared identically across `probare-core`, `probare-evidence`, `probare-cli`, `probare-fuzz`, and `probare-verify`:
 
-## CLI exit codes (stable)
-`0` all proved, `10` refuted, `11` unknown, `20` error, `64` usage.
+| Byte Range | Size | Field | Description |
+|---|---:|---|---|
+| `0..4` | 4 B | `magic` | `"LPCH"` |
+| `4..5` | 1 B | `version` | `2` |
+| `5..6` | 1 B | `verdict` | `0 = PROVED`, `1 = REFUTED`, `2 = UNKNOWN` |
+| `6..14` | 8 B | `bug_type` | Canonical `PchBugType` discriminant + null-padded tag (`NONE`, `OOB_READ`, `OOB_WRITE`, `INT_OVERFLOW`, `NULL_DEREF`, `DIV_ZERO`, `INVALID_SHIFT`, `UAF`, `DUP_FREE`, `STALE_CB`, `OTHER`) |
+| `14..18` | 4 B | `line` | `u32` LE (`0` if unknown) |
+| `18..22` | 4 B | `k_bound` | `u32` LE loop unrolling bound `K` |
+| `22..38` | 16 B | `solver1` | Null-padded ASCII (e.g. `"z3-5.1.0"`) |
+| `38..54` | 16 B | `solver2` | Null-padded ASCII (e.g. `"cvc5-1.4.2"`) |
+| `54..86` | 32 B | `ll_sha256` | SHA-256 of target `.ll` |
+| `86..118` | 32 B | `smt_sha256` | SHA-256 of SMT trace |
+| `118..150` | 32 B | `results_sha256` | SHA-256 of `results.json` |
+| `150..182` | 32 B | `exploit_sha256` | SHA-256 of `exploit.c` (`[0; 32]` when `PROVED`) |
+| `182..190` | 8 B | `timestamp` | `u64` LE Unix timestamp (seconds) |
+| `190..192` | 2 B | `reserved` | `[0; 2]` alignment padding |
+| `192..256` | 64 B | `signature` | Ed25519 signature over `bytes[0..192]` |
+
+Optional trailing bytes `256..EOF` contain a deterministic `tar.gz` archive of `results.json`, `exploit.c`, `target.ll`, and `smt_trace.smt2`, each verified against its signed header SHA-256 digest by `probare-verify`.

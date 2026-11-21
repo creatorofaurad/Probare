@@ -33,7 +33,9 @@ impl BigBv {
         if hi == 0 {
             Self::from_u64(lo)
         } else {
-            Self { limbs: vec![lo, hi] }
+            Self {
+                limbs: vec![lo, hi],
+            }
         }
     }
 
@@ -161,10 +163,16 @@ impl BigBv {
         let num_limbs = (width as usize).div_ceil(64);
         let mut inverted_limbs = Vec::with_capacity(num_limbs);
         for i in 0..num_limbs {
-            let limb = if i < self.limbs.len() { self.limbs[i] } else { 0 };
+            let limb = if i < self.limbs.len() {
+                self.limbs[i]
+            } else {
+                0
+            };
             inverted_limbs.push(!limb);
         }
-        let mut res = Self { limbs: inverted_limbs };
+        let mut res = Self {
+            limbs: inverted_limbs,
+        };
         res.add_u64(1);
         res.mask_to_width(width);
         res
@@ -176,14 +184,22 @@ impl BigBv {
         let mut s = String::new();
         let num_limbs = (width as usize).div_ceil(64);
         for i in (0..num_limbs).rev() {
-            let limb = if i < self.limbs.len() { self.limbs[i] } else { 0 };
+            let limb = if i < self.limbs.len() {
+                self.limbs[i]
+            } else {
+                0
+            };
             s.push_str(&format!("{:016x}", limb));
         }
-        // Truncate to exact hex_digits from the right
-        if s.len() > hex_digits {
-            s = s[s.len() - hex_digits..].to_string();
-        } else if s.len() < hex_digits {
-            s = format!("{:0>width$}", s, width = hex_digits);
+        // Truncate or pad to exact hex_digits from the right
+        match s.len().cmp(&hex_digits) {
+            std::cmp::Ordering::Greater => {
+                s = s[s.len() - hex_digits..].to_string();
+            }
+            std::cmp::Ordering::Less => {
+                s = format!("{:0>width$}", s, width = hex_digits);
+            }
+            std::cmp::Ordering::Equal => {}
         }
         format!("#x{s}")
     }

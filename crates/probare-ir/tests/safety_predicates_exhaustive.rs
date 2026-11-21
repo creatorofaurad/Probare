@@ -272,3 +272,21 @@ fn test_killer_m109_eval_sdiv() {
     };
     assert_eq!(val, probare_ir::ModelValue::BitVec(3, 8));
 }
+
+#[test]
+fn test_killer_m23_signed_negative_index() {
+    let empty_env = HashMap::new();
+    let neg_one = Term::bv_lit(to_twos_complement(-1, 32), 32);
+    let f = probare_ir::safe_index(neg_one, 4, true, 32);
+    let res = eval_ok(eval_formula(&f, &empty_env));
+    assert!(!res, "signed index -1 must be rejected as out of bounds");
+}
+
+#[test]
+fn test_killer_m34_signed_negative_shift() {
+    let empty_env = HashMap::new();
+    let neg_one = Term::bv_lit(to_twos_complement(-1, 32), 32);
+    let f = probare_ir::safe_shift(neg_one, true, 32);
+    let res = eval_ok(eval_formula(&f, &empty_env));
+    assert!(!res, "signed shift amount -1 must be rejected");
+}

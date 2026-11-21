@@ -41,7 +41,9 @@ impl Type {
     /// Whether the lowering supports this type (T5 subset + arbitrary bitvectors up to 1026 bits).
     pub fn is_supported(&self) -> bool {
         match self {
-            Type::Void | Type::Array(_, _) | Type::Ptr | Type::Float(_) | Type::Vector(_, _) => true,
+            Type::Void | Type::Array(_, _) | Type::Ptr | Type::Float(_) | Type::Vector(_, _) => {
+                true
+            }
             Type::Int(w) => *w >= 1 && *w <= 1026,
             Type::Label | Type::Metadata | Type::Other(_) => false,
         }
@@ -447,6 +449,23 @@ impl Inst {
             _ => None,
         }
     }
+
+    /// Canonical key within a basic block used to associate `!dbg` metadata with obligations.
+    pub fn dbg_key(&self) -> String {
+        if let Some(res) = self.result() {
+            return res.to_string();
+        }
+        match self {
+            Inst::Store { .. } => "store".to_string(),
+            Inst::Unreachable => "unreachable".to_string(),
+            Inst::Unwind => "unwind".to_string(),
+            Inst::Assume { .. } => "assume".to_string(),
+            Inst::Ret { .. } => "ret".to_string(),
+            Inst::BrCond { .. } | Inst::BrUncond { .. } => "br".to_string(),
+            Inst::Call { callee, .. } => format!("call:{callee}"),
+            _ => "inst".to_string(),
+        }
+    }
 }
 
 /// A basic block: a name and a sequence of instructions (terminator last).
@@ -471,6 +490,8 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// Preconditions (e.g. from `__probare_requires` contracts or `.pre` files).
     pub preconditions: Vec<String>,
+    /// Mapping from `(block_name, inst_dbg_key)` to LLVM `!dbg !N` metadata ID.
+    pub inst_dbg: std::collections::BTreeMap<(String, String), u64>,
 }
 
 /// A parsed LLVM IR module.
@@ -481,6 +502,8 @@ pub struct Module {
     /// Named struct types and their layouts, keyed by name (with the leading
     /// `%`, e.g. `%struct.S`). Populated from `%name = type { ... }` (T8).
     pub structs: Vec<(String, StructLayout)>,
+    /// Parsed `!dbg` / `!DILocation` metadata table for source-line reporting.
+    pub debug_info: crate::debuginfo::DebugInfoTable,
 }
 
 /// Flattened byte layout of a named struct type (T8).

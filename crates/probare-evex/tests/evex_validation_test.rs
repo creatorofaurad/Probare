@@ -1,8 +1,6 @@
 //! Integration test suite for EVEX translation validation.
 
-use probare_evex::{
-    verify_evex_emission, EvexMasking, EvexOpcode, VerifiedEvexNode,
-};
+use probare_evex::{verify_evex_emission, EvexMasking, EvexOpcode, VerifiedEvexNode};
 use probare_ir::Formula;
 
 #[tokio::test]
@@ -49,10 +47,7 @@ async fn test_evex_add_merging_validation_safe() {
         memory_safety_proof: Formula::True,
     };
 
-    assert_eq!(
-        node.emit_assembly(),
-        "vpaddd %zmm5, %zmm4, %zmm3{k2}"
-    );
+    assert_eq!(node.emit_assembly(), "vpaddd %zmm5, %zmm4, %zmm3{k2}");
 
     let verdict = verify_evex_emission(&node, lane_count).await;
     println!("Pantheon EVEX Merging Result: {:?}", verdict);

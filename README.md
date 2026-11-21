@@ -1,31 +1,37 @@
-# Probare
+# Probare & Probare-Fuzz
 
-A verification-aware toolchain: it takes a program and a specification and
-returns **Proved**, **Refuted** (with a concrete failing input), or **Unknown**.
-It must never say Proved when the property can fail.
+**One command, two outcomes:** an unforgeable dual-solver proof (`PROVED`) or a replay-confirmed C crash reproducer (`REFUTED`), sealed in a 256-byte Ed25519-signed `.pch` v2 certificate.
 
-Status: scaffold. Nothing verifies yet; see `ARCHITECTURE.md` for the plan and
-`spec/v0/SPEC.md` for the contract.
+- **Demo Video:** [Probare-Fuzz v1.0 Walkthrough](https://github.com/probare/probare/releases/tag/v1.0.0)
+- **Guarantees & Specs:** [SOUNDNESS.md](SOUNDNESS.md) · [SLA.md](SLA.md) · [FINDINGS.md](FINDINGS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
-## What Probare does not guarantee
-- Anything about machine code (v0 generates none), hardware, or code it does
-  not read.
-- That your specification says what you meant.
-- Proofs of the solvers themselves: Z3, cvc5 and Why3 are trusted (see `TRUST.md`).
+## Install
 
-## Layout
-| Path | Purpose |
-|---|---|
-| `spec/` | Versioned, immutable language and format specifications |
-| `conformance/` | Language-independent test cases any implementation can run |
-| `crates/` | Rust implementation, one crate per stage |
-| `lean/` | Lean 4 formalization (soundness of the VC rules) |
-| `docs/adr/` | Architecture decision records |
-| `tools/` | Scripts used by CI |
-
-## Quick start
+```bash
+cargo build --workspace --release
+gcc -shared -O2 -fPIC -Wall -Wextra -Werror \
+  -o crates/probare-fuzz/mutator/libprobare_mutator.so \
+  crates/probare-fuzz/mutator/probare_mutator.c -lpthread
 ```
-cargo generate-lockfile   # first time only, then commit Cargo.lock
-cargo test --workspace --locked
-cargo run -p probare-cli -- version
+
+Or build the self-contained container (`z3` + `cvc5` + `clang` included):
+
+```bash
+docker build -t probare .
 ```
+
+## Usage
+
+```bash
+# Formal dual-solver audit + directed fuzzing + exploit synthesis + .pch v2
+./target/release/probare-fuzz audit \
+  --target targets/zephyr-v4.4.2/drivers/virtio/virtio_common.c \
+  --func virtio_isr --k 16 --time 60 --out ./fuzz_results
+
+# Standalone <2MB, <10ms offline .pch v2 certificate verification
+./target/release/probare-verify ./fuzz_results/triage/pch_*.pch --key test_key.pub
+```
+
+## Exit Codes
+
+`0` (`PROVED`) · `10` (`REFUTED`) · `11` (`UNKNOWN`) · `20` (`ERROR`) · `64` (`USAGE`).

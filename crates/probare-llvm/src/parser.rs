@@ -128,11 +128,17 @@ struct Cursor {
     toks: Vec<String>,
     pos: usize,
     line: usize,
+    lenient: bool,
 }
 
 impl Cursor {
-    fn new(toks: Vec<String>, line: usize) -> Self {
-        Cursor { toks, pos: 0, line }
+    fn new_with_mode(toks: Vec<String>, line: usize, lenient: bool) -> Self {
+        Cursor {
+            toks,
+            pos: 0,
+            line,
+            lenient,
+        }
     }
     fn peek(&self) -> Option<&str> {
         self.toks.get(self.pos).map(|s| s.as_str())
@@ -171,25 +177,11 @@ impl Cursor {
         loop {
             match self.peek() {
                 // 1. Skip standard keyword attributes
-                Some(s)
-                    if matches!(
-                        s,
-                        "noundef"
-                            | "nonnull"
-                            | "signext"
-                            | "zeroext"
-                            | "inreg"
-                            | "byval"
-                            | "sret"
-                            | "noalias"
-                            | "nocapture"
-                            | "readnone"
-                            | "readonly"
-                            | "writeonly"
-                            | "align"
-                    ) =>
-                {
-                    let kw = self.next().unwrap(); // consume the keyword
+                Some(
+                    "noundef" | "nonnull" | "signext" | "zeroext" | "inreg" | "byval" | "sret"
+                    | "noalias" | "nocapture" | "readnone" | "readonly" | "writeonly" | "align",
+                ) => {
+                    let kw = self.next().unwrap_or_default();
 
                     // Some attributes are followed by a numeric argument (e.g., align 4)
                     if kw == "align" {
@@ -221,7 +213,9 @@ impl Cursor {
                                     depth -= 1;
                                     self.next();
                                 }
-                                None => return Err(self.err("unexpected EOF in attribute argument")),
+                                None => {
+                                    return Err(self.err("unexpected EOF in attribute argument"))
+                                }
                                 _ => {
                                     self.next();
                                 }
@@ -354,8 +348,14 @@ fn parse_operand(c: &mut Cursor) -> LlvmResult<Operand> {
         return Ok(Operand::ConstNull);
     }
     if let Some(name) = t.strip_prefix('@') {
+        if c.lenient {
+            return Ok(Operand::Local(format!("__global_{name}")));
+        }
         // A bare global/function reference is unsupported as an operand in T5.
         return Err(c.unsupported(format!("global reference @{name}")));
+    }
+    if (t == "undef" || t == "poison" || t == "zeroinitializer") && c.lenient {
+        return Ok(Operand::ConstInt(0));
     }
     if t == "label" {
         let b = c
@@ -392,7 +392,10 @@ fn parse_int_literal(s: &str) -> Result<i128, ()> {
 
 fn is_wide_int_literal(s: &str) -> bool {
     let clean = s.strip_prefix('-').unwrap_or(s);
-    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
         !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
     } else {
         !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit())
@@ -458,10 +461,10 @@ fn is_type_token(t: &str) -> bool {
 }
 
 /// Parses a full function definition starting at the `define` line.
-fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)> {
+fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Function, usize)> {
     let header_line = lines[start];
     let header_toks = tokenize(header_line);
-    let mut c = Cursor::new(header_toks, start + 1);
+    let mut c = Cursor::new_with_mode(header_toks, start + 1, lenient);
 
     c.eat("define");
     c.skip_linkage();
@@ -474,8 +477,10 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
         if c.peek() == Some("(") {
             c.next();
             let mut depth = 1;
-            while depth > 0 && c.peek().is_some() {
-                let tok = c.next().unwrap();
+            while depth > 0 {
+                let Some(tok) = c.next() else {
+                    break;
+                };
                 if tok == "(" {
                     depth += 1;
                 } else if tok == ")" {
@@ -497,8 +502,10 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
         if c.peek() == Some("(") {
             c.next();
             let mut depth = 1;
-            while depth > 0 && c.peek().is_some() {
-                let tok = c.next().unwrap();
+            while depth > 0 {
+                let Some(tok) = c.next() else {
+                    break;
+                };
                 if tok == "(" {
                     depth += 1;
                 } else if tok == ")" {
@@ -540,6 +547,8 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
 
     // Parse blocks until the matching '}'.
     let mut blocks = Vec::new();
+    let mut inst_dbg: std::collections::BTreeMap<(String, String), u64> =
+        std::collections::BTreeMap::new();
     // clang numbers the (unnamed) entry block as the first number after the
     // parameters (params are %0..%N-1, entry block is %N). Match that so phi
     // incoming edges that reference the entry block resolve correctly.
@@ -598,7 +607,11 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
                 full_body.push_str(next_body);
             }
         }
-        let inst = parse_instruction(&full_body, i + 1)?;
+        let dbg_id = extract_inst_dbg_id(&full_body);
+        let inst = parse_instruction_mode(&full_body, i + 1, lenient)?;
+        if let Some(did) = dbg_id {
+            inst_dbg.insert((cur_name.clone(), inst.dbg_key()), did);
+        }
         cur_insts.push(inst);
         i += 1;
     }
@@ -629,15 +642,29 @@ fn parse_function(lines: &[&str], start: usize) -> LlvmResult<(Function, usize)>
             params,
             blocks,
             preconditions,
+            inst_dbg,
         },
         i,
     ))
 }
 
+fn extract_inst_dbg_id(body: &str) -> Option<u64> {
+    let idx = body.find("!dbg !")?;
+    let rest = &body[idx + "!dbg !".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
 /// Parses a single instruction line into an `Inst`.
+#[allow(dead_code)]
 fn parse_instruction(body: &str, line: usize) -> LlvmResult<Inst> {
+    parse_instruction_mode(body, line, false)
+}
+
+/// Parses a single instruction line into an `Inst` with configurable leniency.
+fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<Inst> {
     let toks = tokenize(body);
-    let mut c = Cursor::new(toks, line);
+    let mut c = Cursor::new_with_mode(toks, line, lenient);
 
     // `%result = op ...`
     let result = match c.peek() {
@@ -677,10 +704,32 @@ fn parse_instruction(body: &str, line: usize) -> LlvmResult<Inst> {
         "load" => parse_load(&mut c, result),
         "store" => parse_store(&mut c, result),
         "getelementptr" => parse_gep(&mut c, result),
+        "freeze" => {
+            if lenient {
+                if let Some(res) = result {
+                    let ty = parse_type(&mut c)?;
+                    let val = parse_operand(&mut c)?;
+                    Ok(Inst::ZExt {
+                        from: ty.clone(),
+                        to: ty,
+                        val,
+                        result: res,
+                    })
+                } else {
+                    Ok(Inst::Unsupported {
+                        opcode: op.to_string(),
+                    })
+                }
+            } else {
+                Ok(Inst::Unsupported {
+                    opcode: op.to_string(),
+                })
+            }
+        }
         "switch" | "indirectbr" | "invoke" | "landingpad" | "resume" | "catchswitch"
         | "extractvalue" | "insertvalue" | "extractelement" | "insertelement" | "shufflevector"
-        | "atomicrmw" | "cmpxchg" | "fence" | "va_arg" | "freeze" | "catchpad" | "cleanuppad"
-        | "catchret" | "cleanupret" => Ok(Inst::Unsupported {
+        | "atomicrmw" | "cmpxchg" | "fence" | "va_arg" | "catchpad" | "cleanuppad" | "catchret"
+        | "cleanupret" => Ok(Inst::Unsupported {
             opcode: op.to_string(),
         }),
         "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fcmp" | "fneg" | "fptoui" | "fptosi"
@@ -901,7 +950,10 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     // Skip optional calling convention like `fastcc`, `ccc`, etc.
     c.skip_attributes()?;
     while let Some(s) = c.peek() {
-        if matches!(s, "fastcc" | "coldcc" | "ccc" | "x86_stdcallcc" | "x86_fastcallcc") {
+        if matches!(
+            s,
+            "fastcc" | "coldcc" | "ccc" | "x86_stdcallcc" | "x86_fastcallcc"
+        ) {
             c.next();
         } else {
             break;
@@ -920,14 +972,25 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     c.skip_attributes()?;
     // `call void @llvm.assume(i1 %c)` and `call void @llvm.trap()`.
     let name_tok = c.next().ok_or_else(|| c.err("expected callee"))?;
-    let callee = name_tok
-        .strip_prefix('@')
-        .ok_or_else(|| c.err(format!("expected callee '@name', got '{name_tok}'")))?
-        .to_string();
+    let callee = if let Some(stripped) = name_tok.strip_prefix('@') {
+        stripped.to_string()
+    } else if c.lenient && name_tok.starts_with('%') {
+        format!("__indirect_{}", &name_tok[1..])
+    } else {
+        return Err(c.err(format!("expected callee '@name', got '{name_tok}'")));
+    };
 
     c.eat("(");
     let mut args = Vec::new();
     while c.peek() != Some(")") && c.peek().is_some() {
+        if c.peek() == Some("metadata") && c.lenient {
+            // Skip metadata arguments in debug/lifetime intrinsics
+            while c.peek().is_some() && c.peek() != Some(",") && c.peek() != Some(")") {
+                c.next();
+            }
+            c.eat(",");
+            continue;
+        }
         let aty = parse_type(c)?;
         c.skip_attributes()?;
         let aval = parse_operand(c)?;
@@ -944,7 +1007,15 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
             cond: args[0].0.clone(),
         });
     }
-    if callee == "llvm.trap" {
+    if callee == "llvm.trap" || callee == "llvm.ubsantrap" {
+        if c.lenient {
+            return Ok(Inst::Call {
+                ret_ty,
+                callee,
+                args,
+                result,
+            });
+        }
         return Err(c.unsupported("llvm.trap"));
     }
     if callee.starts_with("llvm.umin.")
@@ -952,7 +1023,8 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         || callee.starts_with("llvm.smin.")
         || callee.starts_with("llvm.smax.")
     {
-        let res_name = result.ok_or_else(|| c.err(format!("intrinsic '@{callee}' requires a result")))?;
+        let res_name =
+            result.ok_or_else(|| c.err(format!("intrinsic '@{callee}' requires a result")))?;
         if args.len() != 2 {
             return Err(c.err(format!("intrinsic '@{callee}' expects 2 arguments")));
         }
@@ -974,7 +1046,8 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         });
     }
     if callee.starts_with("llvm.uadd.sat.") || callee.starts_with("llvm.usub.sat.") {
-        let res_name = result.ok_or_else(|| c.err(format!("intrinsic '@{callee}' requires a result")))?;
+        let res_name =
+            result.ok_or_else(|| c.err(format!("intrinsic '@{callee}' requires a result")))?;
         if args.len() != 2 {
             return Err(c.err(format!("intrinsic '@{callee}' expects 2 arguments")));
         }
@@ -1005,6 +1078,22 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
             result,
         });
     }
+    if c.lenient && callee.starts_with("llvm.") {
+        if callee.starts_with("llvm.dbg.")
+            || callee.starts_with("llvm.lifetime.")
+            || callee.starts_with("llvm.experimental.noalias")
+        {
+            return Ok(Inst::Assume {
+                cond: Operand::ConstBool(true),
+            });
+        }
+        return Ok(Inst::Call {
+            ret_ty,
+            callee,
+            args,
+            result,
+        });
+    }
     if callee.starts_with("llvm.") {
         return Err(c.unsupported(format!("intrinsic '@{callee}'")));
     }
@@ -1028,9 +1117,10 @@ fn parse_alloca(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     Ok(Inst::Alloca { ty, result })
 }
 
-/// `%v = load <ty>, ptr <ptr>[, align <n>]`.
+/// `%v = load [volatile] <ty>, ptr <ptr>[, align <n>]`.
 fn parse_load(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     let result = result.ok_or_else(|| c.err("'load' requires a result"))?;
+    c.eat("volatile");
     let ty = parse_type(c)?;
     c.eat(",");
     if !c.eat("ptr") {
@@ -1040,11 +1130,12 @@ fn parse_load(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     Ok(Inst::Load { ty, ptr, result })
 }
 
-/// `store <ty> <val>, ptr <ptr>[, align <n>]`.
+/// `store [volatile] <ty> <val>, ptr <ptr>[, align <n>]`.
 fn parse_store(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     if result.is_some() {
         return Err(c.err("'store' cannot have a result"));
     }
+    c.eat("volatile");
     let ty = parse_type(c)?;
     let val = parse_operand(c)?;
     c.eat(",");
@@ -1097,9 +1188,22 @@ fn parse_gep(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
 
 /// Parses a whole module from `.ll` source text.
 pub fn parse_module(source: &str) -> LlvmResult<Module> {
+    parse_module_internal(source, false)
+}
+
+/// Parses a whole module in lenient discovery mode for directed hybrid fuzzing.
+///
+/// Preserves global references, indirect calls, `llvm.bswap.*` intrinsics,
+/// nested struct layouts, and strips debug/lifetime metadata calls rather than
+/// rejecting the whole module up front.
+pub fn parse_module_lenient(source: &str) -> LlvmResult<Module> {
+    parse_module_internal(source, true)
+}
+
+fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
     let lines: Vec<&str> = source.lines().collect();
     let mut functions = Vec::new();
-    let mut structs = Vec::new();
+    let mut structs: Vec<(String, StructLayout)> = Vec::new();
     let mut i = 0;
 
     while i < lines.len() {
@@ -1117,6 +1221,7 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
             || body.starts_with("target ")
             || body.starts_with("module asm")
             || body.starts_with("uselistorder")
+            || (lenient && body.starts_with('$'))
         {
             i += 1;
             continue;
@@ -1128,7 +1233,24 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
         }
         // Named struct type definition `%name = type { ... }` (T8).
         if body.starts_with('%') && body.contains("= type") {
-            let (name, layout) = parse_struct_type(body, i + 1)?;
+            if lenient && body.ends_with("type opaque") {
+                let name = body
+                    .split('=')
+                    .next()
+                    .unwrap_or("%opaque")
+                    .trim()
+                    .to_string();
+                structs.push((
+                    name,
+                    StructLayout {
+                        size: 8,
+                        fields: Vec::new(),
+                    },
+                ));
+                i += 1;
+                continue;
+            }
+            let (name, layout) = parse_struct_type(body, i + 1, lenient, &structs)?;
             structs.push((name, layout));
             i += 1;
             continue;
@@ -1141,7 +1263,7 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
         }
         // Function definition.
         if is_define(body) {
-            let (func, next) = parse_function(&lines, i)?;
+            let (func, next) = parse_function(&lines, i, lenient)?;
             functions.push(func);
             i = next;
             continue;
@@ -1157,15 +1279,25 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
         });
     }
 
-    Ok(Module { functions, structs })
+    let debug_info = crate::debuginfo::DebugInfoTable::parse(source);
+    Ok(Module {
+        functions,
+        structs,
+        debug_info,
+    })
 }
 
 /// Parses `%name = type { fields }` / `%name = type <{ fields }>` into the
 /// struct name and its flattened layout. Packed (`<{ ... }>`) structs use
 /// alignment 1; ordinary structs use each field's natural alignment.
-fn parse_struct_type(body: &str, line: usize) -> LlvmResult<(String, StructLayout)> {
+fn parse_struct_type(
+    body: &str,
+    line: usize,
+    lenient: bool,
+    known_structs: &[(String, StructLayout)],
+) -> LlvmResult<(String, StructLayout)> {
     let toks = tokenize(body);
-    let mut c = Cursor::new(toks, line);
+    let mut c = Cursor::new_with_mode(toks, line, lenient);
     let name = c.next().ok_or_else(|| c.err("expected struct name"))?;
     if !name.starts_with('%') {
         return Err(c.err("expected '%name' struct definition"));
@@ -1189,9 +1321,17 @@ fn parse_struct_type(body: &str, line: usize) -> LlvmResult<(String, StructLayou
         let ty = parse_type(&mut c)?;
         let (size, a) = match &ty {
             // A named struct field references another struct: unsupported for
-            // the flattened v1 layout.
+            // the flattened v1 layout unless in lenient fuzz-discovery mode.
             Type::Other(s) if s.starts_with('%') => {
-                return Err(c.unsupported(format!("nested struct field '{s}'")));
+                if lenient {
+                    if let Some((_, sub)) = known_structs.iter().find(|(n, _)| n == s) {
+                        (sub.size.max(1), 8.min(sub.size.max(1)))
+                    } else {
+                        (8, 8)
+                    }
+                } else {
+                    return Err(c.unsupported(format!("nested struct field '{s}'")));
+                }
             }
             t => size_and_align(t)
                 .ok_or_else(|| c.unsupported(format!("struct field type '{t}'")))?,

@@ -1,4 +1,5 @@
-use std::time::Duration;
+//! Live integration test suite for the Pantheon multi-solver consensus bridge.
+
 use probare_solver::{verify_with_pantheon, ConsensusVerdict, SolverId};
 
 #[tokio::test]

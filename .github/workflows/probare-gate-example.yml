@@ -1,0 +1,32 @@
+name: Probare Memory-Safety Gate (Example)
+
+on:
+  pull_request:
+    paths:
+      - "src/**/*.c"
+      - "drivers/**/*.c"
+      - "targets/**/*.c"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  probare-gate:
+    name: Dual-Solver Verification + Directed Fuzzing Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Probare Gate on VirtIO ISR
+        uses: ./action
+        with:
+          targets: "targets/zephyr-v4.4.2/drivers/virtio/virtio_common.c:virtio_isr"
+          k: "16"
+          solvers: "z3,cvc5"
+          fuzz-time: "60"
+          fail-on: "refuted"
+          emit-pch: "true"
+          emit-sarif: "true"
+          verify-key: "test_key.pub"

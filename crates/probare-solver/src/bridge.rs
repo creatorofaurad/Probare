@@ -15,6 +15,7 @@ pub fn format_symbol(name: &str) -> String {
     }
 }
 
+/// Returns `true` if `name` is a valid unquoted SMT-LIB2 simple symbol.
 pub fn is_simple_symbol(name: &str) -> bool {
     if name.is_empty() {
         return false;
@@ -47,6 +48,7 @@ pub fn is_simple_symbol(name: &str) -> bool {
     })
 }
 
+/// Formats a [`Sort`] into its SMT-LIB2 sort expression.
 pub fn emit_sort(sort: &Sort) -> String {
     match sort {
         Sort::Bool => "Bool".to_string(),
@@ -58,15 +60,22 @@ pub fn emit_sort(sort: &Sort) -> String {
 /// SmtEmitter specifically mapped to `probare_ir` AST.
 #[derive(Default)]
 pub struct ProbareSmtEmitter {
+    /// Reference counts per hashed `Term` node.
     pub node_counts: HashMap<u64, usize>,
+    /// Memoized `?vN` let-binding names for shared subterms.
     pub let_bindings: HashMap<u64, String>,
+    /// Topologically ordered `(binding_name, smt_expr)` definitions.
     pub binding_defs: Vec<(String, String)>,
+    /// Free variables discovered during Pass 1.
     pub declared_vars: BTreeMap<String, Sort>,
+    /// Counter for generating fresh `?vN` binding names.
     pub next_var_id: usize,
+    /// True if any array `Select` or `Store` term was encountered.
     pub has_arrays: bool,
 }
 
 impl ProbareSmtEmitter {
+    /// Creates a new [`ProbareSmtEmitter`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -82,6 +91,7 @@ impl ProbareSmtEmitter {
     // PASS 1: DAG NODE COUNTING
     // ------------------------------------------------------------------------
 
+    /// Pass 1: counts subterm occurrences across `formula`.
     pub fn count_formula(&mut self, formula: &Formula) {
         match formula {
             Formula::True | Formula::False => {}
@@ -116,13 +126,16 @@ impl ProbareSmtEmitter {
         }
     }
 
+    /// Pass 1: counts occurrences of `term` and records free variables.
     pub fn count_terms(&mut self, term: &Term) {
         let h = Self::hash_term(term);
         *self.node_counts.entry(h).or_insert(0) += 1;
 
         match term {
             Term::Var(name, sort) => {
-                self.declared_vars.entry(name.clone()).or_insert_with(|| sort.clone());
+                self.declared_vars
+                    .entry(name.clone())
+                    .or_insert_with(|| sort.clone());
             }
             Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) => {}
             Term::BVAdd(a, b)
@@ -177,9 +190,13 @@ impl ProbareSmtEmitter {
     // PASS 2: LET-BINDING EMISSION
     // ------------------------------------------------------------------------
 
+    /// Pass 2: emits `term` with shared-subterm let-bindings.
     pub fn emit_term(&mut self, term: &Term) -> String {
         let h = Self::hash_term(term);
-        let is_leaf = matches!(term, Term::Var(_, _) | Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _));
+        let is_leaf = matches!(
+            term,
+            Term::Var(_, _) | Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _)
+        );
 
         if !is_leaf {
             if let Some(existing_binding) = self.let_bindings.get(&h) {
@@ -201,6 +218,7 @@ impl ProbareSmtEmitter {
         self.emit_term_raw(term)
     }
 
+    /// Pass 2: emits `term` directly without consulting the let-binding table.
     pub fn emit_term_raw(&mut self, term: &Term) -> String {
         match term {
             Term::Var(name, _) => format_symbol(name),
@@ -328,6 +346,7 @@ impl ProbareSmtEmitter {
         }
     }
 
+    /// Pass 2: emits `formula` as an SMT-LIB2 boolean expression.
     pub fn emit_formula(&mut self, formula: &Formula) -> String {
         match formula {
             Formula::True => "true".to_string(),
@@ -496,7 +515,10 @@ mod tests {
         let shared = Term::BVAdd(Box::new(x), Box::new(y));
 
         let formula = Formula::Eq(
-            Box::new(Term::BVMul(Box::new(shared.clone()), Box::new(shared.clone()))),
+            Box::new(Term::BVMul(
+                Box::new(shared.clone()),
+                Box::new(shared.clone()),
+            )),
             Box::new(Term::BVSub(
                 Box::new(shared.clone()),
                 Box::new(Term::BitVecLit(1, 32)),

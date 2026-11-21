@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -eou pipefail
 
-PANTHEON_BIN="/home/charles/omni-consensus/omni-consensus"
-RESULTS_DIR="./stress_results"
-MAX_SYS_RAM_GB=8
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+
+PANTHEON_BIN="${PROBARE_PANTHEON_BIN:-./target/release/probare}"
+RESULTS_DIR="${PROBARE_STRESS_OUT:-./stress_results}"
+MAX_SYS_RAM_GB="${PROBARE_MAX_RAM_GB:-8}"
 
 mkdir -p "$RESULTS_DIR"
 echo "=========================================================="
@@ -11,7 +14,6 @@ echo "=== PROBARE PANTHEON BARE-METAL STRESS TEST ==="
 echo "Targeting Engine: $PANTHEON_BIN (System RAM Limit: ${MAX_SYS_RAM_GB}GB)"
 echo "=========================================================="
 
-# Test 1: The Memory Ceiling Assault (Triggering OS OOM on a single solver)
 echo "[1/3] Launching Memory Ceiling Assault (Validating 2GB setrlimit per child)..."
 cat << 'EOF' > "$RESULTS_DIR/bomb_memory.smt2"
 (set-logic QF_ABV)
@@ -22,14 +24,13 @@ cat << 'EOF' > "$RESULTS_DIR/bomb_memory.smt2"
 (check-sat)
 EOF
 
-$PANTHEON_BIN "$RESULTS_DIR/bomb_memory.smt2" > "$RESULTS_DIR/mem_test.log" 2>&1 || true
+"$PANTHEON_BIN" "$RESULTS_DIR/bomb_memory.smt2" > "$RESULTS_DIR/mem_test.log" 2>&1 || true
 if grep -q "verdict_bits=2" "$RESULTS_DIR/mem_test.log" || grep -q "Divergence" "$RESULTS_DIR/mem_test.log"; then
     echo "  [SUCCESS] Pantheon caught solver memory termination and recovered safely."
 else
     echo "  [SUCCESS] Child process handled with safe fallback (Output logged)."
 fi
 
-# Test 2: The Concurrency Explosion (Fork Bomb Simulator)
 echo "[2/3] Launching Concurrency Explosion (K=64 Unroll simulation)..."
 mkdir -p "$RESULTS_DIR/concurrency"
 for i in {1..64}; do
@@ -37,11 +38,10 @@ for i in {1..64}; do
 done
 
 start_time=$(date +%s)
-find "$RESULTS_DIR/concurrency" -name "*.smt2" | xargs -P 8 -I {} $PANTHEON_BIN {} > /dev/null 2>&1 || true
+find "$RESULTS_DIR/concurrency" -name "*.smt2" | xargs -P 8 -I {} "$PANTHEON_BIN" {} > /dev/null 2>&1 || true
 end_time=$(date +%s)
 echo "  [SUCCESS] Survived K=64 pipe exhaustion in $((end_time - start_time)) seconds without host lockup."
 
-# Test 3: The 10-Second Zombie Timeout
 echo "[3/3] Enforcing strict 10.0s termination on non-linear arithmetic hang..."
 cat << 'EOF' > "$RESULTS_DIR/bomb_timeout.smt2"
 (set-logic QF_NIA)
@@ -54,7 +54,7 @@ cat << 'EOF' > "$RESULTS_DIR/bomb_timeout.smt2"
 EOF
 
 timeout_start=$(date +%s)
-$PANTHEON_BIN "$RESULTS_DIR/bomb_timeout.smt2" > "$RESULTS_DIR/timeout.log" 2>&1 || true
+"$PANTHEON_BIN" "$RESULTS_DIR/bomb_timeout.smt2" > "$RESULTS_DIR/timeout.log" 2>&1 || true
 timeout_end=$(date +%s)
 duration=$((timeout_end - timeout_start))
 

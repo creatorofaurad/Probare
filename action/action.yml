@@ -1,0 +1,143 @@
+name: "Probare Formal Verification & Directed Fuzzing Gate"
+description: "Dual-solver formal C verification (Z3 + cvc5), directed hybrid fuzzing, C reproducer synthesis, and Ed25519-signed .pch v2 certificates."
+author: "Probare Contributors"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  targets:
+    description: "Newline- or space-separated list of target .c files (optionally file.c:function_name)."
+    required: true
+  func:
+    description: "Default target C function name when not specified as file.c:func."
+    required: false
+    default: ""
+  k:
+    description: "Loop unrolling bound K (>= 1)."
+    required: false
+    default: "16"
+  solvers:
+    description: "Comma-separated SMT solver list."
+    required: false
+    default: "z3,cvc5"
+  fuzz-time:
+    description: "Directed fuzzing time budget per target in seconds (>= 60)."
+    required: false
+    default: "60"
+  fail-on:
+    description: "Exit non-zero when verdict matches: refuted | unknown | none."
+    required: false
+    default: "refuted"
+  emit-pch:
+    description: "Emit and self-verify Ed25519-signed .pch v2 certificates (true | false)."
+    required: false
+    default: "true"
+  emit-sarif:
+    description: "Emit SARIF 2.1.0 report and upload to GitHub Code Scanning (true | false)."
+    required: false
+    default: "true"
+  verify-key:
+    description: "Path or 64-char hex Ed25519 public/private key for probare-verify self-check."
+    required: false
+    default: "test_key.pub"
+  out-dir:
+    description: "Output directory for maps, seeds, triage reports, SARIF, and .pch bundles."
+    required: false
+    default: "./probare_action_out"
+
+outputs:
+  verdict:
+    description: "Aggregate verification verdict (PROVED, REFUTED, UNKNOWN, ERROR)."
+    value: ${{ steps.audit.outputs.verdict }}
+  sarif-file:
+    description: "Path to the aggregated SARIF 2.1.0 report."
+    value: ${{ steps.audit.outputs.sarif_file }}
+  pch-dir:
+    description: "Directory containing verified .pch v2 certificates."
+    value: ${{ steps.audit.outputs.pch_dir }}
+  exit-code:
+    description: "Gate exit code prior to workflow termination."
+    value: ${{ steps.audit.outputs.exit_code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build Probare Verification Container
+      shell: bash
+      run: |
+        docker build -f "${{ github.action_path }}/Dockerfile" -t probare-action:local "${{ github.action_path }}/.."
+
+    - name: Execute Probare-Fuzz Audit & .pch Self-Check
+      id: audit
+      shell: bash
+      env:
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_FUNC: ${{ inputs.func }}
+        INPUT_K: ${{ inputs.k }}
+        INPUT_SOLVERS: ${{ inputs.solvers }}
+        INPUT_FUZZ_TIME: ${{ inputs.fuzz-time }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_EMIT_PCH: ${{ inputs.emit-pch }}
+        INPUT_EMIT_SARIF: ${{ inputs.emit-sarif }}
+        INPUT_VERIFY_KEY: ${{ inputs.verify-key }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+      run: |
+        mkdir -p "${INPUT_OUT_DIR}"
+        set +e
+        docker run --rm \
+          -v "${GITHUB_WORKSPACE}:/workspace" \
+          -w /workspace \
+          -e INPUT_TARGETS \
+          -e INPUT_FUNC \
+          -e INPUT_K \
+          -e INPUT_SOLVERS \
+          -e INPUT_FUZZ_TIME \
+          -e INPUT_FAIL_ON \
+          -e INPUT_EMIT_PCH \
+          -e INPUT_EMIT_SARIF \
+          -e INPUT_VERIFY_KEY \
+          -e INPUT_OUT_DIR \
+          -e PROBARE_SIGNING_KEY="${PROBARE_SIGNING_KEY:-}" \
+          probare-action:local
+        rc=$?
+        set -e
+
+        verdict="PROVED"
+        if [ "$rc" -eq 10 ]; then
+          verdict="REFUTED"
+        elif [ "$rc" -eq 11 ]; then
+          verdict="UNKNOWN"
+        elif [ "$rc" -ne 0 ]; then
+          verdict="ERROR"
+        fi
+
+        echo "verdict=${verdict}" >> "${GITHUB_OUTPUT}"
+        echo "sarif_file=${INPUT_OUT_DIR}/probare.sarif" >> "${GITHUB_OUTPUT}"
+        echo "pch_dir=${INPUT_OUT_DIR}/pch" >> "${GITHUB_OUTPUT}"
+        echo "exit_code=${rc}" >> "${GITHUB_OUTPUT}"
+        echo "PROBARE_GATE_RC=${rc}" >> "${GITHUB_ENV}"
+
+    - name: Upload SARIF 2.1.0 to GitHub Security
+      if: always() && inputs.emit-sarif == 'true' && hashFiles(format('{0}/probare.sarif', inputs.out-dir)) != ''
+      uses: github/codeql-action/upload-sarif@v3
+      continue-on-error: true
+      with:
+        sarif_file: ${{ inputs.out-dir }}/probare.sarif
+
+    - name: Upload Signed .pch v2 Certificates
+      if: always() && inputs.emit-pch == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: probare-pch-certificates
+        path: |
+          ${{ inputs.out-dir }}/pch/*.pch
+          ${{ inputs.out-dir }}/**/triage/*.c
+          ${{ inputs.out-dir }}/**/summary.md
+        if-no-files-found: ignore
+
+    - name: Enforce Verification Gate
+      shell: bash
+      run: |
+        exit "${PROBARE_GATE_RC:-20}"

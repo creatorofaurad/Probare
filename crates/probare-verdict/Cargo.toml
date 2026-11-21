@@ -4,6 +4,7 @@ description = "Result combiner: the only place a Proved outcome can be created (
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [package.metadata.forge]

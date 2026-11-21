@@ -58,6 +58,23 @@ impl DebugInfoTable {
                                     }
                                 }
                             }
+                        } else if val_str.contains("!DILexicalBlock(")
+                            || val_str.contains("!DILexicalBlockFile(")
+                        {
+                            if let Some(file_id_str) = extract_field_ref(val_str, "file:") {
+                                if let Ok(fid) = file_id_str.parse::<u64>() {
+                                    if let Some(fname) = files.get(&fid) {
+                                        subprograms.insert(id, fname.clone());
+                                    }
+                                }
+                            } else if let Some(scope_id_str) = extract_field_ref(val_str, "scope:")
+                            {
+                                if let Ok(sid) = scope_id_str.parse::<u64>() {
+                                    if let Some(fname) = subprograms.get(&sid) {
+                                        subprograms.insert(id, fname.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -122,6 +139,72 @@ impl DebugInfoTable {
             self.locations.get(&dbg_id)
         }
     }
+
+    /// Extracts per-basic-block first source line hints for `func_name` from raw `.ll` text.
+    pub fn block_line_hints(&self, llvm_ir: &str, func_name: &str) -> HashMap<String, u32> {
+        let mut hints: HashMap<String, u32> = HashMap::new();
+        let def_marker = format!("@{func_name}(");
+        let mut in_func = false;
+        let mut cur_block = String::from("0");
+
+        for raw in llvm_ir.lines() {
+            let trimmed = raw.trim();
+            if !in_func {
+                if trimmed.starts_with("define ") && trimmed.contains(&def_marker) {
+                    in_func = true;
+                    // Count params in header to infer unnamed entry block label
+                    if let Some(open) = trimmed.find(&def_marker) {
+                        let after = &trimmed[open + def_marker.len()..];
+                        if let Some(close) = after.find(')') {
+                            let params_str = after[..close].trim();
+                            let count = if params_str.is_empty() {
+                                0
+                            } else {
+                                params_str.split(',').count()
+                            };
+                            cur_block = count.to_string();
+                        }
+                    }
+                    if let Some(dbg_id) = extract_dbg_ref(trimmed) {
+                        if let Some(loc) = self.get_location(dbg_id) {
+                            if loc.line > 0 {
+                                hints.entry(cur_block.clone()).or_insert(loc.line);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let body = trimmed.split(';').next().unwrap_or("").trim();
+            if body == "}" {
+                break;
+            }
+            if body.is_empty() {
+                continue;
+            }
+            if body.ends_with(':') && !body.contains(' ') && !body.contains('=') {
+                cur_block = body[..body.len() - 1].trim_start_matches('%').to_string();
+                continue;
+            }
+            if let Some(dbg_id) = extract_dbg_ref(body) {
+                if let Some(loc) = self.get_location(dbg_id) {
+                    if loc.line > 0 {
+                        hints.entry(cur_block.clone()).or_insert(loc.line);
+                    }
+                }
+            }
+        }
+
+        hints
+    }
+}
+
+fn extract_dbg_ref(line: &str) -> Option<u64> {
+    let idx = line.find("!dbg !")?;
+    let rest = &line[idx + "!dbg !".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
 }
 
 fn extract_field(s: &str, field: &str) -> Option<String> {

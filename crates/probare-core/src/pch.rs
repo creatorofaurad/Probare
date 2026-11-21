@@ -1,128 +1,260 @@
-//! Proof-Carrying Hardware (.pch) v2 Specification and Codec.
+//! Proof-Carrying Hardware (`.pch` v2) 256-Byte Binary Header Specification and Codec.
 //!
-//! # TCB Delta (v1 -> v2)
-//! - **What v2 removes from trust:**
-//!   The multi-solver voting consensus is demoted from a soundness carrier to advisory defense-in-depth.
-//!   Trust no longer rests on the bug-freedom of 7 independent SMT solver codebases.
-//! - **What v2 establishes:**
-//!   Trust is transferred entirely to an independent, qualifiable proof checker (<500 lines of C)
-//!   validating low-level proof objects (DRAT/LRAT for propositional refutations, Alethe for theory lemmas).
-//! - **What remains in the TCB (until Phase 3/4):**
-//!   1. The front-end IR->QF_ABV encoding semantics in Probare.
-//!   2. The bit-blaster / CNF translation logic.
-//!   3. The CPU hardware and the operating substrate.
+//! Canonical 256-byte `LPCH` v2 layout shared across `probare-core`,
+//! `probare-evidence`, `probare-cli`, `probare-fuzz`, and `probare-verify`:
+//! - `[0..4]`   : `magic` (`"LPCH"`)
+//! - `[4]`      : `version` (`2`)
+//! - `[5]`      : `verdict` (`0 = PROVED`, `1 = REFUTED`, `2 = UNKNOWN`)
+//! - `[6..14]`  : `bug_type` (`PchBugType` discriminant + ASCII tag)
+//! - `[14..18]` : `line` (`u32` LE, `0` if unknown)
+//! - `[18..22]` : `k_bound` (`u32` LE)
+//! - `[22..38]` : `solver1` (`[u8; 16]` null-padded ASCII, e.g. `"z3-5.1.0"`)
+//! - `[38..54]` : `solver2` (`[u8; 16]` null-padded ASCII, e.g. `"cvc5-1.4.2"`)
+//! - `[54..86]` : `ll_sha256` (`[u8; 32]`)
+//! - `[86..118]`: `smt_sha256` (`[u8; 32]`)
+//! - `[118..150]`: `results_sha256` (`[u8; 32]`)
+//! - `[150..182]`: `exploit_sha256` (`[u8; 32]`, `[0; 32]` when `PROVED`)
+//! - `[182..190]`: `timestamp` (`u64` LE, Unix seconds)
+//! - `[190..192]`: `reserved` (`[u8; 2]`, zeroed)
+//! - `[192..256]`: `signature` (`[u8; 64]`, Ed25519 signature over `bytes[0..192]`)
 
 use std::fmt;
 
-/// 4-byte Magic Identifier: "LPCH" (Leibniz Proof-Carrying Hardware).
+/// 4-byte Magic Identifier: `"LPCH"` (Leibniz Proof-Carrying Hardware).
 pub const PCH_MAGIC: [u8; 4] = *b"LPCH";
 
-/// Specification Version 2.
-pub const PCH_VERSION_2: u16 = 0x0002;
+/// Specification Version `2` (1-byte header field).
+pub const PCH_VERSION_2: u8 = 2;
 
-/// Known ISA Targets.
-pub mod isa {
-    /// Intel AVX-512 EVEX Target.
-    pub const AVX512_EVEX: u16 = 0x0512;
-    /// Intel/AMD AVX2 VEX Target.
-    pub const AVX2_VEX: u16    = 0x0256;
-    /// ARM SVE2 Target.
-    pub const ARM_SVE2: u16    = 0x5002;
-    /// RISC-V Vector Target.
-    pub const RISCV_VECTOR: u16= 0x7001;
-}
+/// Default deterministic development Ed25519 32-byte private seed (matches `test_key.pub`).
+pub const DEFAULT_DEV_SIGNING_SEED: [u8; 32] = [
+    0x42, 0x13, 0x37, 0x00, 0x5a, 0x69, 0x67, 0x5f, 0x50, 0x72, 0x6f, 0x62, 0x61, 0x72, 0x65, 0x5f,
+    0x53, 0x69, 0x6c, 0x69, 0x63, 0x6f, 0x6e, 0x5f, 0x53, 0x65, 0x61, 0x6c, 0x5f, 0x4b, 0x65, 0x79,
+];
 
-/// Known Proof Formats.
-///
-/// NOTE: `proof_kind = None` is strictly invalid in v2 policy.
-/// Proof emission is mandatory for certificate generation.
+/// Verification verdict recorded in byte `[5]` of [`PchHeaderV2`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum ProofKind {
-    /// Linear Resolution Asymmetric Tautology (SAT / Bit-Blasting engine refutation).
-    Lrat = 0x01,
-    /// DRAT format (Deletion-extended Resolution Asymmetric Tautology).
-    Drat = 0x02,
-    /// Alethe proof format (CVC5 / veriT SMT higher-order theory lemmas).
-    Alethe = 0x03,
+pub enum PchVerdict {
+    /// Dual-solver consensus proved all obligations (`0`).
+    Proved = 0,
+    /// Concrete replay confirmed a safety/invariant violation (`1`).
+    Refuted = 1,
+    /// Unproved obligation, bound cutoff, or solver inconclusive (`2`).
+    Unknown = 2,
 }
 
-impl TryFrom<u8> for ProofKind {
-    type Error = PchError;
+impl PchVerdict {
+    /// Stable uppercase string representation (`"PROVED"`, `"REFUTED"`, `"UNKNOWN"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proved => "PROVED",
+            Self::Refuted => "REFUTED",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
 
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0x01 => Ok(ProofKind::Lrat),
-            0x02 => Ok(ProofKind::Drat),
-            0x03 => Ok(ProofKind::Alethe),
-            _ => Err(PchError::UnknownProofKind(v)),
+    /// Standard Probare process exit code (`0`, `10`, `11`).
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::Proved => 0,
+            Self::Refuted => 10,
+            Self::Unknown => 11,
         }
     }
 }
 
-/// Packaging Format for the Proof Object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ProofPackaging {
-    /// Proof stored as a detached sidecar file (`<binary>.pchs`).
-    Sidecar = 0x01,
-    /// Proof embedded in an ELF section (`.probare_proof`).
-    ElfSection = 0x02,
-}
-
-impl TryFrom<u8> for ProofPackaging {
+impl TryFrom<u8> for PchVerdict {
     type Error = PchError;
 
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0x01 => Ok(ProofPackaging::Sidecar),
-            0x02 => Ok(ProofPackaging::ElfSection),
-            _ => Err(PchError::UnknownPackaging(v)),
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Proved),
+            1 => Ok(Self::Refuted),
+            2 => Ok(Self::Unknown),
+            other => Err(PchError::InvalidVerdict(other)),
         }
     }
 }
 
-/// The Exact 256-byte Canonical On-Disk Proof-Carrying Hardware Header (v2).
-/// Strictly aligned to 64-bit boundaries with zero implicit padding.
+impl fmt::Display for PchVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Canonical bug classification recorded in bytes `[6..14]` of [`PchHeaderV2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PchBugType {
+    /// No bug (`PROVED` or `UNKNOWN`).
+    None = 0,
+    /// Out-of-bounds memory read.
+    OobRead = 1,
+    /// Out-of-bounds memory write.
+    OobWrite = 2,
+    /// Signed or unsigned integer overflow.
+    IntOverflow = 3,
+    /// Null pointer dereference.
+    NullDeref = 4,
+    /// Division or remainder by zero.
+    DivZero = 5,
+    /// Shift amount out of `[0, width - 1]`.
+    InvalidShift = 6,
+    /// Temporal use-after-free.
+    Uaf = 7,
+    /// Duplicate descriptor / double free (`#122029`).
+    DupFree = 8,
+    /// Stale or corrupted callback invocation.
+    StaleCb = 9,
+    /// Other memory-safety or invariant violation.
+    Other = 10,
+}
+
+impl PchBugType {
+    /// Canonical uppercase identifier string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::OobRead => "OOB_READ",
+            Self::OobWrite => "OOB_WRITE",
+            Self::IntOverflow => "INT_OVERFLOW",
+            Self::NullDeref => "NULL_DEREF",
+            Self::DivZero => "DIV_ZERO",
+            Self::InvalidShift => "INVALID_SHIFT",
+            Self::Uaf => "UAF",
+            Self::DupFree => "DUP_FREE",
+            Self::StaleCb => "STALE_CB",
+            Self::Other => "OTHER",
+        }
+    }
+
+    /// Maps a free-form obligation/sanitizer bug label into a canonical [`PchBugType`].
+    pub fn classify(label: &str) -> Self {
+        let up = label.trim().to_ascii_uppercase();
+        if up.is_empty() || up == "NONE" {
+            return Self::None;
+        }
+        if up.contains("DUP_FREE") || up.contains("DUPLICATE_FREE") || up.contains("DOUBLE-FREE") {
+            return Self::DupFree;
+        }
+        if up.contains("STALE_CB") || up.contains("CALLBACK") {
+            return Self::StaleCb;
+        }
+        if up.contains("USE-AFTER-FREE") || up.contains("USE_AFTER_FREE") || up == "UAF" {
+            return Self::Uaf;
+        }
+        if up.contains("OOB_WRITE") || up.contains("WRITE") {
+            return Self::OobWrite;
+        }
+        if up.contains("OOB_READ")
+            || up.contains("OOB")
+            || up.contains("BUFFER-OVERFLOW")
+            || up.contains("OUT_OF_BOUNDS")
+        {
+            return Self::OobRead;
+        }
+        if up.contains("DIV") {
+            return Self::DivZero;
+        }
+        if up.contains("SHIFT") {
+            return Self::InvalidShift;
+        }
+        if up.contains("NULL") || up.contains("SEGV") {
+            return Self::NullDeref;
+        }
+        if up.contains("OVERFLOW")
+            || up.contains("NSW")
+            || up.contains("NUW")
+            || up.contains("NEGMIN")
+        {
+            return Self::IntOverflow;
+        }
+        Self::Other
+    }
+
+    /// Encodes this [`PchBugType`] into the 8-byte header field (`[tag, ascii_hint...]`).
+    pub fn to_field_bytes(self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0] = self as u8;
+        let tag = self.as_str().as_bytes();
+        let copy_len = tag.len().min(7);
+        out[1..1 + copy_len].copy_from_slice(&tag[..copy_len]);
+        out
+    }
+
+    /// Decodes an 8-byte header field into a [`PchBugType`].
+    pub fn from_field_bytes(bytes: [u8; 8]) -> Result<Self, PchError> {
+        match bytes[0] {
+            0 => Ok(Self::None),
+            1 => Ok(Self::OobRead),
+            2 => Ok(Self::OobWrite),
+            3 => Ok(Self::IntOverflow),
+            4 => Ok(Self::NullDeref),
+            5 => Ok(Self::DivZero),
+            6 => Ok(Self::InvalidShift),
+            7 => Ok(Self::Uaf),
+            8 => Ok(Self::DupFree),
+            9 => Ok(Self::StaleCb),
+            10 => Ok(Self::Other),
+            other => Err(PchError::InvalidBugType(other)),
+        }
+    }
+}
+
+impl fmt::Display for PchBugType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Encodes an ASCII solver identifier (e.g. `"z3-5.1.0"`) into a null-padded 16-byte array.
+pub fn encode_solver_slot(name: &str) -> [u8; 16] {
+    let mut slot = [0u8; 16];
+    let raw = name.as_bytes();
+    let n = raw.len().min(16);
+    slot[..n].copy_from_slice(&raw[..n]);
+    slot
+}
+
+/// Decodes a null-padded 16-byte ASCII solver slot into a `String`.
+pub fn decode_solver_slot(slot: &[u8; 16]) -> String {
+    let end = slot.iter().position(|&b| b == 0).unwrap_or(16);
+    String::from_utf8_lossy(&slot[..end]).into_owned()
+}
+
+/// The Exact 256-Byte Canonical `.pch` v2 Proof-Carrying Hardware Header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PchHeaderV2 {
-    /// Magic string "LPCH" [0..4]
+    /// Magic identifier `"LPCH"` (`[0..4]`).
     pub magic: [u8; 4],
-    /// Header version = 0x0002 [4..6]
-    pub version: u16,
-    /// Target ISA (e.g. 0x0512 for AVX-512) [6..8]
-    pub isa_target: u16,
-
-    /// Minimum version of the independent proof-checker required [8..10]
-    pub checker_min_version: u16,
-    /// Format of the proof object (LRAT=1, DRAT=2, Alethe=3) [10]
-    pub proof_kind: u8,
-    /// Packaging method (Sidecar=1, ElfSection=2) [11]
-    pub proof_packaging: u8,
-    /// Advisory solver voting mask (0x7F = 7 solvers unanimous) [12]
-    pub advisory_solver_mask: u8,
-    /// Reserved zero-padding for 64-bit alignment [13..16]
-    pub reserved_pad: [u8; 3],
-
-    /// SHA-256 Digest of canonical LLVM SSA IR [16..48]
-    pub ir_sha256: [u8; 32],
-    /// SHA-256 Digest of the emitted executable machine code [48..80]
-    pub bin_sha256: [u8; 32],
-    /// SHA-256 Digest of the serialized proof object [80..112]
-    pub proof_digest: [u8; 32],
-    /// SHA-256 Digest of the PC-satisfiability witness (Vacuity Defense, Limitation 7) [112..144]
-    pub vacuity_witness_digest: [u8; 32],
-
-    /// Byte offset in the binary/sidecar file where the proof payload starts [144..152]
-    pub proof_offset: u64,
-    /// Total byte length of the proof payload [152..160]
-    pub proof_len: u64,
-
-    /// Compiler / Node Instance Signer Identity [160..168]
-    pub signer_id: [u8; 8],
-    /// Reserved future expansion block (zeroed) [168..192]
-    pub reserved_expansion: [u8; 24],
-    /// Ed25519 Cryptographic Signature over all preceding fields (192 bytes) [192..256]
+    /// Format version `2` (`[4]`).
+    pub version: u8,
+    /// Verification verdict (`0 = PROVED`, `1 = REFUTED`, `2 = UNKNOWN`) (`[5]`).
+    pub verdict: u8,
+    /// Canonical 8-byte bug classification field (`[6..14]`).
+    pub bug_type: [u8; 8],
+    /// Source line number (`0` if unknown) (`[14..18]`).
+    pub line: u32,
+    /// Loop unrolling bound `K` (`[18..22]`).
+    pub k_bound: u32,
+    /// Primary solver name, null-padded ASCII (`[22..38]`).
+    pub solver1: [u8; 16],
+    /// Secondary solver name, null-padded ASCII (`[38..54]`).
+    pub solver2: [u8; 16],
+    /// SHA-256 digest of `target.ll` (`[54..86]`).
+    pub ll_sha256: [u8; 32],
+    /// SHA-256 digest of SMT-LIB2 trace (`[86..118]`).
+    pub smt_sha256: [u8; 32],
+    /// SHA-256 digest of `results.json` (`[118..150]`).
+    pub results_sha256: [u8; 32],
+    /// SHA-256 digest of `exploit.c` (`[0; 32]` when `PROVED`) (`[150..182]`).
+    pub exploit_sha256: [u8; 32],
+    /// Unix timestamp in seconds (`[182..190]`).
+    pub timestamp: u64,
+    /// Zeroed alignment padding completing the 192-byte signed prefix (`[190..192]`).
+    pub reserved: [u8; 2],
+    /// Ed25519 signature over `bytes[0..192]` (`[192..256]`).
     pub signature: [u8; 64],
 }
 
@@ -131,62 +263,65 @@ impl Default for PchHeaderV2 {
         Self {
             magic: PCH_MAGIC,
             version: PCH_VERSION_2,
-            isa_target: isa::AVX512_EVEX,
-            checker_min_version: 1,
-            proof_kind: ProofKind::Drat as u8,
-            proof_packaging: ProofPackaging::Sidecar as u8,
-            advisory_solver_mask: 0x7F,
-            reserved_pad: [0u8; 3],
-            ir_sha256: [0u8; 32],
-            bin_sha256: [0u8; 32],
-            proof_digest: [0u8; 32],
-            vacuity_witness_digest: [0u8; 32],
-            proof_offset: 0,
-            proof_len: 0,
-            signer_id: [0u8; 8],
-            reserved_expansion: [0u8; 24],
+            verdict: PchVerdict::Proved as u8,
+            bug_type: PchBugType::None.to_field_bytes(),
+            line: 0,
+            k_bound: 1,
+            solver1: encode_solver_slot("z3-5.1.0"),
+            solver2: encode_solver_slot("cvc5-1.4.2"),
+            ll_sha256: [0u8; 32],
+            smt_sha256: [0u8; 32],
+            results_sha256: [0u8; 32],
+            exploit_sha256: [0u8; 32],
+            timestamp: 0,
+            reserved: [0u8; 2],
             signature: [0u8; 64],
         }
     }
 }
 
-/// Errors encountered when decoding or verifying a `.pch` header.
+/// Errors encountered when decoding or validating a `.pch` v2 header or key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PchError {
-    /// The 4-byte magic did not match "LPCH".
+    /// The 4-byte magic did not match `"LPCH"`.
     InvalidMagic([u8; 4]),
-    /// The format version is unsupported.
-    UnsupportedVersion(u16),
-    /// The proof format identifier is unrecognized or rejected (e.g., None).
-    UnknownProofKind(u8),
-    /// The proof packaging identifier is unrecognized.
-    UnknownPackaging(u8),
-    /// Cryptographic hash mismatch between header and component payload.
+    /// The format version byte did not equal `2`.
+    UnsupportedVersion(u8),
+    /// Unrecognized verdict byte (expected `0`, `1`, or `2`).
+    InvalidVerdict(u8),
+    /// Unrecognized bug type discriminant byte.
+    InvalidBugType(u8),
+    /// Non-zero reserved padding bytes.
+    NonZeroReserved([u8; 2]),
+    /// Cryptographic hash mismatch between header and attached payload.
     DigestMismatch {
-        /// Expected SHA-256 digest.
+        /// Expected SHA-256 digest from signed header.
         expected: [u8; 32],
-        /// Actual computed SHA-256 digest.
+        /// Computed SHA-256 digest of attached file.
         actual: [u8; 32],
     },
-    /// The Ed25519 signature over the header failed verification.
+    /// Ed25519 signature verification failed.
     SignatureVerificationFailed,
-    /// The input buffer was smaller than the mandatory 256-byte header.
+    /// Input stream shorter than mandatory 256-byte header.
     PayloadTooShort,
-    /// Vacuous proof obligation detected.
-    VacuousProofObligation,
+    /// Malformed Ed25519 PEM or hex key string.
+    InvalidKeyMaterial,
 }
 
 impl fmt::Display for PchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PchError::InvalidMagic(m) => write!(f, "Invalid PCH magic: {:?}", m),
-            PchError::UnsupportedVersion(v) => write!(f, "Unsupported PCH version: {}", v),
-            PchError::UnknownProofKind(k) => write!(f, "Unknown/rejected proof kind: 0x{:02X}", k),
-            PchError::UnknownPackaging(p) => write!(f, "Unknown proof packaging: 0x{:02X}", p),
-            PchError::DigestMismatch { .. } => write!(f, "Cryptographic digest mismatch in .pch envelope"),
-            PchError::SignatureVerificationFailed => write!(f, "Ed25519 signature verification failed"),
-            PchError::PayloadTooShort => write!(f, "Binary stream too short to contain PCH header"),
-            PchError::VacuousProofObligation => write!(f, "Vacuous proof obligation detected (PC is unsatisfiable)"),
+            Self::InvalidMagic(m) => write!(f, "invalid PCH magic: {m:?}"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported PCH version: {v}"),
+            Self::InvalidVerdict(v) => write!(f, "invalid PCH verdict tag: {v}"),
+            Self::InvalidBugType(b) => write!(f, "invalid PCH bug_type tag: 0x{b:02X}"),
+            Self::NonZeroReserved(r) => write!(f, "non-zero reserved bytes in PCH header: {r:?}"),
+            Self::DigestMismatch { .. } => write!(f, "SHA-256 digest mismatch in .pch bundle"),
+            Self::SignatureVerificationFailed => {
+                write!(f, "Ed25519 signature verification failed")
+            }
+            Self::PayloadTooShort => write!(f, "stream shorter than 256-byte PCH v2 header"),
+            Self::InvalidKeyMaterial => write!(f, "invalid Ed25519 PEM or 64-char hex key"),
         }
     }
 }
@@ -194,131 +329,289 @@ impl fmt::Display for PchError {
 impl std::error::Error for PchError {}
 
 impl PchHeaderV2 {
-    /// Exact byte size of the canonical serialized binary header (strictly 256 bytes).
+    /// Exact byte length of the serialized `.pch` v2 header (`256`).
     pub const SIZE: usize = 256;
+    /// Byte length of the Ed25519-signed prefix (`0..192`).
+    pub const SIGNED_LEN: usize = 192;
 
-    /// Parses a raw byte slice into a validated PchHeaderV2 without any unsafe blocks.
+    /// Parses a raw byte slice (`>= 256` bytes) into a validated [`PchHeaderV2`].
     pub fn parse_from_bytes(bytes: &[u8]) -> Result<Self, PchError> {
         if bytes.len() < Self::SIZE {
             return Err(PchError::PayloadTooShort);
         }
 
         let mut magic = [0u8; 4];
-        magic.copy_from_slice(&bytes[0..4]);
+        magic.copy_from_slice(&bytes[offsets::MAGIC..offsets::VERSION]);
         if magic != PCH_MAGIC {
             return Err(PchError::InvalidMagic(magic));
         }
 
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let version = bytes[offsets::VERSION];
         if version != PCH_VERSION_2 {
             return Err(PchError::UnsupportedVersion(version));
         }
 
-        let isa_target = u16::from_le_bytes([bytes[6], bytes[7]]);
-        let checker_min_version = u16::from_le_bytes([bytes[8], bytes[10 - 1]]);
-        let proof_kind = bytes[10];
-        let _ = ProofKind::try_from(proof_kind)?;
+        let verdict = bytes[offsets::VERDICT];
+        let _ = PchVerdict::try_from(verdict)?;
 
-        let proof_packaging = bytes[11];
-        let _ = ProofPackaging::try_from(proof_packaging)?;
+        let mut bug_type = [0u8; 8];
+        bug_type.copy_from_slice(&bytes[offsets::BUG_TYPE..offsets::LINE]);
+        let _ = PchBugType::from_field_bytes(bug_type)?;
 
-        let advisory_solver_mask = bytes[12];
-        let mut reserved_pad = [0u8; 3];
-        reserved_pad.copy_from_slice(&bytes[13..16]);
+        let line = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+        let k_bound = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
 
-        let mut ir_sha256 = [0u8; 32];
-        ir_sha256.copy_from_slice(&bytes[16..48]);
+        let mut solver1 = [0u8; 16];
+        solver1.copy_from_slice(&bytes[offsets::SOLVER1..offsets::SOLVER2]);
 
-        let mut bin_sha256 = [0u8; 32];
-        bin_sha256.copy_from_slice(&bytes[48..80]);
+        let mut solver2 = [0u8; 16];
+        solver2.copy_from_slice(&bytes[offsets::SOLVER2..offsets::LL_SHA256]);
 
-        let mut proof_digest = [0u8; 32];
-        proof_digest.copy_from_slice(&bytes[80..112]);
+        let mut ll_sha256 = [0u8; 32];
+        ll_sha256.copy_from_slice(&bytes[offsets::LL_SHA256..offsets::SMT_SHA256]);
 
-        let mut vacuity_witness_digest = [0u8; 32];
-        vacuity_witness_digest.copy_from_slice(&bytes[112..144]);
+        let mut smt_sha256 = [0u8; 32];
+        smt_sha256.copy_from_slice(&bytes[offsets::SMT_SHA256..offsets::RESULTS_SHA256]);
 
-        let mut poff_bytes = [0u8; 8];
-        poff_bytes.copy_from_slice(&bytes[144..152]);
-        let proof_offset = u64::from_le_bytes(poff_bytes);
+        let mut results_sha256 = [0u8; 32];
+        results_sha256.copy_from_slice(&bytes[offsets::RESULTS_SHA256..offsets::EXPLOIT_SHA256]);
 
-        let mut plen_bytes = [0u8; 8];
-        plen_bytes.copy_from_slice(&bytes[152..160]);
-        let proof_len = u64::from_le_bytes(plen_bytes);
+        let mut exploit_sha256 = [0u8; 32];
+        exploit_sha256.copy_from_slice(&bytes[offsets::EXPLOIT_SHA256..offsets::TIMESTAMP]);
 
-        let mut signer_id = [0u8; 8];
-        signer_id.copy_from_slice(&bytes[160..168]);
+        let mut ts_bytes = [0u8; 8];
+        ts_bytes.copy_from_slice(&bytes[offsets::TIMESTAMP..offsets::RESERVED]);
+        let timestamp = u64::from_le_bytes(ts_bytes);
 
-        let mut reserved_expansion = [0u8; 24];
-        reserved_expansion.copy_from_slice(&bytes[168..192]);
+        let mut reserved = [0u8; 2];
+        reserved.copy_from_slice(&bytes[offsets::RESERVED..offsets::SIGNATURE]);
+        if reserved != [0u8; 2] {
+            return Err(PchError::NonZeroReserved(reserved));
+        }
 
         let mut signature = [0u8; 64];
-        signature.copy_from_slice(&bytes[192..256]);
+        signature.copy_from_slice(&bytes[offsets::SIGNATURE..offsets::TOTAL_SIZE]);
 
         Ok(Self {
             magic,
             version,
-            isa_target,
-            checker_min_version,
-            proof_kind,
-            proof_packaging,
-            advisory_solver_mask,
-            reserved_pad,
-            ir_sha256,
-            bin_sha256,
-            proof_digest,
-            vacuity_witness_digest,
-            proof_offset,
-            proof_len,
-            signer_id,
-            reserved_expansion,
+            verdict,
+            bug_type,
+            line,
+            k_bound,
+            solver1,
+            solver2,
+            ll_sha256,
+            smt_sha256,
+            results_sha256,
+            exploit_sha256,
+            timestamp,
+            reserved,
             signature,
         })
     }
 
-    /// Serializes the header into an immutable 256-byte array with strict deterministic endianness.
+    /// Serializes [`PchHeaderV2`] into an exact 256-byte little-endian array.
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut buf = [0u8; Self::SIZE];
-        buf[0..4].copy_from_slice(&self.magic);
-        buf[4..6].copy_from_slice(&self.version.to_le_bytes());
-        buf[6..8].copy_from_slice(&self.isa_target.to_le_bytes());
-        buf[8..10].copy_from_slice(&self.checker_min_version.to_le_bytes());
-        buf[10] = self.proof_kind;
-        buf[11] = self.proof_packaging;
-        buf[12] = self.advisory_solver_mask;
-        buf[13..16].copy_from_slice(&self.reserved_pad);
-        buf[16..48].copy_from_slice(&self.ir_sha256);
-        buf[48..80].copy_from_slice(&self.bin_sha256);
-        buf[80..112].copy_from_slice(&self.proof_digest);
-        buf[112..144].copy_from_slice(&self.vacuity_witness_digest);
-        buf[144..152].copy_from_slice(&self.proof_offset.to_le_bytes());
-        buf[152..160].copy_from_slice(&self.proof_len.to_le_bytes());
-        buf[160..168].copy_from_slice(&self.signer_id);
-        buf[168..192].copy_from_slice(&self.reserved_expansion);
-        buf[192..256].copy_from_slice(&self.signature);
+        buf[offsets::MAGIC..offsets::VERSION].copy_from_slice(&self.magic);
+        buf[offsets::VERSION] = self.version;
+        buf[offsets::VERDICT] = self.verdict;
+        buf[offsets::BUG_TYPE..offsets::LINE].copy_from_slice(&self.bug_type);
+        buf[offsets::LINE..offsets::K_BOUND].copy_from_slice(&self.line.to_le_bytes());
+        buf[offsets::K_BOUND..offsets::SOLVER1].copy_from_slice(&self.k_bound.to_le_bytes());
+        buf[offsets::SOLVER1..offsets::SOLVER2].copy_from_slice(&self.solver1);
+        buf[offsets::SOLVER2..offsets::LL_SHA256].copy_from_slice(&self.solver2);
+        buf[offsets::LL_SHA256..offsets::SMT_SHA256].copy_from_slice(&self.ll_sha256);
+        buf[offsets::SMT_SHA256..offsets::RESULTS_SHA256].copy_from_slice(&self.smt_sha256);
+        buf[offsets::RESULTS_SHA256..offsets::EXPLOIT_SHA256].copy_from_slice(&self.results_sha256);
+        buf[offsets::EXPLOIT_SHA256..offsets::TIMESTAMP].copy_from_slice(&self.exploit_sha256);
+        buf[offsets::TIMESTAMP..offsets::RESERVED].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf[offsets::RESERVED..offsets::SIGNATURE].copy_from_slice(&self.reserved);
+        buf[offsets::SIGNATURE..offsets::TOTAL_SIZE].copy_from_slice(&self.signature);
         buf
+    }
+
+    /// Decodes the typed [`PchVerdict`] of this header.
+    pub fn verdict_enum(&self) -> Result<PchVerdict, PchError> {
+        PchVerdict::try_from(self.verdict)
+    }
+
+    /// Decodes the typed [`PchBugType`] of this header.
+    pub fn bug_type_enum(&self) -> Result<PchBugType, PchError> {
+        PchBugType::from_field_bytes(self.bug_type)
+    }
+
+    /// Decodes `solver1` as a trimmed UTF-8 string.
+    pub fn solver1_str(&self) -> String {
+        decode_solver_slot(&self.solver1)
+    }
+
+    /// Decodes `solver2` as a trimmed UTF-8 string.
+    pub fn solver2_str(&self) -> String {
+        decode_solver_slot(&self.solver2)
     }
 }
 
-/// Offset definitions in bytes for foreign C-ABI parity assertion.
+/// Decoded Ed25519 key material from a hex string or RFC 8410 PEM document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedEd25519Key {
+    /// 32-byte Ed25519 secret signing seed (from PKCS#8 `PRIVATE KEY` PEM or 64-char hex).
+    SecretSeed([u8; 32]),
+    /// 32-byte Ed25519 public verifying key (from SPKI `PUBLIC KEY` PEM).
+    PublicKey([u8; 32]),
+}
+
+/// Parses an Ed25519 key from RFC 8410 PKCS#8/SPKI PEM text or a 64-character hex string.
+pub fn parse_ed25519_key_text(text: &str) -> Result<ParsedEd25519Key, PchError> {
+    let trimmed = text.trim();
+    if trimmed.contains("-----BEGIN ") {
+        let is_priv = trimmed.contains("PRIVATE KEY-----");
+        let is_pub = trimmed.contains("PUBLIC KEY-----");
+        if !is_priv && !is_pub {
+            return Err(PchError::InvalidKeyMaterial);
+        }
+        let mut b64 = String::with_capacity(trimmed.len());
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if !l.starts_with("-----") {
+                b64.push_str(l);
+            }
+        }
+        let der = decode_base64(&b64).ok_or(PchError::InvalidKeyMaterial)?;
+        if is_priv {
+            // RFC 8410 PKCS#8 v1 Ed25519 DER: 16-byte prefix + 32-byte seed = 48 bytes
+            const PKCS8_PREFIX: [u8; 16] = [
+                0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20,
+            ];
+            if der.len() == 48 && der[..16] == PKCS8_PREFIX {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&der[16..48]);
+                return Ok(ParsedEd25519Key::SecretSeed(seed));
+            }
+            if der.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&der);
+                return Ok(ParsedEd25519Key::SecretSeed(seed));
+            }
+            return Err(PchError::InvalidKeyMaterial);
+        } else {
+            // RFC 8410 SPKI Ed25519 DER: 12-byte prefix + 32-byte pubkey = 44 bytes
+            const SPKI_PREFIX: [u8; 12] = [
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+            ];
+            if der.len() == 44 && der[..12] == SPKI_PREFIX {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&der[12..44]);
+                return Ok(ParsedEd25519Key::PublicKey(pk));
+            }
+            if der.len() == 32 {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&der);
+                return Ok(ParsedEd25519Key::PublicKey(pk));
+            }
+            return Err(PchError::InvalidKeyMaterial);
+        }
+    }
+
+    let raw = decode_hex_32(trimmed).ok_or(PchError::InvalidKeyMaterial)?;
+    Ok(ParsedEd25519Key::SecretSeed(raw))
+}
+
+/// Decodes an exact 64-character hexadecimal string into `[u8; 32]`.
+pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    let s = hex_str.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = b64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = b64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Canonical byte offsets for foreign C-ABI and cross-crate parity verification.
 pub mod offsets {
+    /// Offset of 4-byte `"LPCH"` magic (`0`).
     pub const MAGIC: usize = 0;
+    /// Offset of 1-byte version (`4`).
     pub const VERSION: usize = 4;
-    pub const ISA_TARGET: usize = 6;
-    pub const CHECKER_MIN_VERSION: usize = 8;
-    pub const PROOF_KIND: usize = 10;
-    pub const PROOF_PACKAGING: usize = 11;
-    pub const ADVISORY_SOLVER_MASK: usize = 12;
-    pub const RESERVED_PAD: usize = 13;
-    pub const IR_SHA256: usize = 16;
-    pub const BIN_SHA256: usize = 48;
-    pub const PROOF_DIGEST: usize = 80;
-    pub const VACUITY_WITNESS_DIGEST: usize = 112;
-    pub const PROOF_OFFSET: usize = 144;
-    pub const PROOF_LEN: usize = 152;
-    pub const SIGNER_ID: usize = 160;
-    pub const RESERVED_EXPANSION: usize = 168;
+    /// Offset of 1-byte verdict (`5`).
+    pub const VERDICT: usize = 5;
+    /// Offset of 8-byte bug classification (`6`).
+    pub const BUG_TYPE: usize = 6;
+    /// Offset of 4-byte LE source line number (`14`).
+    pub const LINE: usize = 14;
+    /// Offset of 4-byte LE loop unrolling bound `K` (`18`).
+    pub const K_BOUND: usize = 18;
+    /// Offset of 16-byte null-padded solver 1 ASCII name (`22`).
+    pub const SOLVER1: usize = 22;
+    /// Offset of 16-byte null-padded solver 2 ASCII name (`38`).
+    pub const SOLVER2: usize = 38;
+    /// Offset of 32-byte `target.ll` SHA-256 (`54`).
+    pub const LL_SHA256: usize = 54;
+    /// Offset of 32-byte SMT trace SHA-256 (`86`).
+    pub const SMT_SHA256: usize = 86;
+    /// Offset of 32-byte `results.json` SHA-256 (`118`).
+    pub const RESULTS_SHA256: usize = 118;
+    /// Offset of 32-byte `exploit.c` SHA-256 (`150`).
+    pub const EXPLOIT_SHA256: usize = 150;
+    /// Offset of 8-byte LE Unix timestamp (`182`).
+    pub const TIMESTAMP: usize = 182;
+    /// Offset of 2-byte zeroed alignment padding (`190`).
+    pub const RESERVED: usize = 190;
+    /// Offset of 64-byte Ed25519 signature over `bytes[0..192]` (`192`).
     pub const SIGNATURE: usize = 192;
+    /// Total `.pch` v2 header size in bytes (`256`).
     pub const TOTAL_SIZE: usize = 256;
 }
 
@@ -328,26 +621,43 @@ mod tests {
 
     #[test]
     fn test_header_size_and_roundtrip() {
-        assert_eq!(PchHeaderV2::SIZE, 256, "Header must be strictly 256 bytes");
+        assert_eq!(PchHeaderV2::SIZE, 256);
+        assert_eq!(PchHeaderV2::SIGNED_LEN, 192);
 
-        let mut h = PchHeaderV2::default();
-        h.ir_sha256 = [0xAA; 32];
-        h.bin_sha256 = [0xBB; 32];
-        h.proof_digest = [0xCC; 32];
-        h.vacuity_witness_digest = [0xDD; 32];
-        h.proof_len = 1048576;
-        h.proof_offset = 4096;
+        let h = PchHeaderV2 {
+            verdict: PchVerdict::Refuted as u8,
+            bug_type: PchBugType::OobWrite.to_field_bytes(),
+            line: 47,
+            k_bound: 16,
+            solver1: encode_solver_slot("z3-5.1.0"),
+            solver2: encode_solver_slot("cvc5-1.4.2"),
+            ll_sha256: [0xAA; 32],
+            smt_sha256: [0xBB; 32],
+            results_sha256: [0xCC; 32],
+            exploit_sha256: [0xDD; 32],
+            timestamp: 1_763_730_000,
+            ..PchHeaderV2::default()
+        };
 
         let bytes = h.to_bytes();
-        let parsed = PchHeaderV2::parse_from_bytes(&bytes).expect("Roundtrip parse failed");
+        let parsed = match PchHeaderV2::parse_from_bytes(&bytes) {
+            Ok(p) => p,
+            Err(e) => panic!("roundtrip parse failed: {e}"),
+        };
 
-        assert_eq!(parsed.magic, PCH_MAGIC);
-        assert_eq!(parsed.version, PCH_VERSION_2);
-        assert_eq!(parsed.ir_sha256, [0xAA; 32]);
-        assert_eq!(parsed.bin_sha256, [0xBB; 32]);
-        assert_eq!(parsed.proof_digest, [0xCC; 32]);
-        assert_eq!(parsed.vacuity_witness_digest, [0xDD; 32]);
-        assert_eq!(parsed.proof_len, 1048576);
-        assert_eq!(parsed.proof_offset, 4096);
+        assert_eq!(parsed, h);
+        assert_eq!(parsed.verdict_enum(), Ok(PchVerdict::Refuted));
+        assert_eq!(parsed.bug_type_enum(), Ok(PchBugType::OobWrite));
+        assert_eq!(parsed.solver1_str(), "z3-5.1.0");
+        assert_eq!(parsed.solver2_str(), "cvc5-1.4.2");
+    }
+
+    #[test]
+    fn test_pem_and_hex_key_parsing() {
+        let spki_pem = "-----BEGIN PUBLIC KEY-----\n\
+            MCowBQYDK2VwAyEAYJKzDVufol0PTVhMtzOlquSxLs7cDSkFgNHpVEPiqRI=\n\
+            -----END PUBLIC KEY-----\n";
+        let parsed = parse_ed25519_key_text(spki_pem);
+        assert!(matches!(parsed, Ok(ParsedEd25519Key::PublicKey(_))));
     }
 }

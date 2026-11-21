@@ -7,8 +7,8 @@
 //! Refuting this invariant guarantees compiler correctness: an equivalence mismatch
 //! yields a counterexample model pointing to the corrupt lane and register configuration.
 
-use probare_ir::{Formula, Sort, Term};
 use crate::ir::{EvexMasking, EvexOpcode, VerifiedEvexNode};
+use probare_ir::{Formula, Sort, Term};
 
 /// Generates the QF_BV translation validation formula for an EVEX instruction node.
 ///
@@ -46,7 +46,11 @@ pub fn generate_translation_validation_formula(
         let scalar_result = match node.opcode {
             EvexOpcode::Fma231 => {
                 // IEEE 754 fused multiply-add: single rounding at the end.
-                Term::Fma(Box::new(src1_i), Box::new(src2_i), Box::new(dest_old_i.clone()))
+                Term::Fma(
+                    Box::new(src1_i),
+                    Box::new(src2_i),
+                    Box::new(dest_old_i.clone()),
+                )
             }
             EvexOpcode::Add => Term::BVAdd(Box::new(src1_i), Box::new(src2_i)),
             EvexOpcode::Mul => Term::BVMul(Box::new(src1_i), Box::new(src2_i)),
@@ -78,10 +82,7 @@ pub fn generate_translation_validation_formula(
         let lane_correct = Formula::Eq(Box::new(evex_result), Box::new(scalar_result));
 
         // When mask is active, evex must match scalar result
-        let active_correct = Formula::Implies(
-            Box::new(mask_is_set),
-            Box::new(lane_correct),
-        );
+        let active_correct = Formula::Implies(Box::new(mask_is_set), Box::new(lane_correct));
 
         lane_checks.push(active_correct);
     }

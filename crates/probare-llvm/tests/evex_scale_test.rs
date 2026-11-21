@@ -1,5 +1,7 @@
 //! Integration test proving translation validation at scale with EVEX object emission.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use probare_evex::object_emitter::emit_object_file;
 use probare_llvm::{lower_and_validate_evex, parse_module};
 use std::path::Path;
@@ -28,7 +30,8 @@ entry:
     assert!(!emission.assembly_output.is_empty());
 
     // 2. Format assembly for llvm-mc
-    let mut asm_text = String::from(".text\n.globl sparse_accumulate_loop\nsparse_accumulate_loop:\n");
+    let mut asm_text =
+        String::from(".text\n.globl sparse_accumulate_loop\nsparse_accumulate_loop:\n");
     for line in &emission.assembly_output {
         asm_text.push_str("    ");
         asm_text.push_str(line);
@@ -42,6 +45,10 @@ entry:
         std::fs::create_dir_all(parent).ok();
     }
     let emit_res = emit_object_file(&asm_text, out_obj);
-    assert!(emit_res.is_ok(), "Object emission failed: {:?}", emit_res.err());
+    assert!(
+        emit_res.is_ok(),
+        "Object emission failed: {:?}",
+        emit_res.err()
+    );
     assert!(out_obj.exists(), "Object file should exist");
 }

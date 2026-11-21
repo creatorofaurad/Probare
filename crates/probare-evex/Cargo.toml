@@ -1,9 +1,10 @@
 [package]
 name = "probare-evex"
 description = "Verified EVEX Lowering and SMT Translation Validator for AVX-512 K-predication"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

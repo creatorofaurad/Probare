@@ -5,6 +5,8 @@
 //! no other crate can forge a "proved" result. Keep this crate tiny, pure and
 //! exhaustively tested.
 
+#![forbid(unsafe_code)]
+
 use probare_core::mutant;
 
 /// What one solver said about the negated verification condition.
@@ -140,18 +142,25 @@ pub enum Outcome {
     PossibleViolation,
     /// 6. UNKNOWN: solvers inconclusive, timeout, or no obligations.
     Unknown(UnknownReason),
+    /// 6b. PROVED_SINGLE_SOLVER: advisory single-solver UNSAT or CHC invariant without
+    /// dual-solver consensus. Never satisfies `is_proved()`, never maps to exit code 0,
+    /// and never satisfies `.pch` dual-solver consensus requirements.
+    ProvedSingleSolver {
+        /// Identifier of the single solver backend used.
+        solver: String,
+        /// Optional advisory detail (e.g., synthesized Spacer Horn invariant).
+        detail: Option<String>,
+    },
     /// 7. PROVED: both solvers unsat, approved versions, all obligations verified.
     Proved(ProvedToken),
-    /// 8. UNBOUNDED_PROVED: inductive invariant synthesized and proved for infinite depth.
-    UnboundedProved(String),
     /// Legacy alias retained during transition to RefutedConfirmed.
     Refuted,
 }
 
 impl Outcome {
-    /// True only for `Proved`.
+    /// True only for dual-solver consensus `Proved(ProvedToken)`.
     pub fn is_proved(&self) -> bool {
-        matches!(self, Outcome::Proved(_) | Outcome::UnboundedProved(_))
+        matches!(self, Outcome::Proved(_))
     }
 
     /// Precedence rank in the verdict aggregation lattice (lower number = higher precedence).
@@ -160,7 +169,7 @@ impl Outcome {
     /// 3. ERROR
     /// 4. UNSUPPORTED
     /// 5. POSSIBLE_VIOLATION
-    /// 6. UNKNOWN
+    /// 6. UNKNOWN / PROVED_SINGLE_SOLVER
     /// 7. PROVED
     pub fn precedence_rank(&self) -> u8 {
         match self {
@@ -169,8 +178,8 @@ impl Outcome {
             Outcome::Error(_) => 3,
             Outcome::Unsupported { .. } => 4,
             Outcome::PossibleViolation => 5,
-            Outcome::Unknown(_) => 6,
-            Outcome::Proved(_) | Outcome::UnboundedProved(_) => 7,
+            Outcome::Unknown(_) | Outcome::ProvedSingleSolver { .. } => 6,
+            Outcome::Proved(_) => 7,
         }
     }
 
@@ -178,7 +187,7 @@ impl Outcome {
     pub fn code(&self) -> &'static str {
         match self {
             Outcome::Proved(_) => "proved",
-            Outcome::UnboundedProved(_) => "unbounded_proved",
+            Outcome::ProvedSingleSolver { .. } => "proved_single_solver",
             Outcome::RefutedConfirmed { .. } | Outcome::Refuted => "refuted",
             Outcome::SolverDisagreement => "solver_disagreement",
             Outcome::Error(_) => "error",
@@ -462,6 +471,16 @@ pub fn aggregate(outcomes: &[Outcome]) -> Outcome {
     // 7. PROVED (only if ALL are Proved and non-empty)
     if outcomes.iter().all(|o| o.is_proved()) {
         Outcome::Proved(ProvedToken { _private: () })
+    } else if outcomes
+        .iter()
+        .all(|o| o.is_proved() || matches!(o, Outcome::ProvedSingleSolver { .. }))
+    {
+        for o in outcomes {
+            if matches!(o, Outcome::ProvedSingleSolver { .. }) {
+                return o.clone();
+            }
+        }
+        Outcome::Unknown(UnknownReason::SolverUnknown)
     } else {
         Outcome::Unknown(UnknownReason::SolverUnknown)
     }

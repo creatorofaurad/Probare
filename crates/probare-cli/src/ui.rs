@@ -1,10 +1,10 @@
 //! Terminal UI rendering for enterprise-grade verification output.
 
-use std::time::Duration;
+use comfy_table::presets::UTF8_FULL;
+use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table};
 use console::{style, Style};
 use indicatif::{ProgressBar, ProgressStyle};
-use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table};
-use comfy_table::presets::UTF8_FULL;
+use std::time::Duration;
 
 /// Obligation result presentation struct for results table rendering.
 pub struct ObligationView {
@@ -20,14 +20,20 @@ pub fn print_banner() {
     let dim_style = Style::new().dim();
 
     println!();
-    println!("{}", cyan_style.apply_to("  ╭────────────────────────────────────────╮"));
+    println!(
+        "{}",
+        cyan_style.apply_to("  ╭────────────────────────────────────────╮")
+    );
     println!(
         "{}  {}  {}",
         cyan_style.apply_to("  │"),
         style("PROBARE v1.0.0").bold().white(),
         dim_style.apply_to("[ Deterministic SMT ]  │")
     );
-    println!("{}", cyan_style.apply_to("  ╰────────────────────────────────────────╯"));
+    println!(
+        "{}",
+        cyan_style.apply_to("  ╰────────────────────────────────────────╯")
+    );
     println!();
 }
 
@@ -83,7 +89,12 @@ pub fn print_results_table(target_name: &str, obligations: &[ObligationView]) {
         ]);
     }
 
-    println!("  {}", style(format!("Target: {}", target_name)).bold().underlined());
+    println!(
+        "  {}",
+        style(format!("Target: {}", target_name))
+            .bold()
+            .underlined()
+    );
     println!("{table}");
     println!();
 }
@@ -102,9 +113,11 @@ pub fn print_verdict(
             println!(
                 "  {} {}",
                 style("✓ Verdict:").bold().green(),
-                style(format!("INDUCTIVE INVARIANT PROVED (Infinite Depth) ({duration_str})"))
-                    .bold()
-                    .green()
+                style(format!(
+                    "INDUCTIVE INVARIANT PROVED (Infinite Depth) ({duration_str})"
+                ))
+                .bold()
+                .green()
             );
             if let Some(inv) = synthesized_inv {
                 println!(
@@ -118,7 +131,9 @@ pub fn print_verdict(
             println!(
                 "  {} {}",
                 style("✖ Verdict:").bold().red(),
-                style(format!("VULNERABILITY PROVED ({duration_str})")).bold().red()
+                style(format!("VULNERABILITY PROVED ({duration_str})"))
+                    .bold()
+                    .red()
             );
             if let Some(ce) = counter_example {
                 println!(
@@ -132,14 +147,18 @@ pub fn print_verdict(
             println!(
                 "  {} {}",
                 style("✓ Verdict:").bold().green(),
-                style(format!("MATHEMATICALLY SAFE ({duration_str})")).bold().green()
+                style(format!("MATHEMATICALLY SAFE ({duration_str})"))
+                    .bold()
+                    .green()
             );
         }
         other => {
             println!(
                 "  {} {}",
                 style("? Verdict:").bold().yellow(),
-                style(format!("INCONCLUSIVE [{other}] ({duration_str})")).bold().yellow()
+                style(format!("INCONCLUSIVE [{other}] ({duration_str})"))
+                    .bold()
+                    .yellow()
             );
         }
     }

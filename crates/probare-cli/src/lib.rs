@@ -6,8 +6,9 @@ pub mod repro;
 
 pub use pipeline::{
     driver_to_verdict_answer, model_value_to_interp_value, report_to_data, verify_function,
-    verify_program, verify_source, FunctionResult, MockRunner, ObligationResult, PipelineConfig,
-    PipelineError, SolverBackend, VerificationReport,
+    verify_function_with_assumptions, verify_program, verify_program_with_assumptions,
+    verify_source, verify_source_with_assumptions, FunctionResult, MockRunner, ObligationResult,
+    PipelineConfig, PipelineError, SolverBackend, VerificationReport,
 };
 pub use probare_driver::{Model, ModelValue, SolverAnswer};
 
@@ -30,9 +31,11 @@ pub mod exit {
     /// Exposes no wildcard arm so new variants trigger a compile error.
     pub fn exit_code_for(outcome: &Outcome) -> u8 {
         match outcome {
-            Outcome::Proved(_) | Outcome::UnboundedProved(_) => PROVED,
+            Outcome::Proved(_) => PROVED,
             Outcome::RefutedConfirmed { .. } | Outcome::Refuted => REFUTED,
-            Outcome::Unknown(_) | Outcome::PossibleViolation => UNKNOWN,
+            Outcome::Unknown(_)
+            | Outcome::PossibleViolation
+            | Outcome::ProvedSingleSolver { .. } => UNKNOWN,
             Outcome::Error(_) | Outcome::Unsupported { .. } | Outcome::SolverDisagreement => ERROR,
         }
     }

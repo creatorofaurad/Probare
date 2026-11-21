@@ -99,16 +99,10 @@ pub fn emit_chc(
 
     // 2. Declare Uninterpreted Relation `inv`
     // Represents the candidate inductive invariant envelope.
-    let rel_param_sorts: Vec<String> = sorted_current
-        .iter()
-        .map(|(_, s)| emit_sort(s))
-        .collect();
+    let rel_param_sorts: Vec<String> = sorted_current.iter().map(|(_, s)| emit_sort(s)).collect();
     let rel_sort_signature = rel_param_sorts.join(" ");
 
-    out.push_str(&format!(
-        "(declare-rel inv ({}))\n\n",
-        rel_sort_signature
-    ));
+    out.push_str(&format!("(declare-rel inv ({}))\n\n", rel_sort_signature));
 
     // Variable list formatted for relation call: (inv v1 v2 ...)
     let current_call_args: Vec<String> = sorted_current
@@ -121,12 +115,8 @@ pub fn emit_chc(
     let next_call_args: Vec<String> = sorted_current
         .iter()
         .map(|(n, _)| {
-            let next_name = format!("{}_next", n);
-            if next_vars.contains_key(&next_name) {
-                format_symbol(&next_name)
-            } else {
-                format_symbol(&next_name)
-            }
+            let _ = &next_vars;
+            format_symbol(&format!("{n}_next"))
         })
         .collect();
     let inv_next_call = format!("(inv {})", next_call_args.join(" "));
@@ -174,7 +164,10 @@ pub fn emit_chc(
     // Init(V) => Inv(V)
     out.push_str("; --- Clause 1: Base Case (Initiation) ---\n");
     if quant_current.is_empty() {
-        out.push_str(&format!("(assert (=> {} {}))\n\n", init_str, inv_current_call));
+        out.push_str(&format!(
+            "(assert (=> {} {}))\n\n",
+            init_str, inv_current_call
+        ));
     } else {
         out.push_str(&format!(
             "(assert (forall ({})\n  (=> {}\n      {})))\n\n",
@@ -207,7 +200,10 @@ pub fn emit_chc(
     // Inv(V) => Safe(V)
     out.push_str("; --- Clause 3: Safety Invariant Query ---\n");
     if quant_current.is_empty() {
-        out.push_str(&format!("(assert (=> {} {}))\n\n", inv_current_call, safe_str));
+        out.push_str(&format!(
+            "(assert (=> {} {}))\n\n",
+            inv_current_call, safe_str
+        ));
     } else {
         out.push_str(&format!(
             "(assert (forall ({})\n  (=> {}\n      {})))\n\n",
@@ -309,6 +305,7 @@ pub fn parse_invariant(stdout: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use probare_ir::Term;
@@ -329,7 +326,10 @@ mod tests {
         // Trans: x_next == x + 1
         let trans = Formula::Eq(
             Box::new(x_next.clone()),
-            Box::new(Term::BVAdd(Box::new(x.clone()), Box::new(Term::BitVecLit(1, 32)))),
+            Box::new(Term::BVAdd(
+                Box::new(x.clone()),
+                Box::new(Term::BitVecLit(1, 32)),
+            )),
         );
 
         // Safe: x >= 0 (in unsigned bitvector, always true, or x <= 1000)

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 mod ui;
 
 use probare_cli::exit;
-use probare_cli::{report_to_data, verify_source, PipelineConfig};
+use probare_cli::{report_to_data, PipelineConfig};
 
 const USAGE: &str = "\
 usage: probare <command> [options]
@@ -39,17 +39,19 @@ fn verify_trusted_computing_base() -> Result<(), String> {
     let map: std::collections::HashMap<String, String> =
         serde_json::from_str(&content).map_err(|e| e.to_string())?;
 
-    let search_paths = [
-        "/usr/local/bin",
-        "/home/charles/.local/bin",
-        "/usr/bin",
-        "/bin",
+    let mut search_paths = vec![
+        std::path::PathBuf::from("/usr/local/bin"),
+        std::path::PathBuf::from("/usr/bin"),
+        std::path::PathBuf::from("/bin"),
     ];
+    if let Ok(home) = std::env::var("HOME") {
+        search_paths.push(std::path::PathBuf::from(home).join(".local/bin"));
+    }
 
     for (bin_name, expected_hash) in map {
         let mut found_path = None;
         for dir in &search_paths {
-            let p = std::path::Path::new(dir).join(&bin_name);
+            let p = dir.join(&bin_name);
             if p.exists() {
                 found_path = Some(p);
                 break;
@@ -212,7 +214,7 @@ fn run_check(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut _active_assumptions = Vec::new();
+    let mut active_assumptions = Vec::new();
     if let Some(ref af) = assume_file {
         let toml_str = match fs::read_to_string(af) {
             Ok(s) => s,
@@ -222,7 +224,7 @@ fn run_check(args: &[String]) -> ExitCode {
             }
         };
         match probare_assume::parse_assumptions(&toml_str) {
-            Ok(a) => _active_assumptions = a,
+            Ok(a) => active_assumptions = a,
             Err(e) => {
                 eprintln!("assumption_file_invalid: {e}");
                 return ExitCode::from(exit::ERROR);
@@ -239,15 +241,26 @@ fn run_check(args: &[String]) -> ExitCode {
     };
 
     let config = PipelineConfig::default();
-    let report = match verify_source(&source, &config) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("verification error: {e}");
-            return ExitCode::from(exit::ERROR);
-        }
-    };
+    let report =
+        match probare_cli::verify_source_with_assumptions(&source, &config, &active_assumptions) {
+            Ok(r) => r,
+            Err(probare_cli::PipelineError::Assumption(e)) => {
+                eprintln!("assumption_file_invalid: {e}");
+                return ExitCode::from(exit::ERROR);
+            }
+            Err(e) => {
+                eprintln!("verification error: {e}");
+                return ExitCode::from(exit::ERROR);
+            }
+        };
 
-    let report_data = report_to_data(&report);
+    let mut report_data = report_to_data(&report);
+    if report_data.vacuous && !active_assumptions.is_empty() {
+        eprintln!("VacuityWarning: active assumptions make preconditions unsatisfiable");
+        if report_data.reason.is_none() {
+            report_data.reason = Some("VacuityWarning".to_string());
+        }
+    }
 
     match format {
         OutputFormat::Json => {
@@ -327,8 +340,11 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
                 match args[i + 1].as_str() {
                     "text" => format = OutputFormat::Text,
                     "json" => format = OutputFormat::Json,
+                    "sarif" => format = OutputFormat::Sarif,
                     other => {
-                        eprintln!("error: unsupported format '{other}'. Choose text or json.");
+                        eprintln!(
+                            "error: unsupported format '{other}'. Choose text, json, or sarif."
+                        );
                         return ExitCode::from(exit::USAGE);
                     }
                 }
@@ -417,10 +433,18 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
         } else {
             solver.as_deref().unwrap_or("dual")
         };
-        s.set_message(format!("Routing SMT obligations to {} backend...", solver_label));
+        s.set_message(format!(
+            "Routing SMT obligations to {} backend...",
+            solver_label
+        ));
     }
 
-    let report = probare_llvm::verify_module_with_options(&source, unwind_bound, solver.as_deref(), unbounded);
+    let report = probare_llvm::verify_module_with_options(
+        &source,
+        unwind_bound,
+        solver.as_deref(),
+        unbounded,
+    );
     let elapsed = start_time.elapsed();
 
     if let Some(s) = sp {
@@ -432,29 +456,8 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
             println!("{}", llvm_report_json(&report));
         }
         OutputFormat::Sarif => {
-            println!("{}: {}", report.outcome.code(), path_str);
-            if let probare_verdict::Outcome::Unsupported { construct, .. } = &report.outcome {
-                eprintln!("  [DIAGNOSTIC] Unsupported construct: '{construct}'");
-            } else if let probare_verdict::Outcome::Error(reason) = &report.outcome {
-                eprintln!("  [DIAGNOSTIC] Error reason: '{reason:?}'");
-            }
-            println!("  unwind_bound: {}", report.unwind_bound);
-            for f in &report.functions {
-                println!("  function {}: {}", f.name, f.outcome.code());
-                for ob in &f.obligations {
-                    if !ob.outcome.is_proved() {
-                        println!(
-                            "    obligation {} ({}): {}",
-                            ob.label,
-                            ob.kind,
-                            ob.outcome.code()
-                        );
-                    }
-                }
-            }
-            if !report.functions.is_empty() || report.outcome.is_proved() {
-                println!("  replay_engine: {}", report.replay_engine);
-            }
+            let report_data = llvm_report_to_data(&report);
+            println!("{}", probare_report::emit_sarif(&report_data, &path_str));
         }
         OutputFormat::Text => {
             let mut first_counterexample: Option<String> = None;
@@ -495,7 +498,7 @@ fn run_verify_ll(args: &[String]) -> ExitCode {
             }
 
             let syn_inv = match &report.outcome {
-                probare_verdict::Outcome::UnboundedProved(inv) => Some(inv.as_str()),
+                probare_verdict::Outcome::ProvedSingleSolver { detail, .. } => detail.as_deref(),
                 _ => None,
             };
 
@@ -657,9 +660,9 @@ fn run_audit(args: &[String]) -> ExitCode {
         }
     };
 
-    // 2. Run Formal Verification backed by the 7-Solver Omni-Consensus Pantheon
-    println!("[Leibniz] Running formal verification (K={unwind_bound}, Engine=Omni-Consensus Pantheon 7-Solver)...");
-    let report = probare_llvm::verify_module_with_options(&ir_source, unwind_bound, Some("pantheon"), false);
+    // 2. Run Formal Verification backed by Dual-Solver Consensus (Z3 + cvc5)
+    println!("[Leibniz] Running formal verification (K={unwind_bound}, Engine=Dual-Solver Consensus Z3+cvc5)...");
+    let report = probare_llvm::verify_module_with_options(&ir_source, unwind_bound, None, false);
 
     // 3. Generate Cryptographic Evidence Manifest
     println!("[Leibniz] Generating cryptographic evidence manifest...");
@@ -865,6 +868,80 @@ fn run_audit(args: &[String]) -> ExitCode {
     ExitCode::from(exit::exit_code_for(&report.outcome))
 }
 
+/// Converts an LLVM verification report into [`probare_report::ReportData`] for SARIF emission.
+fn llvm_report_to_data(
+    report: &probare_llvm::LlvmVerificationReport,
+) -> probare_report::ReportData {
+    let mut functions = Vec::new();
+    let mut next_id: usize = 0;
+
+    for f in &report.functions {
+        let mut obligations = Vec::new();
+        for ob in &f.obligations {
+            let line = ob.source_line.unwrap_or(0) as usize;
+            let reason = match &ob.outcome {
+                probare_verdict::Outcome::Unsupported { construct, .. } => Some(construct.clone()),
+                probare_verdict::Outcome::Unknown(r) => Some(format!("{r:?}")),
+                probare_verdict::Outcome::Error(r) => Some(format!("{r:?}")),
+                _ if ob.source_line.is_some() => Some(format!("line {}", line)),
+                _ => Some(ob.kind.clone()),
+            };
+            obligations.push(probare_report::ObligationData {
+                id: next_id,
+                label: ob.label.clone(),
+                span_start: line,
+                span_end: line,
+                outcome: ob.outcome.code().to_string(),
+                reason,
+                z3_answer: ob.z3_answer.clone(),
+                cvc5_answer: ob.cvc5_answer.clone(),
+                replay_result: ob.replay_result.clone(),
+                solver_text: String::new(),
+                model_json: None,
+                solver_unsound_suspected: matches!(
+                    ob.outcome,
+                    probare_verdict::Outcome::RefutedConfirmed {
+                        solver_unsound_suspected: true
+                    }
+                ),
+                replay_defaulted_params: Vec::new(),
+            });
+            next_id += 1;
+        }
+        functions.push(probare_report::FunctionData {
+            name: f.name.clone(),
+            outcome: f.outcome.code().to_string(),
+            vacuous: false,
+            obligations,
+        });
+    }
+
+    let (z3_ver, z3_app) = probare_driver::get_solver_version_info(std::path::Path::new("z3"));
+    let (cvc5_ver, cvc5_app) =
+        probare_driver::get_solver_version_info(std::path::Path::new("cvc5"));
+
+    probare_report::ReportData {
+        spec_version: probare_core::SPEC_VERSION.to_string(),
+        schema_version: probare_report::REPORT_SCHEMA_VERSION.to_string(),
+        outcome: report.outcome.code().to_string(),
+        reason: None,
+        vacuous: false,
+        solvers: vec![
+            probare_report::SolverReportInfo {
+                name: "z3".to_string(),
+                version: z3_ver,
+                approved: z3_app,
+            },
+            probare_report::SolverReportInfo {
+                name: "cvc5".to_string(),
+                version: cvc5_ver,
+                approved: cvc5_app,
+            },
+        ],
+        functions,
+    }
+}
+
 /// Emits a JSON report for the LLVM IR (C-path) verification result.
 fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
     use probare_report::escape_json;
@@ -934,7 +1011,11 @@ fn llvm_report_json(report: &probare_llvm::LlvmVerificationReport) -> String {
                     first = false;
                     let val_str = match val {
                         probare_driver::ModelValue::BitVec { value, width } => {
-                            format!("\"#x{:0width$x}\"", value, width = ((*width + 3) / 4) as usize)
+                            format!(
+                                "\"#x{:0width$x}\"",
+                                value,
+                                width = ((*width + 3) / 4) as usize
+                            )
                         }
                         probare_driver::ModelValue::Bool(b) => b.to_string(),
                         _ => "\"unknown\"".to_string(),
@@ -1007,10 +1088,16 @@ subcommands:
                 }
             }
 
-            println!("[PCH] Bundling and cryptographically sealing evidence in {}...", target_dir.display());
+            println!(
+                "[PCH] Bundling and cryptographically sealing evidence in {}...",
+                target_dir.display()
+            );
             match probare_cli::pch::generate_pch(target_dir, &output_pch) {
                 Ok(()) => {
-                    println!("[PCH] ✓ Cryptographic PCH Artifact Generated: {}", output_pch.display());
+                    println!(
+                        "[PCH] ✓ Cryptographic PCH Artifact Generated: {}",
+                        output_pch.display()
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -1025,7 +1112,10 @@ subcommands:
                 return ExitCode::from(exit::USAGE);
             }
             let pch_path = std::path::Path::new(&args[1]);
-            println!("[PCH] Verifying cryptographic seal for {}...", pch_path.display());
+            println!(
+                "[PCH] Verifying cryptographic seal for {}...",
+                pch_path.display()
+            );
             match probare_cli::pch::verify_pch(pch_path) {
                 Ok(true) => {
                     println!("[PCH] ✓ VERIFIED: Cryptographic Ed25519 signature & SHA-256 payload integrity valid.");

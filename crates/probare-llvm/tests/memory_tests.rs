@@ -141,12 +141,53 @@ define i32 @f() {\n\
     assert_eq!(m.structs[0].1.fields[1].1, 4, "i32 field at offset 4");
 }
 
-// SPEC: T8.R008
+// SPEC: T8.R008 (updated in Phase 1: opaque ptr -> BV64 symbol; dereferenced ptr -> monolithic memory)
 #[test]
-fn pointer_param_is_unsupported() {
-    let src = "define i32 @f(ptr %p) {\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n";
-    let rep = verify(src);
-    assert_eq!(rep.outcome.code(), "unsupported", "report: {rep:#?}");
+fn pointer_param_opaque_and_dereferenced_modeled() {
+    // 1. Opaque pointer parameter (passed to callee, never dereferenced) -> BV64 symbol, PROVED
+    let opaque_src = "\
+define i32 @callee(ptr %h, i32 %x) {\n\
+  %ok = icmp slt i32 %x, 100\n\
+  call void @__probare_requires(i1 %ok)\n\
+  %r = add nsw i32 %x, 1\n\
+  ret i32 %r\n\
+}\n\
+define i32 @caller(ptr %ctx) {\n\
+  %r = call i32 @callee(ptr %ctx, i32 41)\n\
+  ret i32 %r\n\
+}\n";
+    let opaque_rep = verify(opaque_src);
+    assert_eq!(
+        opaque_rep.outcome.code(),
+        "proved",
+        "opaque pointer parameter must be modeled as BV64 and prove: {opaque_rep:#?}"
+    );
+
+    // 2. Dereferenced pointer parameter with no size contract -> REFUTED (Oob)
+    let deref_unguarded = "define i32 @f(ptr %p) {\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n";
+    let deref_rep = verify(deref_unguarded);
+    assert_eq!(
+        deref_rep.outcome.code(),
+        "refuted",
+        "unguarded dereferenced pointer parameter must refute Oob: {deref_rep:#?}"
+    );
+
+    // 3. Dereferenced pointer parameter guarded by __probare_requires(p.size >= 4) -> PROVED
+    let deref_guarded = "; __probare_requires(p.size >= 4)\ndefine i32 @f_safe(ptr %p) {\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n";
+    let guarded_rep = verify(deref_guarded);
+    assert_eq!(
+        guarded_rep.outcome.code(),
+        "proved",
+        "guarded dereferenced pointer parameter must prove: {guarded_rep:#?}"
+    );
+
+    // 4. Single-solver invocation must NEVER mint ProvedToken (returns proved_single_solver)
+    let single_rep = probare_llvm::verify_module_with_solver(deref_guarded, 8, Some("z3"));
+    assert_eq!(single_rep.outcome.code(), "proved_single_solver");
+    assert!(
+        !single_rep.outcome.is_proved(),
+        "single-solver mode must never satisfy Outcome::is_proved()"
+    );
 }
 
 // SPEC: T8.R009

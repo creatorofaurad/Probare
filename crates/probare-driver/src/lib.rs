@@ -17,4 +17,4 @@ pub use parse::{parse_answer, SolverAnswer};
 pub use runner::{is_available, run_solver, SolverConfig, SolverKind, MAX_OUTPUT_BYTES};
 
 /// External programs Probare shells out to.
-pub const REQUIRED_TOOLS: [&str; 3] = ["why3", "z3", "cvc5"];
+pub const REQUIRED_TOOLS: [&str; 2] = ["z3", "cvc5"];

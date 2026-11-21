@@ -1,7 +1,18 @@
 [package]
 name = "probare-solver"
-version = "0.1.0"
-edition = "2021"
+description = "SMT-LIB2 DAG-compressing emitter, async solver router, and optional Pantheon bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+pantheon-ffi = []
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

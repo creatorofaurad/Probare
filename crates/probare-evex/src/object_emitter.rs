@@ -1,22 +1,20 @@
-//! Object file emitter using llvm-mc for AVX-512 EVEX targets.
+//! Object file emitter using `llvm-mc` for AVX-512 EVEX targets.
 
 use std::path::Path;
 use std::process::Command;
 
-/// Emits an ELF object file from AVX-512 assembly via llvm-mc.
+/// Emits an ELF object file from AVX-512 assembly via `llvm-mc`.
 pub fn emit_object_file(assembly: &str, output_obj: &Path) -> Result<(), String> {
     let asm_file = output_obj.with_extension("s");
     std::fs::write(&asm_file, assembly).map_err(|e| e.to_string())?;
 
     let status = Command::new("llvm-mc")
-        .args([
-            "--arch=x86-64",
-            "--mattr=+avx512f,+avx512vl,+avx512dq",
-            "--filetype=obj",
-            "-o",
-            output_obj.to_str().unwrap(),
-            asm_file.to_str().unwrap(),
-        ])
+        .arg("--arch=x86-64")
+        .arg("--mattr=+avx512f,+avx512vl,+avx512dq")
+        .arg("--filetype=obj")
+        .arg("-o")
+        .arg(output_obj.as_os_str())
+        .arg(asm_file.as_os_str())
         .status()
         .map_err(|e| e.to_string())?;
 

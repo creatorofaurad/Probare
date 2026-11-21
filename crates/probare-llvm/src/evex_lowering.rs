@@ -6,12 +6,10 @@
 //! Automatically proves semantic equivalence against the 7-Solver Omni-Consensus Pantheon.
 //! If any solver finds SAT (a translation flaw), compilation immediately halts with fail-closed semantics.
 
-use probare_evex::{
-    verify_evex_emission, EvexMasking, EvexOpcode, VerifiedEvexNode,
-};
-use probare_ir::Formula;
 use crate::error::{LlvmError, LlvmResult};
 use crate::ir::{BinOp, Function, Inst, Operand};
+use probare_evex::{verify_evex_emission, EvexMasking, EvexOpcode, VerifiedEvexNode};
+use probare_ir::Formula;
 
 /// Represents an EVEX lowering candidate detected in an IR loop.
 #[derive(Debug, Clone)]
@@ -35,7 +33,13 @@ pub fn lower_and_validate_evex(func: &Function) -> LlvmResult<Option<VectorizedL
         for inst in &block.insts {
             match inst {
                 // Vectorizable FMA / Mul-Add pattern: Select(cond, a * b + acc, acc)
-                Inst::Select { cond: _, t, f, result: _, .. } => {
+                Inst::Select {
+                    cond: _,
+                    t,
+                    f,
+                    result: _,
+                    ..
+                } => {
                     // Check if candidate matches conditional accumulation (predicated FMA)
                     let (opcode, masking) = match (t, f) {
                         (Operand::Local(_), Operand::ConstInt(0)) => {
@@ -63,9 +67,8 @@ pub fn lower_and_validate_evex(func: &Function) -> LlvmResult<Option<VectorizedL
                             msg: format!("Failed to initialize validation runtime: {e}"),
                         })?;
 
-                    let validation_verdict = rt.block_on(async {
-                        verify_evex_emission(&node, 16).await
-                    });
+                    let validation_verdict =
+                        rt.block_on(async { verify_evex_emission(&node, 16).await });
 
                     match validation_verdict {
                         Ok(_) => {
@@ -111,9 +114,8 @@ pub fn lower_and_validate_evex(func: &Function) -> LlvmResult<Option<VectorizedL
                             msg: format!("Failed to initialize validation runtime: {e}"),
                         })?;
 
-                    let validation_verdict = rt.block_on(async {
-                        verify_evex_emission(&node, 16).await
-                    });
+                    let validation_verdict =
+                        rt.block_on(async { verify_evex_emission(&node, 16).await });
 
                     match validation_verdict {
                         Ok(_) => {

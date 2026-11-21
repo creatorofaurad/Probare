@@ -23,6 +23,8 @@ pub enum PipelineError {
     Vc(probare_vcgen::VcError),
     /// SMT-LIB 2 emission or validation error.
     Smt(probare_smt::ValidationError),
+    /// Assumption target or validation error.
+    Assumption(probare_assume::AssumptionError),
 }
 
 impl std::fmt::Display for PipelineError {
@@ -32,11 +34,18 @@ impl std::fmt::Display for PipelineError {
             Self::Sema(e) => write!(f, "semantic error: {e}"),
             Self::Vc(e) => write!(f, "vcgen error: {e}"),
             Self::Smt(e) => write!(f, "smt error: {e}"),
+            Self::Assumption(e) => write!(f, "assumption error: {e}"),
         }
     }
 }
 
 impl std::error::Error for PipelineError {}
+
+impl From<probare_assume::AssumptionError> for PipelineError {
+    fn from(e: probare_assume::AssumptionError) -> Self {
+        Self::Assumption(e)
+    }
+}
 
 impl From<probare_syntax::SyntaxError> for PipelineError {
     fn from(e: probare_syntax::SyntaxError) -> Self {
@@ -281,26 +290,134 @@ pub fn model_value_to_interp_value(val: &ModelValue, ty: &Type) -> Option<Value>
     }
 }
 
-/// Verifies a complete source string end-to-end.
+/// Converts a single environment [`probare_assume::Assumption`] on parameter `param_name`
+/// of type `ty` into its Logic IR hypothesis formulas.
+fn assumption_to_formulas(
+    assumption: &probare_assume::Assumption,
+    param_name: &str,
+    ty: &Type,
+) -> Vec<Formula> {
+    use probare_ir::predicates::to_twos_complement;
+    use probare_ir::{Sort, Term};
+
+    let mut out = Vec::new();
+    let Type::Int(ity) = ty else {
+        return out;
+    };
+    let w = ity.bits() as u32;
+    let var_term = Term::Var(param_name.to_string(), Sort::BitVec(w));
+
+    if ity.is_signed() {
+        let lo_i128 = -(1i128 << (w - 1));
+        let hi_i128 = (1i128 << (w - 1)) - 1;
+        if let Some(min_v) = assumption.min {
+            let mv = min_v as i128;
+            if mv > hi_i128 {
+                out.push(Formula::False);
+            } else if mv >= lo_i128 {
+                out.push(Formula::BvSGe(
+                    Box::new(var_term.clone()),
+                    Box::new(Term::bv_lit(to_twos_complement(mv, w), w)),
+                ));
+            }
+        }
+        if let Some(max_v) = assumption.max {
+            let mv = max_v as i128;
+            if mv < lo_i128 {
+                out.push(Formula::False);
+            } else if mv <= hi_i128 {
+                out.push(Formula::BvSLe(
+                    Box::new(var_term),
+                    Box::new(Term::bv_lit(to_twos_complement(mv, w), w)),
+                ));
+            }
+        }
+    } else {
+        let hi_u128 = if w >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << w) - 1
+        };
+        if let Some(min_v) = assumption.min {
+            if min_v > 0 {
+                let mu = min_v as u128;
+                if mu > hi_u128 {
+                    out.push(Formula::False);
+                } else {
+                    out.push(Formula::BvUGe(
+                        Box::new(var_term.clone()),
+                        Box::new(Term::bv_lit(mu, w)),
+                    ));
+                }
+            }
+        }
+        if let Some(max_v) = assumption.max {
+            if max_v < 0 {
+                out.push(Formula::False);
+            } else {
+                let mu = max_v as u128;
+                if mu <= hi_u128 {
+                    out.push(Formula::BvULe(
+                        Box::new(var_term),
+                        Box::new(Term::bv_lit(mu, w)),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Verifies a complete source string end-to-end without extra environment assumptions.
 pub fn verify_source(
     source: &str,
     config: &PipelineConfig,
 ) -> Result<VerificationReport, PipelineError> {
-    let parsed = probare_syntax::parse(source)?;
-    let typed_program = probare_sema::check_program(&parsed)?;
-    verify_program(&typed_program, config)
+    verify_source_with_assumptions(source, config, &[])
 }
 
-/// Verifies a typed sema program end-to-end.
+/// Verifies a complete source string end-to-end under active environment assumptions.
+pub fn verify_source_with_assumptions(
+    source: &str,
+    config: &PipelineConfig,
+    assumptions: &[probare_assume::Assumption],
+) -> Result<VerificationReport, PipelineError> {
+    let parsed = probare_syntax::parse(source)?;
+    let typed_program = probare_sema::check_program(&parsed)?;
+    verify_program_with_assumptions(&typed_program, config, assumptions)
+}
+
+/// Verifies a typed sema program end-to-end without extra environment assumptions.
 pub fn verify_program(
     program: &Program,
     config: &PipelineConfig,
 ) -> Result<VerificationReport, PipelineError> {
+    verify_program_with_assumptions(program, config, &[])
+}
+
+/// Verifies a typed sema program end-to-end under active environment assumptions.
+pub fn verify_program_with_assumptions(
+    program: &Program,
+    config: &PipelineConfig,
+    assumptions: &[probare_assume::Assumption],
+) -> Result<VerificationReport, PipelineError> {
+    for a in assumptions {
+        if !program.functions.iter().any(|f| f.name == a.function) {
+            return Err(PipelineError::Assumption(
+                probare_assume::AssumptionError::UnknownTarget {
+                    function: a.function.clone(),
+                    param: a.param.clone(),
+                },
+            ));
+        }
+    }
+
     let mut func_results = Vec::new();
     let mut fn_outcomes = Vec::new();
 
     for func in &program.functions {
-        let fn_res = verify_function(func, &program.functions, config)?;
+        let fn_res =
+            verify_function_with_assumptions(func, &program.functions, config, assumptions)?;
         fn_outcomes.push(fn_res.outcome.clone());
         func_results.push(fn_res);
     }
@@ -313,14 +430,48 @@ pub fn verify_program(
     })
 }
 
-/// Verifies a single function's obligations.
+/// Verifies a single function's obligations without extra environment assumptions.
 pub fn verify_function(
     func: &FnDecl,
     all_funcs: &[FnDecl],
     config: &PipelineConfig,
 ) -> Result<FunctionResult, PipelineError> {
-    let obligations = generate_vc(func, all_funcs)?;
-    let pre_f = compute_pre_f(func);
+    verify_function_with_assumptions(func, all_funcs, config, &[])
+}
+
+/// Verifies a single function's obligations with environment assumptions conjoined into SMT queries.
+pub fn verify_function_with_assumptions(
+    func: &FnDecl,
+    all_funcs: &[FnDecl],
+    config: &PipelineConfig,
+    assumptions: &[probare_assume::Assumption],
+) -> Result<FunctionResult, PipelineError> {
+    let mut obligations = generate_vc(func, all_funcs)?;
+    let mut assumption_hyps: Vec<Formula> = Vec::new();
+    for a in assumptions.iter().filter(|a| a.function == func.name) {
+        let param = func
+            .params
+            .iter()
+            .find(|p| p.name == a.param)
+            .ok_or_else(|| {
+                PipelineError::Assumption(probare_assume::AssumptionError::UnknownTarget {
+                    function: a.function.clone(),
+                    param: a.param.clone(),
+                })
+            })?;
+        assumption_hyps.extend(assumption_to_formulas(a, &param.name, &param.ty));
+    }
+
+    if !assumption_hyps.is_empty() {
+        for ob in &mut obligations {
+            let mut combined = assumption_hyps.clone();
+            combined.append(&mut ob.hypotheses);
+            ob.hypotheses = combined;
+        }
+    }
+
+    let mut pre_f = compute_pre_f(func);
+    pre_f.extend(assumption_hyps.iter().cloned());
     let mut is_vacuous = pre_f.iter().any(|f| matches!(f, Formula::False));
 
     if !is_vacuous && !pre_f.is_empty() {

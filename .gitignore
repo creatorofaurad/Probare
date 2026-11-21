@@ -1,27 +1,51 @@
+# Rust & CMake build directories
+node_modules/
 target/
+crates/probare-fuzz/mutator/build/
+crates/probare-fuzz/mutator/*.so
+
+# Intermediate LLVM IR & object build artifacts (keep test fixtures)
+*.ll
+!crates/**/tests/fixtures/**/*.ll
+!conformance-c/cases/**/*.ll
+*.o
+
+# Fuzzing & runtime scratch outputs
+afl_out/
+fuzz_results/
+final_test/
+probare_action_out/
+probare_out/
+probare_evidence_out/
+corpus_evidence/
+leibniz_evidence/
+stress_results/
+reports/
+
+# Private signing keys (NEVER commit; public key test_key.pub IS committed)
+test_key.pem
+*.key
+*.secret
+
+# NOTE: *.pch Proof-Carrying Hardware certificates are intentionally NOT ignored!
+
+# Lean build cache
 lean/.lake/
 lean/build/
+lean/experimental/.lake/
+lean/experimental/build/
+
+# Editor & OS scratch files
 *.swp
 .DS_Store
 
-# Private agent orchestrations, prompts, and runbooks
+# Legacy internal runbooks
 hermes_builder_prompt.txt
 AI_CODEGEN_RULES.md
 STOP_AFTER_T4
 ACTIVE_LOG.md
 MORNING_REPORT.md
-
-# Private specifications & playbooks
 docs/specs/probare_gemini_playbook.md
 docs/handoff/
 docs/progress/
-reports/
-
-# Build artifacts and binaries
-*.o
-bench_dense
-bench_dense_512
-probare_out/
-corpus_evidence/
-stress_results/
 trusted_hashes.json

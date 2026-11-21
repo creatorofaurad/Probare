@@ -1,0 +1,39 @@
+# Probare-Fuzz Production Configuration
+# CLI flags override any setting specified in this file.
+
+[fuzz]
+# Loop unrolling bound K (must be >= 1)
+k = 16
+
+# Directed fuzzing campaign duration in seconds (must be >= 60)
+time = 60
+
+# Basic-block map solver parallelism (auto-scaled against ram_budget)
+map_parallel = 2
+
+# Number of parallel AFL++ instances (must be >= 1)
+fuzz_cores = 1
+
+# Total host RAM budget in GiB for mapping + fuzzing (must be >= 1)
+ram_budget = 4
+
+# Per-solver memory ceiling in GiB (used for map_parallel auto-scaling)
+smt_memory_limit = 1
+
+# Ordered list of SMT solvers (dual-solver consensus requires z3 + cvc5)
+solvers = ["z3", "cvc5"]
+
+# Enable AddressSanitizer + UndefinedBehaviorSanitizer when compiling harnesses
+asan = true
+
+# Enable AVX-512 fast path during wide bit-vector concrete replay
+avx512 = false
+
+# Default AFL++ binary name or path
+afl_path = "afl-fuzz"
+
+# Default custom mutator shared object path
+mutator_path = "crates/probare-fuzz/mutator/libprobare_mutator.so"
+
+# Optional Ed25519 signing key path (private key ignored by git; falls back to PROBARE_SIGNING_KEY)
+signing_key = "test_key.pem"

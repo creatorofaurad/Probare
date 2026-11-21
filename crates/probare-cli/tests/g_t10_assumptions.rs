@@ -73,3 +73,85 @@ fn ind_t10_oracle_m301_kill() {
         "M301 must be killed: inverted range min > max was not caught"
     );
 }
+
+#[test]
+fn test_t10_valid_assumption_conjoined_into_smt_proves_function() {
+    let tmp = env::temp_dir().join(format!("probare_assume_prove_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    require_ok(std::fs::create_dir_all(&tmp));
+
+    let prb_file = tmp.join("bounded_add.prb");
+    require_ok(std::fs::write(
+        &prb_file,
+        "fn add_sensor(x: u8, y: u8) -> u8 { return x + y; }\n",
+    ));
+
+    // Without --assume, u8 + u8 overflows (exit 10 REFUTED)
+    let out_no_assume = require_ok(
+        Command::new(env!("CARGO_BIN_EXE_probare"))
+            .arg("check")
+            .arg(&prb_file)
+            .output(),
+    );
+    assert_eq!(out_no_assume.status.code(), Some(10));
+
+    // With --assume bounding x <= 100 and y <= 100, u8 + u8 <= 200 -> PROVED (exit 0)
+    let assume_file = tmp.join("sensor.assume.toml");
+    let assume_toml = r#"
+[[assume]]
+id = "A-001"
+reason = "x bounded by ADC"
+function = "add_sensor"
+param = "x"
+min = 0
+max = 100
+
+[[assume]]
+id = "A-002"
+reason = "y bounded by ADC"
+function = "add_sensor"
+param = "y"
+min = 0
+max = 100
+"#;
+    require_ok(std::fs::write(&assume_file, assume_toml));
+
+    let out_with_assume = require_ok(
+        Command::new(env!("CARGO_BIN_EXE_probare"))
+            .arg("check")
+            .arg(&prb_file)
+            .arg("--assume")
+            .arg(&assume_file)
+            .output(),
+    );
+    assert_eq!(
+        out_with_assume.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&out_with_assume.stdout),
+        String::from_utf8_lossy(&out_with_assume.stderr)
+    );
+
+    // Contradictory assumption vs `requires` triggers VacuityWarning
+    let vac_prb = tmp.join("vacuous_sensor.prb");
+    require_ok(std::fs::write(
+        &vac_prb,
+        "fn add_sensor(x: u8, y: u8) -> u8\nrequires x > 200u8;\n{ return x + y; }\n",
+    ));
+    let out_vac = require_ok(
+        Command::new(env!("CARGO_BIN_EXE_probare"))
+            .arg("check")
+            .arg(&vac_prb)
+            .arg("--assume")
+            .arg(&assume_file)
+            .output(),
+    );
+    let stderr_vac = String::from_utf8_lossy(&out_vac.stderr);
+    let stdout_vac = String::from_utf8_lossy(&out_vac.stdout);
+    assert!(
+        stderr_vac.contains("VacuityWarning") && stdout_vac.contains("[vacuous]"),
+        "expected VacuityWarning when assumption contradicts requires; stdout={stdout_vac}, stderr={stderr_vac}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

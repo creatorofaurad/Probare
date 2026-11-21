@@ -29,6 +29,10 @@ pub struct Obligation {
     pub hypotheses: Vec<Formula>,
     /// The definedness goal (the consequent `Def`), or `False` for unreachable.
     pub goal: Formula,
+    /// Optional LLVM `!dbg !N` metadata node ID attached to the originating instruction.
+    pub dbg_id: Option<u64>,
+    /// Optional source line number resolved from `Module::debug_info`.
+    pub source_line: Option<u32>,
 }
 
 /// A function parameter, with its (qualified) SMT variable name and sort.
@@ -105,10 +109,20 @@ pub struct GlobalMemState {
     pub written: Term,
 }
 
-/// Metadata for an allocated object: base object ID and size in bytes.
+/// Size representation for a modeled memory object.
+#[derive(Clone, Debug)]
+enum ObjSize {
+    /// Statically known allocation byte size (e.g. stack `alloca`).
+    Fixed(u64),
+    /// Symbolic 64-bit byte size for an unsized pointer parameter.
+    Symbolic(Term),
+}
+
+/// Metadata for an allocated object: size and whether it originates from a pointer parameter.
 #[derive(Clone, Debug)]
 struct ObjMeta {
-    size: u64,
+    size: ObjSize,
+    is_param: bool,
 }
 
 /// The global memory context.
@@ -138,7 +152,26 @@ impl MemCtx {
     fn fresh_object(&mut self, size: u64, _prefix: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.objects.insert(id, ObjMeta { size });
+        self.objects.insert(
+            id,
+            ObjMeta {
+                size: ObjSize::Fixed(size),
+                is_param: false,
+            },
+        );
+        id
+    }
+
+    fn fresh_param_object(&mut self, size_term: Term) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.objects.insert(
+            id,
+            ObjMeta {
+                size: ObjSize::Symbolic(size_term),
+                is_param: true,
+            },
+        );
         id
     }
 }
@@ -146,6 +179,10 @@ impl MemCtx {
 /// Encodes an address into a 64-bit bit-vector as `Concat(obj_id[32], offset[32])`.
 /// Guarantees structural non-aliasing across distinct objects in SMT theory of arrays.
 fn make_addr(obj: u64, off: &Term) -> Term {
+    if let Term::BitVecLit(v, _) = off {
+        let addr = ((obj as u128) << 32) | (*v & 0xffff_ffff);
+        return Term::bv_lit(addr, 64);
+    }
     let obj_bv = Term::bv_lit(obj as u128, 32);
     let off_32 = Term::Extract(31, 0, Box::new(off.clone()));
     Term::BVConcat(Box::new(obj_bv), Box::new(off_32))
@@ -387,11 +424,60 @@ struct LoweredVal {
 
 /// 64-bit bit-vector addition (both operands BV64).
 fn bv_add64(a: &Term, b: &Term) -> Term {
+    if let (Term::BitVecLit(va, wa), Term::BitVecLit(vb, wb)) = (a, b) {
+        if *wa == 64 && *wb == 64 {
+            let sum = va.wrapping_add(*vb) & 0xffff_ffff_ffff_ffff;
+            return Term::bv_lit(sum, 64);
+        }
+    }
     Term::BVAdd(Box::new(a.clone()), Box::new(b.clone()))
+}
+
+/// 64-bit bit-vector multiplication (both operands BV64).
+fn bv_mul64(a: &Term, b: &Term) -> Term {
+    if let (Term::BitVecLit(va, wa), Term::BitVecLit(vb, wb)) = (a, b) {
+        if *wa == 64 && *wb == 64 {
+            let prod = va.wrapping_mul(*vb) & 0xffff_ffff_ffff_ffff;
+            return Term::bv_lit(prod, 64);
+        }
+    }
+    Term::BVMul(Box::new(a.clone()), Box::new(b.clone()))
+}
+
+/// Constant-folds or reduces Read-Over-Write (ROW) on SMT array terms.
+fn simplify_select(mem: &Term, target_addr: &Term) -> Option<Term> {
+    match mem {
+        Term::Store(inner_m, store_addr, store_val) => {
+            if **store_addr == *target_addr {
+                Some((**store_val).clone())
+            } else if let (Term::BitVecLit(sa, 64), Term::BitVecLit(ta, 64)) =
+                (&**store_addr, target_addr)
+            {
+                if sa != ta {
+                    simplify_select(inner_m, target_addr)
+                } else {
+                    Some((**store_val).clone())
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Sign-extends a bit-vector term of width `w` to 64 bits.
 fn sext_to_64(t: &Term, w: u32) -> Term {
+    if let Term::BitVecLit(val, cur_w) = t {
+        let sign_bit = (val >> (cur_w - 1)) & 1;
+        let extended = if sign_bit == 1 && *cur_w < 64 {
+            let mask = (1u128 << (64 - cur_w)) - 1;
+            (mask << cur_w) | val
+        } else {
+            *val
+        };
+        return Term::bv_lit(extended & 0xffff_ffff_ffff_ffff, 64);
+    }
     if w >= 64 {
         t.clone()
     } else {
@@ -441,6 +527,290 @@ fn oob_goal(off: &Term, size: u64, bytes: u64) -> Formula {
     }
 }
 
+/// Generalized bounds obligation supporting both statically sized stack objects
+/// and unsized pointer parameters with symbolic byte lengths.
+fn oob_goal_for_size(off: &Term, size: &ObjSize, bytes: u64) -> Formula {
+    match size {
+        ObjSize::Fixed(sz) => oob_goal(off, *sz, bytes),
+        ObjSize::Symbolic(sz_term) => {
+            let need = Term::bv_lit(bytes as u128, 64);
+            Formula::and(vec![
+                Formula::BvULe(Box::new(need.clone()), Box::new(sz_term.clone())),
+                Formula::BvULe(
+                    Box::new(off.clone()),
+                    Box::new(Term::BVSub(Box::new(sz_term.clone()), Box::new(need))),
+                ),
+            ])
+        }
+    }
+}
+
+/// Strips `.k<N>` loop-unrolling suffixes so unrolled instructions still resolve `!dbg` metadata.
+fn strip_unroll_suffix(raw: &str) -> String {
+    let mut cur = raw;
+    while let Some(pos) = cur.rfind(".k") {
+        let tail = &cur[pos + 2..];
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            cur = &cur[..pos];
+        } else {
+            break;
+        }
+    }
+    cur.to_string()
+}
+
+/// Looks up the `!dbg` metadata node ID and source line number for an instruction.
+fn lookup_inst_dbg(
+    func: &Function,
+    module: &Module,
+    block_name: &str,
+    inst_key: &str,
+) -> (Option<u64>, Option<u32>) {
+    let base_b = strip_unroll_suffix(block_name);
+    let base_i = strip_unroll_suffix(inst_key);
+    let dbg_id = func
+        .inst_dbg
+        .get(&(block_name.to_string(), inst_key.to_string()))
+        .copied()
+        .or_else(|| func.inst_dbg.get(&(base_b, base_i)).copied());
+    let source_line = dbg_id
+        .and_then(|id| module.debug_info.get_location(id))
+        .map(|loc| loc.line)
+        .filter(|&line| line > 0);
+    (dbg_id, source_line)
+}
+
+/// Determines whether pointer parameter `pname` (or any GEP/Phi/Select alias of it)
+/// is ever dereferenced by a `load` or `store` in `func`.
+fn is_ptr_param_dereferenced(func: &Function, pname: &str) -> bool {
+    let mut aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
+    aliases.insert(pname.to_string());
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match inst {
+                    Inst::GetElementPtr { base, result, .. } => {
+                        if matches!(base, Operand::Local(b) if aliases.contains(b))
+                            && aliases.insert(result.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                    Inst::Phi {
+                        ty: Type::Ptr,
+                        incoming,
+                        result,
+                    } => {
+                        let any_alias = incoming
+                            .iter()
+                            .any(|(op, _)| matches!(op, Operand::Local(n) if aliases.contains(n)));
+                        if any_alias && aliases.insert(result.clone()) {
+                            changed = true;
+                        }
+                    }
+                    Inst::Select {
+                        ty: Type::Ptr,
+                        t,
+                        f,
+                        result,
+                        ..
+                    } => {
+                        let any_alias = matches!(t, Operand::Local(n) if aliases.contains(n))
+                            || matches!(f, Operand::Local(n) if aliases.contains(n));
+                        if any_alias && aliases.insert(result.clone()) {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::Load {
+                    ptr: Operand::Local(p),
+                    ..
+                }
+                | Inst::Store {
+                    ptr: Operand::Local(p),
+                    ..
+                } => {
+                    if aliases.contains(p) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Parses a `__probare_requires(...)` precondition string into a Logic IR [`Formula`].
+fn parse_precondition_contract(
+    expr_str: &str,
+    func_name: &str,
+    params: &[(String, Type)],
+    ssa: &HashMap<String, Val>,
+) -> Option<Formula> {
+    let s = expr_str.trim();
+    if s.is_empty() || s == "true" || s == "1" {
+        return Some(Formula::True);
+    }
+    if s == "false" || s == "0" {
+        return Some(Formula::False);
+    }
+    if let Some(parts) = split_top_level_binop(s, "&&") {
+        let mut conj = Vec::new();
+        for p in parts {
+            conj.push(parse_precondition_contract(p, func_name, params, ssa)?);
+        }
+        return Some(Formula::and(conj));
+    }
+    if let Some(parts) = split_top_level_binop(s, "||") {
+        let mut disj = Vec::new();
+        for p in parts {
+            disj.push(parse_precondition_contract(p, func_name, params, ssa)?);
+        }
+        return Some(Formula::or(disj));
+    }
+    if s.starts_with('(') && s.ends_with(')') {
+        return parse_precondition_contract(&s[1..s.len() - 1], func_name, params, ssa);
+    }
+    if let Some(rest) = s.strip_prefix('!') {
+        let inner = parse_precondition_contract(rest, func_name, params, ssa)?;
+        return Some(Formula::negate(inner));
+    }
+
+    for op in ["<=", ">=", "==", "!=", "<", ">"] {
+        if let Some((lhs_raw, rhs_raw)) = s.split_once(op) {
+            let lhs_s = lhs_raw.trim();
+            let rhs_s = rhs_raw.trim();
+            let (lt, lw, lsigned) = resolve_contract_atom(lhs_s, func_name, params, ssa, None)?;
+            let (rt, _rw, _) =
+                resolve_contract_atom(rhs_s, func_name, params, ssa, Some((lw, lsigned)))?;
+            let f = match (op, lsigned) {
+                ("==", _) => Formula::eq(lt, rt),
+                ("!=", _) => Formula::negate(Formula::eq(lt, rt)),
+                ("<=", true) => Formula::BvSLe(Box::new(lt), Box::new(rt)),
+                ("<=", false) => Formula::BvULe(Box::new(lt), Box::new(rt)),
+                (">=", true) => Formula::BvSGe(Box::new(lt), Box::new(rt)),
+                (">=", false) => Formula::BvUGe(Box::new(lt), Box::new(rt)),
+                ("<", true) => Formula::BvSLt(Box::new(lt), Box::new(rt)),
+                ("<", false) => Formula::BvULt(Box::new(lt), Box::new(rt)),
+                (">", true) => Formula::BvSGt(Box::new(lt), Box::new(rt)),
+                (">", false) => Formula::BvUGt(Box::new(lt), Box::new(rt)),
+                _ => return None,
+            };
+            return Some(f);
+        }
+    }
+
+    let (t, w, _) = resolve_contract_atom(s, func_name, params, ssa, None)?;
+    Some(Formula::negate(Formula::eq(t, Term::bv_lit(0, w))))
+}
+
+fn split_top_level_binop<'a>(s: &'a str, sep: &str) -> Option<Vec<&'a str>> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut last = 0usize;
+    let bytes = s.as_bytes();
+    let sep_b = sep.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            depth += 1;
+            i += 1;
+        } else if bytes[i] == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+        } else if depth == 0
+            && i + sep_b.len() <= bytes.len()
+            && &bytes[i..i + sep_b.len()] == sep_b
+        {
+            parts.push(s[last..i].trim());
+            i += sep_b.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        parts.push(s[last..].trim());
+        Some(parts)
+    }
+}
+
+fn resolve_contract_atom(
+    atom: &str,
+    func_name: &str,
+    params: &[(String, Type)],
+    ssa: &HashMap<String, Val>,
+    hint: Option<(u32, bool)>,
+) -> Option<(Term, u32, bool)> {
+    let clean = atom.trim().trim_start_matches('%');
+    if let Some(hex_s) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        let v = u128::from_str_radix(hex_s, 16).ok()?;
+        let (w, signed) = hint.unwrap_or((64, false));
+        return Some((Term::bv_lit(v, w), w, signed));
+    }
+    if let Ok(iv) = clean.parse::<i128>() {
+        let (w, signed) = hint.unwrap_or((32, iv < 0));
+        return Some((Term::bv_lit(to_twos_complement(iv, w), w), w, signed));
+    }
+    if let Some(base_p) = clean
+        .strip_suffix(".size")
+        .or_else(|| clean.strip_suffix("_size"))
+    {
+        if params.iter().any(|(pn, _)| pn == base_p) {
+            return Some((
+                Term::var(format!("{func_name}.{base_p}.size"), Sort::BitVec(64)),
+                64,
+                false,
+            ));
+        }
+    }
+    if let Some(Val::Bv(t)) = ssa.get(clean) {
+        let w = t.sort().and_then(|s| s.bit_width()).unwrap_or(64);
+        let signed = !matches!(
+            params.iter().find(|(pn, _)| pn == clean),
+            Some((_, Type::Ptr))
+        );
+        return Some((t.clone(), w, signed));
+    }
+    if let Some((pn, pty)) = params.iter().find(|(pn, _)| pn == clean) {
+        match pty {
+            Type::Int(w) => {
+                return Some((
+                    Term::var(format!("{func_name}.{pn}"), Sort::BitVec(*w)),
+                    *w,
+                    true,
+                ));
+            }
+            Type::Ptr => {
+                return Some((
+                    Term::var(format!("{func_name}.{pn}.size"), Sort::BitVec(64)),
+                    64,
+                    false,
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The uninitialized-read obligation: every one of `bytes` bytes at `(obj, off)` has
 /// its `written` flag set (== 1).
 fn uninit_goal(written: &Term, obj: u64, off: &Term, bytes: u64) -> Formula {
@@ -448,7 +818,8 @@ fn uninit_goal(written: &Term, obj: u64, off: &Term, bytes: u64) -> Formula {
     for i in 0..bytes {
         let byte_off = bv_add64(off, &Term::bv_lit(i as u128, 64));
         let addr = make_addr(obj, &byte_off);
-        let flag = Term::Select(Box::new(written.clone()), Box::new(addr));
+        let flag = simplify_select(written, &addr)
+            .unwrap_or_else(|| Term::Select(Box::new(written.clone()), Box::new(addr)));
         goals.push(Formula::eq(flag, Term::bv_lit(1, 1)));
     }
     Formula::and(goals)
@@ -461,7 +832,8 @@ fn load_bytes(mem: &Term, obj: u64, off: &Term, bytes: u64, width: u32) -> Term 
     for i in 0..bytes {
         let byte_off = bv_add64(off, &Term::bv_lit(i as u128, 64));
         let addr = make_addr(obj, &byte_off);
-        let byte = Term::Select(Box::new(mem.clone()), Box::new(addr));
+        let byte = simplify_select(mem, &addr)
+            .unwrap_or_else(|| Term::Select(Box::new(mem.clone()), Box::new(addr)));
         let ext = if width > 8 {
             Term::ZeroExtend(width - 8, Box::new(byte))
         } else {
@@ -536,10 +908,7 @@ fn gep_offset(
     let i0term = operand_to_term(i0, i0w, ssa)?;
     let i064 = sext_to_64(&i0term, i0w);
     let total = type_size(ty, module)?;
-    offset = bv_add64(
-        &offset,
-        &Term::BVMul(Box::new(i064), Box::new(Term::bv_lit(total as u128, 64))),
-    );
+    offset = bv_add64(&offset, &bv_mul64(&i064, &Term::bv_lit(total as u128, 64)));
 
     let mut cur = ty.clone();
     for (idx_op, idx_ty) in iter {
@@ -553,10 +922,7 @@ fn gep_offset(
                     line: 0,
                 })?;
                 oob.push(safe_index(idx.clone(), *n, true, idxw));
-                offset = bv_add64(
-                    &offset,
-                    &Term::BVMul(Box::new(idx64), Box::new(Term::bv_lit(esz as u128, 64))),
-                );
+                offset = bv_add64(&offset, &bv_mul64(&idx64, &Term::bv_lit(esz as u128, 64)));
                 cur = (**elem).clone();
             }
             Type::Other(name) => {
@@ -657,7 +1023,14 @@ fn lower_inst(
                 BinOp::Xor => Term::BVXor(Box::new(lt.clone()), Box::new(rt.clone())),
                 BinOp::UAddSat => {
                     let max = if w <= 128 {
-                        Term::bv_lit(if w >= 128 { u128::MAX } else { (1u128 << w) - 1 }, w)
+                        Term::bv_lit(
+                            if w >= 128 {
+                                u128::MAX
+                            } else {
+                                (1u128 << w) - 1
+                            },
+                            w,
+                        )
                     } else {
                         let mut bv = probare_ir::BigBv::zero();
                         bv.limbs = vec![u64::MAX; (w as usize).div_ceil(64)];
@@ -665,7 +1038,10 @@ fn lower_inst(
                         Term::big_bv_lit(bv, w)
                     };
                     let sum = Term::BVAdd(Box::new(lt.clone()), Box::new(rt.clone()));
-                    let no_overflow = Formula::BvULt(Box::new(lt.clone()), Box::new(Term::BVSub(Box::new(max.clone()), Box::new(rt.clone()))));
+                    let no_overflow = Formula::BvULt(
+                        Box::new(lt.clone()),
+                        Box::new(Term::BVSub(Box::new(max.clone()), Box::new(rt.clone()))),
+                    );
                     Term::Ite(Box::new(no_overflow), Box::new(sum), Box::new(max))
                 }
                 BinOp::USubSat => {
@@ -816,11 +1192,7 @@ fn lower_inst(
             }
         }
         Inst::MinMax {
-            pred,
-            ty,
-            lhs,
-            rhs,
-            ..
+            pred, ty, lhs, rhs, ..
         } => {
             let w = int_width(ty)?;
             let lt = operand_to_term(lhs, w, ssa)?;
@@ -968,14 +1340,34 @@ fn lower_body(
                 line: 0,
             });
         }
-        // T8: a pointer parameter has no object size in v1 (no T10 assumption
-        // file yet); reject it explicitly.
         if matches!(pty, Type::Ptr) {
-            stack.pop();
-            return Err(LlvmError::Unsupported {
-                construct: "ptr_param_unsized".to_string(),
-                line: 0,
-            });
+            if is_ptr_param_dereferenced(func, pname) {
+                let sz_name = format!("{}.{}.size", func.name, pname);
+                let sz_term = Term::var(sz_name.clone(), Sort::BitVec(64));
+                let obj_id = mem.fresh_param_object(sz_term);
+                ssa.insert(
+                    pname.clone(),
+                    Val::Ptr(PtrVal::Base {
+                        obj: obj_id,
+                        off: Term::bv_lit(0, 64),
+                    }),
+                );
+                params.push(ParamInfo {
+                    name: sz_name,
+                    sort: Sort::BitVec(64),
+                });
+            } else {
+                let qname = format!("{}.{}", func.name, pname);
+                ssa.insert(
+                    pname.clone(),
+                    Val::Bv(Term::var(qname.clone(), Sort::BitVec(64))),
+                );
+                params.push(ParamInfo {
+                    name: qname,
+                    sort: Sort::BitVec(64),
+                });
+            }
+            continue;
         }
         let w = int_width(pty)?;
         let qname = format!("{}.{}", func.name, pname);
@@ -1045,6 +1437,15 @@ fn lower_body(
         };
         // Running path condition within the block (entry PC + assumes so far).
         let mut running_pc: Vec<Formula> = vec![entry_pc.clone()];
+        if bname == &entry {
+            for pre_str in &func.preconditions {
+                if let Some(pre_formula) =
+                    parse_precondition_contract(pre_str, &func.name, &func.params, &ssa)
+                {
+                    running_pc.push(pre_formula);
+                }
+            }
+        }
 
         // Entry memory: the initial state for the entry block, otherwise the
         // merge of predecessors' output memory via ite over edge conditions
@@ -1147,6 +1548,25 @@ fn lower_body(
                     args,
                     result,
                 } => {
+                    if callee == "__probare_requires" || callee.ends_with("__probare_requires") {
+                        let Some((cond_op, cond_ty)) = args.first() else {
+                            stack.pop();
+                            return Err(LlvmError::Lowering {
+                                msg: "__probare_requires expects one condition argument"
+                                    .to_string(),
+                            });
+                        };
+                        let req_formula = if *cond_ty == Type::Int(1) {
+                            operand_to_bool(cond_op, &ssa)?
+                        } else {
+                            let w = int_width(cond_ty)?;
+                            let t = operand_to_term(cond_op, w, &ssa)?;
+                            Formula::negate(Formula::eq(t, Term::bv_lit(0, w)))
+                        };
+                        running_pc.push(req_formula);
+                        continue;
+                    }
+
                     let callee_fn = module
                         .functions
                         .iter()
@@ -1199,7 +1619,11 @@ fn lower_body(
                                 line: 0,
                             });
                         }
-                        let w = int_width(pty)?;
+                        let w = if *pty == Type::Ptr {
+                            64
+                        } else {
+                            int_width(pty)?
+                        };
                         let arg_term = operand_to_term(arg, w, &ssa)?;
                         let qname = format!("{}.{}", callee, pname);
                         subst.push((qname, arg_term));
@@ -1224,6 +1648,8 @@ fn lower_body(
                             kind: ob.kind.clone(),
                             hypotheses: hyps,
                             goal,
+                            dbg_id: ob.dbg_id,
+                            source_line: ob.source_line,
                         });
                     }
 
@@ -1253,12 +1679,15 @@ fn lower_body(
                 | Inst::ZExt { result, .. }
                 | Inst::SExt { result, .. } => {
                     let lowered = lower_inst(inst, &ssa, &func.name, bname, result)?;
+                    let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, result);
                     for (label, kind, goal) in lowered.obligations {
                         obligations.push(Obligation {
                             label,
                             kind,
                             hypotheses: running_pc.clone(),
                             goal,
+                            dbg_id,
+                            source_line,
                         });
                     }
                     ssa.insert(result.clone(), lowered.val);
@@ -1296,25 +1725,26 @@ fn lower_body(
                 }
                 Inst::Unreachable => {
                     let label = obligation_label(&func.name, bname, "unreachable", "Unreachable");
+                    let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, "unreachable");
                     obligations.push(Obligation {
                         label,
                         kind: "Unreachable".to_string(),
                         hypotheses: running_pc.clone(),
                         goal: Formula::False,
+                        dbg_id,
+                        source_line,
                     });
                 }
                 Inst::Unwind => {
                     let label = obligation_label(&func.name, bname, "unwind", "Unwind");
-                    // M115 drops the unwinding assertion entirely (a loop can
-                    // then reach PROVED without the Unwind obligation). M116
-                    // weakens its goal to `True` (always proved), which has the
-                    // same unsound effect.
                     if mutant!("M115", false, true) {
                         obligations.push(Obligation {
                             label,
                             kind: "Unwind".to_string(),
                             hypotheses: running_pc.clone(),
                             goal: mutant!("M116", Formula::True, Formula::False),
+                            dbg_id: None,
+                            source_line: None,
                         });
                     }
                 }
@@ -1334,6 +1764,7 @@ fn lower_body(
                     let pval = operand_to_ptrval(ptr, &ssa)?;
                     let w = int_width(ty)?;
                     let bytes = w.div_ceil(8) as u64;
+                    let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, result);
 
                     #[allow(clippy::too_many_arguments)]
                     fn lower_load(
@@ -1343,6 +1774,8 @@ fn lower_body(
                         result: &str,
                         bytes: u64,
                         w: u32,
+                        dbg_id: Option<u64>,
+                        source_line: Option<u32>,
                         running_pc: &[Formula],
                         mem: &MemCtx,
                         cur_mem: &GlobalMemState,
@@ -1350,11 +1783,9 @@ fn lower_body(
                     ) -> LlvmResult<Term> {
                         match pval {
                             PtrVal::Base { obj, off } => {
-                                let obj_size =
-                                    mem.objects.get(obj).map(|o| o.size).ok_or_else(|| {
-                                        LlvmError::Lowering {
-                                            msg: format!("load from unknown object {obj}"),
-                                        }
+                                let meta =
+                                    mem.objects.get(obj).ok_or_else(|| LlvmError::Lowering {
+                                        msg: format!("load from unknown object {obj}"),
                                     })?;
                                 let label = obligation_label(func_name, bname, result, "Oob");
                                 if mutant!("M118", false, true) {
@@ -1362,17 +1793,24 @@ fn lower_body(
                                         label,
                                         kind: "Oob".to_string(),
                                         hypotheses: running_pc.to_vec(),
-                                        goal: oob_goal(off, obj_size, bytes),
+                                        goal: oob_goal_for_size(off, &meta.size, bytes),
+                                        dbg_id,
+                                        source_line,
                                     });
                                 }
-                                let label = obligation_label(func_name, bname, result, "Uninit");
-                                if mutant!("M119", false, true) {
-                                    obligations.push(Obligation {
-                                        label,
-                                        kind: "Uninit".to_string(),
-                                        hypotheses: running_pc.to_vec(),
-                                        goal: uninit_goal(&cur_mem.written, *obj, off, bytes),
-                                    });
+                                if !meta.is_param {
+                                    let label =
+                                        obligation_label(func_name, bname, result, "Uninit");
+                                    if mutant!("M119", false, true) {
+                                        obligations.push(Obligation {
+                                            label,
+                                            kind: "Uninit".to_string(),
+                                            hypotheses: running_pc.to_vec(),
+                                            goal: uninit_goal(&cur_mem.written, *obj, off, bytes),
+                                            dbg_id,
+                                            source_line,
+                                        });
+                                    }
                                 }
                                 Ok(load_bytes(&cur_mem.mem, *obj, off, bytes, w))
                             }
@@ -1390,6 +1828,8 @@ fn lower_body(
                                     result,
                                     bytes,
                                     w,
+                                    dbg_id,
+                                    source_line,
                                     &true_pc,
                                     mem,
                                     cur_mem,
@@ -1405,6 +1845,8 @@ fn lower_body(
                                     result,
                                     bytes,
                                     w,
+                                    dbg_id,
+                                    source_line,
                                     &false_pc,
                                     mem,
                                     cur_mem,
@@ -1427,6 +1869,8 @@ fn lower_body(
                         result,
                         bytes,
                         w,
+                        dbg_id,
+                        source_line,
                         &running_pc,
                         mem,
                         &cur_mem,
@@ -1439,6 +1883,7 @@ fn lower_body(
                     let w = int_width(ty)?;
                     let bytes = w.div_ceil(8) as u64;
                     let vterm = operand_to_term(val, w, &ssa)?;
+                    let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, "store");
 
                     #[allow(clippy::too_many_arguments)]
                     fn lower_store(
@@ -1448,6 +1893,8 @@ fn lower_body(
                         bytes: u64,
                         w: u32,
                         vterm: &Term,
+                        dbg_id: Option<u64>,
+                        source_line: Option<u32>,
                         path_cond: Formula,
                         running_pc: &[Formula],
                         mem: &MemCtx,
@@ -1456,11 +1903,9 @@ fn lower_body(
                     ) -> LlvmResult<()> {
                         match pval {
                             PtrVal::Base { obj, off } => {
-                                let obj_size =
-                                    mem.objects.get(obj).map(|o| o.size).ok_or_else(|| {
-                                        LlvmError::Lowering {
-                                            msg: format!("store to unknown object {obj}"),
-                                        }
+                                let meta =
+                                    mem.objects.get(obj).ok_or_else(|| LlvmError::Lowering {
+                                        msg: format!("store to unknown object {obj}"),
                                     })?;
                                 let label = obligation_label(func_name, bname, "store", "Oob");
                                 if mutant!("M118", false, true) {
@@ -1468,7 +1913,9 @@ fn lower_body(
                                         label,
                                         kind: "Oob".to_string(),
                                         hypotheses: running_pc.to_vec(),
-                                        goal: oob_goal(off, obj_size, bytes),
+                                        goal: oob_goal_for_size(off, &meta.size, bytes),
+                                        dbg_id,
+                                        source_line,
                                     });
                                 }
                                 let updated_m =
@@ -1514,6 +1961,8 @@ fn lower_body(
                                     bytes,
                                     w,
                                     vterm,
+                                    dbg_id,
+                                    source_line,
                                     true_cond,
                                     &true_pc,
                                     mem,
@@ -1536,6 +1985,8 @@ fn lower_body(
                                     bytes,
                                     w,
                                     vterm,
+                                    dbg_id,
+                                    source_line,
                                     false_cond,
                                     &false_pc,
                                     mem,
@@ -1554,6 +2005,8 @@ fn lower_body(
                         bytes,
                         w,
                         &vterm,
+                        dbg_id,
+                        source_line,
                         Formula::True,
                         &running_pc,
                         mem,
@@ -1571,6 +2024,7 @@ fn lower_body(
                     let base_pval = operand_to_ptrval(base, &ssa)?;
                     let (delta, oobs) = gep_offset(ty, indices, module, &ssa)?;
                     let new_pval = base_pval.add_offset(&delta);
+                    let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, result);
                     // M120 drops the in-bounds gep obligation.
                     if mutant!("M120", false, *inbounds) {
                         for g in oobs {
@@ -1580,6 +2034,8 @@ fn lower_body(
                                 kind: "OobGep".to_string(),
                                 hypotheses: running_pc.clone(),
                                 goal: g,
+                                dbg_id,
+                                source_line,
                             });
                         }
                     }
@@ -1610,15 +2066,23 @@ pub fn lower_function(func: &Function, module: &Module) -> LlvmResult<LoweredFun
     let params: Vec<ParamInfo> = func
         .params
         .iter()
-        .map(|(pname, pty)| {
-            let w = match pty {
-                Type::Int(w) => *w,
-                _ => 0,
-            };
-            ParamInfo {
+        .map(|(pname, pty)| match pty {
+            Type::Int(w) => ParamInfo {
                 name: format!("{}.{}", func.name, pname),
-                sort: Sort::BitVec(w),
-            }
+                sort: Sort::BitVec(*w),
+            },
+            Type::Ptr if is_ptr_param_dereferenced(func, pname) => ParamInfo {
+                name: format!("{}.{}.size", func.name, pname),
+                sort: Sort::BitVec(64),
+            },
+            Type::Ptr => ParamInfo {
+                name: format!("{}.{}", func.name, pname),
+                sort: Sort::BitVec(64),
+            },
+            _ => ParamInfo {
+                name: format!("{}.{}", func.name, pname),
+                sort: Sort::BitVec(0),
+            },
         })
         .collect();
     Ok(LoweredFunction {

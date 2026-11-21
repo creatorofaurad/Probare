@@ -529,3 +529,23 @@ fn test_killer_m78_result_symbol_width() {
         "Return symbol sort must match function return type (BitVec 8), not 1"
     );
 }
+
+#[test]
+fn test_killer_m39_assert_hypothesis_propagated_to_continuation() {
+    let src = r#"
+        fn f(x: u8) -> u8
+            ensures result > 0;
+        {
+            assert x > 0;
+            return x;
+        }
+    "#;
+    let prog = parse_and_check(src);
+    let func = &prog.functions[0];
+    let vcs = gen_vc(func, &prog);
+    let post = vcs.iter().find(|o| o.label == "ensures:post").unwrap();
+    assert!(
+        !post.hypotheses.is_empty(),
+        "assert condition must be propagated into continuation WP hypotheses"
+    );
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": "2.0",
+  "public_key_file": "test_key.pub",
+  "certificates": [
+    {
+      "path": "targets/virtio/pch/pch_cve_2026_13212_v441.pch",
+      "size_bytes": 7691,
+      "header_version": 2,
+      "verdict": "REFUTED",
+      "sha256": "b20250487d90dc18b0f6385273523619a9f33f862d64b47b963c88687a40aacb"
+    },
+    {
+      "path": "targets/virtio/pch/pch_zephyr_122029_dup_free.pch",
+      "size_bytes": 7871,
+      "header_version": 2,
+      "verdict": "REFUTED",
+      "sha256": "70512e2d5a9dfe94ec51acd656c64174fbae130f70a659e298d0dd979404d199"
+    },
+    {
+      "path": "targets/virtio/pch/pch_zephyr_122559_bswap_oob.pch",
+      "size_bytes": 5673,
+      "header_version": 2,
+      "verdict": "REFUTED",
+      "sha256": "c19f62490675c8e7591cbe7c6e85222939724fb9aa73b489510ec0739321ce86"
+    },
+    {
+      "path": "targets/virtio/pch/pch_zephyr_virtio_chain_oob.pch",
+      "size_bytes": 7880,
+      "header_version": 2,
+      "verdict": "REFUTED",
+      "sha256": "58cd3ba8cbe26dca09e5ffe2c281286c4202f53980038c0eb32f4c70b872cbbe"
+    }
+  ]
+}

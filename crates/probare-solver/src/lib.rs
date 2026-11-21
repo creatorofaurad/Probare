@@ -20,7 +20,9 @@ pub mod spacer;
 pub use bridge::emit_probare_formula;
 pub use chc_emitter::{emit_chc, parse_invariant};
 pub use invariant_check::{verify_invariant, InvariantVerdict};
-pub use pantheon::{verify_with_pantheon, verify_with_pantheon_options, ConsensusVerdict, OmniResult, SolverId};
+pub use pantheon::{
+    verify_with_pantheon, verify_with_pantheon_options, ConsensusVerdict, OmniResult, SolverId,
+};
 pub use proof_checker::verify_drat_proof;
 pub use spacer::{synthesize_invariant, InductiveInvariant};
 
@@ -28,27 +30,43 @@ pub use spacer::{synthesize_invariant, InductiveInvariant};
 // PART 1: DATA STRUCTURES & SMT-LIB2 EMITTER WITH LET-BINDING COMPRESSION
 // ============================================================================
 
+/// Bit-vector and array term AST for the standalone DAG-compressing SMT-LIB2 emitter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Term {
-    Var(String, u32),                       // name, bit_width
-    Const(u64, u32),                        // value, bit_width
+    /// Named bit-vector variable `(name, bit_width)`.
+    Var(String, u32),
+    /// Unsigned bit-vector literal `(value, bit_width)`.
+    Const(u64, u32),
+    /// Bit-vector addition.
     BvAdd(Box<Term>, Box<Term>),
+    /// Bit-vector subtraction.
     BvSub(Box<Term>, Box<Term>),
+    /// Conditional term `(ite cond then_term else_term)`.
     Ite(Box<Formula>, Box<Term>, Box<Term>),
-    Select(Box<Term>, Box<Term>),           // Array, Index
-    Store(Box<Term>, Box<Term>, Box<Term>), // Array, Index, Value
+    /// SMT array read `(select array index)`.
+    Select(Box<Term>, Box<Term>),
+    /// SMT array write `(store array index value)`.
+    Store(Box<Term>, Box<Term>, Box<Term>),
+    /// IEEE-754 fused multiply-add `(fp.fma roundNearestEven a b c)`.
     Fma(Box<Term>, Box<Term>, Box<Term>),
 }
 
+/// Boolean formula AST for the standalone DAG-compressing SMT-LIB2 emitter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Formula {
+    /// Equality predicate `(= a b)`.
     Eq(Box<Term>, Box<Term>),
+    /// Unsigned bit-vector less-than `(bvult a b)`.
     BvUlt(Box<Term>, Box<Term>),
+    /// Conjunction `(and a b)`.
     And(Box<Formula>, Box<Formula>),
+    /// Disjunction `(or a b)`.
     Or(Box<Formula>, Box<Formula>),
+    /// Logical negation `(not a)`.
     Not(Box<Formula>),
 }
 
+/// Two-pass DAG-compressing SMT-LIB2 emitter using topological `let`-bindings.
 #[derive(Default)]
 pub struct SmtEmitter {
     /// Count of occurrences for each Term AST node in the DAG.
@@ -66,6 +84,7 @@ pub struct SmtEmitter {
 }
 
 impl SmtEmitter {
+    /// Creates an empty [`SmtEmitter`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -82,6 +101,7 @@ impl SmtEmitter {
     // PASS 1: DAG NODE COUNTING & ARRAY/VARIABLE SCANNING
     // ------------------------------------------------------------------------
 
+    /// Pass 1: counts subterm reference frequencies across `formula`.
     pub fn count_formula(&mut self, formula: &Formula) {
         match formula {
             Formula::Eq(a, b) | Formula::BvUlt(a, b) => {
@@ -98,6 +118,7 @@ impl SmtEmitter {
         }
     }
 
+    /// Pass 1: counts occurrences of `term` and records free variables and array usage.
     pub fn count_terms(&mut self, term: &Term) {
         let h = Self::hash_term(term);
         *self.node_counts.entry(h).or_insert(0) += 1;
@@ -139,6 +160,7 @@ impl SmtEmitter {
     // PASS 2: COMPRESSED SMT EMISSION
     // ------------------------------------------------------------------------
 
+    /// Pass 2: emits `term` as SMT-LIB2, memoizing shared subterms with `?vN` let-bindings.
     pub fn emit_term(&mut self, term: &Term) -> String {
         let h = Self::hash_term(term);
 
@@ -215,6 +237,7 @@ impl SmtEmitter {
         }
     }
 
+    /// Pass 2: emits `formula` as an SMT-LIB2 boolean S-expression.
     pub fn emit_formula(&mut self, formula: &Formula) -> String {
         match formula {
             Formula::Eq(a, b) => {
@@ -245,6 +268,7 @@ impl SmtEmitter {
     }
 }
 
+/// Generates a complete SMT-LIB2 script (logic, declarations, let-compressed assertion, check-sat, get-model).
 pub fn generate_smtlib2(formula: &Formula) -> String {
     let mut emitter = SmtEmitter::new();
 
@@ -295,15 +319,22 @@ pub fn generate_smtlib2(formula: &Formula) -> String {
 // PART 2: ASYNCHRONOUS DEADLOCK-FREE TOKIO SMT SOLVER ROUTER
 // ============================================================================
 
+/// Parsed outcome from an asynchronous SMT solver subprocess invocation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SolverOutcome {
+    /// Query is satisfiable; contains raw stdout including `(get-model)` / `(get-value)`.
     Sat(String),
+    /// Query is unsatisfiable.
     Unsat,
+    /// Query is unsatisfiable and includes a proof or certificate payload.
     UnsatWithProof(String),
+    /// Solver returned `unknown` or unrecognized output.
     Unknown,
+    /// Solver exceeded `timeout_duration` and was terminated.
     Timeout,
 }
 
+/// Spawns `solver_binary` asynchronously, feeds `smt_script` on stdin, and parses its verdict.
 pub async fn run_solver(
     solver_binary: &str,
     args: &[&str],
@@ -312,6 +343,7 @@ pub async fn run_solver(
 ) -> Result<SolverOutcome> {
     let mut child = Command::new(solver_binary)
         .args(args)
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -339,7 +371,7 @@ pub async fn run_solver(
         Ok(result) => {
             let stdout_output = result?;
             let _ = child.wait().await; // Reap the zombie process
-            
+
             let trimmed = stdout_output.trim();
             if trimmed.contains("unsat") {
                 if trimmed.contains("proof") || trimmed.contains("define-fun") {
@@ -408,34 +440,29 @@ pub fn parse_model(stdout: &str) -> HashMap<String, String> {
     let mut i = 0;
 
     while i < tokens.len() {
-        if tokens[i] == "define-fun" {
-            if i + 1 < tokens.len() {
-                let var_name = tokens[i + 1].clone();
-                let mut scan = i + 2;
+        if tokens[i] == "define-fun" && i + 1 < tokens.len() {
+            let var_name = tokens[i + 1].clone();
+            let mut scan = i + 2;
 
-                // Advance forward to extract the concrete literal assignment value.
-                // Look for a token that starts with #x, #b, or is exactly "true" or "false".
-                while scan < tokens.len() {
-                    let tok = &tokens[scan];
+            while scan < tokens.len() {
+                let tok = &tokens[scan];
 
-                    let is_value = tok.starts_with("#x")
-                        || tok.starts_with("#b")
-                        || tok == "true"
-                        || tok == "false";
+                let is_value = tok.starts_with("#x")
+                    || tok.starts_with("#b")
+                    || tok == "true"
+                    || tok == "false";
 
-                    if is_value {
-                        model.insert(var_name, tok.clone());
-                        i = scan;
-                        break;
-                    }
-
-                    // Boundary guard: if next define-fun is hit before finding a value.
-                    if tok == "define-fun" {
-                        break;
-                    }
-
-                    scan += 1;
+                if is_value {
+                    model.insert(var_name, tok.clone());
+                    i = scan;
+                    break;
                 }
+
+                if tok == "define-fun" {
+                    break;
+                }
+
+                scan += 1;
             }
         }
         i += 1;
@@ -449,6 +476,7 @@ pub fn parse_model(stdout: &str) -> HashMap<String, String> {
 // ============================================================================
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -463,10 +491,7 @@ mod tests {
         // Root: (= (bvadd shared shared) (bvsub shared #x00000001))
         let formula = Formula::Eq(
             Box::new(Term::BvAdd(shared.clone(), shared.clone())),
-            Box::new(Term::BvSub(
-                shared.clone(),
-                Box::new(Term::Const(1, 32)),
-            )),
+            Box::new(Term::BvSub(shared.clone(), Box::new(Term::Const(1, 32)))),
         );
 
         let smt = generate_smtlib2(&formula);
@@ -513,7 +538,10 @@ mod tests {
         let parsed = parse_model(raw_model);
 
         assert_eq!(parsed.get("rip").unwrap(), "#x00007fffffffe000");
-        assert_eq!(parsed.get("flags").unwrap(), "#b00000000000000000000000000000001");
+        assert_eq!(
+            parsed.get("flags").unwrap(),
+            "#b00000000000000000000000000000001"
+        );
         assert_eq!(parsed.get("is_exploitable").unwrap(), "true");
         assert_eq!(parsed.get("rax").unwrap(), "#xdeadbeef");
     }

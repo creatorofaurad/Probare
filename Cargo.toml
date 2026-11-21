@@ -3,18 +3,23 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "1.0.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
+license = "MIT"
 publish = false
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_docs = "warn"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
 
 # Dependencies are added ONLY when a gate needs them, each pinned to an exact
 # version and recorded in docs/adr. Planned (not yet added):
