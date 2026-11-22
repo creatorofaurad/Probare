@@ -1,38 +1,38 @@
-From: Charles <security-research@probare.formal>
-Subject: [PATCH] Drivers: hv: harden VMBus inbound ring, balloon, KVP, and monitor bounds for Confidential VMs
+From: Srijan Mandal <security-research@probare.formal>
+Subject: [PATCH] Drivers: hv: harden VMBus inbound ring, monitorid, balloon, and KVP bounds
 
 Under Confidential VM threat models (AMD SEV-SNP / Intel TDX), the Hyper-V
-host (VTL0) resides outside the guest TCB and can concurrently mutate
-shared VMBus ring buffer headers or send malformed VMBus control packets:
+host (VTL0) is outside the guest TCB and controls shared VMBus ring buffer
+headers, channel offer messages, and VMBus packets:
 
-1. drivers/hv/hv_balloon.c (balloon_down):
-   Validate that req->range_count fits within the received VMBus packet
-   buffer bounds before iterating over req->range_array[i] and calling
-   free_balloon_pages().
+1. drivers/hv/ring_buffer.c (hv_pkt_iter_avail, hv_get_ringbuffer_availbytes):
+   Validate that host-controlled write_index / read_index read from shared
+   decrypted ring headers are strictly less than rbi->ring_datasize,
+   matching the outbound check in hv_ringbuffer_write().
 
-2. drivers/hv/ring_buffer.c (hv_pkt_iter_avail):
-   Validate that the host-controlled inbound write_loc read from shared
-   memory is strictly less than rbi->ring_datasize.
+2. drivers/hv/channel_mgmt.c & drivers/hv/vmbus_drv.c:
+   Reject channel offers with monitor_allocated && (u8)offer->monitorid >= 128
+   in vmbus_is_valid_offer() and mask monitor_grp to 0..3 so trigger_group[4],
+   latency[4][32], and parameter[4][32] cannot be indexed out of bounds.
 
-3. drivers/hv/hv_kvp.c (hv_kvp_init):
-   Clamp recv_channel->max_pkt_size to HV_HYP_PAGE_SIZE * 3 so max_pkt_size
-   cannot exceed the 3-page ring_datasize configured by HV_UTIL_RING_RECV_SIZE
-   and overrun the 2 * ring_datasize wraparound vmap window.
+3. drivers/hv/hv_balloon.c (balloon_down):
+   Validate req->range_count against HV_HYP_PAGE_SIZE and req->hdr.size
+   before iterating over req->range_array[i].
 
-4. drivers/hv/channel_mgmt.c (vmbus_setup_channel_state):
-   Bound channel->monitor_grp to the 4 elements of
-   hv_monitor_page.trigger_group[4] (monitorid < 128).
+4. drivers/hv/hv_kvp.c (hv_kvp_init):
+   Clamp recv_channel->max_pkt_size to HV_HYP_PAGE_SIZE * 3 to match
+   HV_UTIL_RING_RECV_SIZE (3 data pages = 12,288 bytes).
 
-Signed-off-by: Charles <security-research@probare.formal>
+Signed-off-by: Srijan Mandal <security-research@probare.formal>
 ---
- drivers/hv/channel_mgmt.c |  2 +-
+ drivers/hv/channel_mgmt.c |  5 ++++-
  drivers/hv/hv_balloon.c   | 10 ++++++++++
  drivers/hv/hv_kvp.c       |  2 +-
- drivers/hv/ring_buffer.c  |  3 +++
- 4 files changed, 15 insertions(+), 2 deletions(-)
+ drivers/hv/ring_buffer.c  |  7 +++++++
+ drivers/hv/vmbus_drv.c    |  2 +-
+ 5 files changed, 23 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/hv/channel_mgmt.c b/drivers/hv/channel_mgmt.c
-index 1a2b3c4d5e6f..7f8e9d0c1b2a 100644
 --- a/drivers/hv/channel_mgmt.c
 +++ b/drivers/hv/channel_mgmt.c
 @@ -974,7 +974,7 @@ static void vmbus_setup_channel_state(struct vmbus_channel *channel,
@@ -44,8 +44,17 @@ index 1a2b3c4d5e6f..7f8e9d0c1b2a 100644
  	channel->monitor_bit = (u8)offer->monitorid % 32;
  	channel->device_id = hv_get_dev_type(channel);
  }
+@@ -1015,6 +1015,9 @@ static bool vmbus_is_valid_offer(const struct vmbus_channel_offer_channel *offer
+ 	const guid_t *guid = &offer->offer.if_type;
+ 	u16 i;
+ 
++	if (offer->monitor_allocated && (u8)offer->monitorid >= 128)
++		return false;
++
+ 	if (!hv_is_isolation_supported())
+ 		return true;
+ 
 diff --git a/drivers/hv/hv_balloon.c b/drivers/hv/hv_balloon.c
-index 2b3c4d5e6f7a..8a9b0c1d2e3f 100644
 --- a/drivers/hv/hv_balloon.c
 +++ b/drivers/hv/hv_balloon.c
 @@ -1338,10 +1338,20 @@ static void balloon_down(struct hv_dynmem_device *dm,
@@ -70,10 +79,9 @@ index 2b3c4d5e6f7a..8a9b0c1d2e3f 100644
  		free_balloon_pages(dm, &range_array[i]);
  		complete(&dm_device.config_event);
 diff --git a/drivers/hv/hv_kvp.c b/drivers/hv/hv_kvp.c
-index 3c4d5e6f7a8b..9b0c1d2e3f4a 100644
 --- a/drivers/hv/hv_kvp.c
 +++ b/drivers/hv/hv_kvp.c
-@@ -756,7 +756,7 @@ hv_kvp_init(struct hv_util_service *srv)
+@@ -758,7 +758,7 @@ hv_kvp_init(struct hv_util_service *srv)
  {
  	recv_buffer = srv->recv_buffer;
  	kvp_transaction.recv_channel = srv->channel;
@@ -83,10 +91,21 @@ index 3c4d5e6f7a8b..9b0c1d2e3f4a 100644
  	/*
  	 * When this driver loads, the user level daemon that
 diff --git a/drivers/hv/ring_buffer.c b/drivers/hv/ring_buffer.c
-index 4d5e6f7a8b9c..0c1d2e3f4a5b 100644
 --- a/drivers/hv/ring_buffer.c
 +++ b/drivers/hv/ring_buffer.c
-@@ -451,6 +451,9 @@ static u32 hv_pkt_iter_avail(const struct hv_ring_buffer_info *rbi)
+@@ -130,6 +130,11 @@ hv_get_ringbuffer_availbytes(const struct hv_ring_buffer_info *rbi,
+ 	read_loc = READ_ONCE(rbi->ring_buffer->read_index);
+ 	write_loc = READ_ONCE(rbi->ring_buffer->write_index);
+ 	dsize = rbi->ring_datasize;
++	if (unlikely(read_loc >= dsize || write_loc >= dsize)) {
++		*write = 0;
++		*read = 0;
++		return;
++	}
+ 
+ 	*write = write_loc >= read_loc ? dsize - (write_loc - read_loc) :
+ 		read_loc - write_loc;
+@@ -451,6 +456,8 @@ static u32 hv_pkt_iter_avail(const struct hv_ring_buffer_info *rbi)
  	 * stale data.
  	 */
  	write_loc = virt_load_acquire(&rbi->ring_buffer->write_index);
@@ -95,5 +114,17 @@ index 4d5e6f7a8b9c..0c1d2e3f4a5b 100644
  
  	if (write_loc >= priv_read_loc)
  		return write_loc - priv_read_loc;
+diff --git a/drivers/hv/vmbus_drv.c b/drivers/hv/vmbus_drv.c
+--- a/drivers/hv/vmbus_drv.c
++++ b/drivers/hv/vmbus_drv.c
+@@ -91,7 +91,7 @@ static int vmbus_uevent(const struct device *device, struct kobj_uevent_env *env
+ 
+ static u8 channel_monitor_group(const struct vmbus_channel *channel)
+ {
+-	return (u8)channel->offermsg.monitorid / 32;
++	return ((u8)channel->offermsg.monitorid / 32) & 0x3;
+ }
+ 
+ static u8 channel_monitor_offset(const struct vmbus_channel *channel)
 -- 
 2.47.0
