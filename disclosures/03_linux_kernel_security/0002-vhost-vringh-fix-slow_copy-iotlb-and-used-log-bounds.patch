@@ -1,4 +1,4 @@
-From: Charles <security-research@probare.formal>
+From: Srijan Mandal <srijan@proton.me>
 Subject: [PATCH 2/2] vhost, vringh: recompute slow_copy() host pointer after rcheck() and guard IOTLB wrap
 
 1. drivers/vhost/vringh.c (slow_copy):
@@ -16,7 +16,7 @@ Subject: [PATCH 2/2] vhost, vringh: recompute slow_copy() host pointer after rch
 3. drivers/vhost/vhost.c (vhost_add_used_n):
    Mask next = (start + nheads[i]) & (vq->num - 1) in the dirty-log loop.
 
-Signed-off-by: Charles <security-research@probare.formal>
+Signed-off-by: Srijan Mandal <srijan@proton.me>
 ---
  drivers/vhost/vhost.c  | 6 +++---
  drivers/vhost/vringh.c | 1 +

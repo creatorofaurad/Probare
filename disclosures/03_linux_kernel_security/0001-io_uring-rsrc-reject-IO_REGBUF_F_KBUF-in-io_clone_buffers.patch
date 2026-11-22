@@ -1,4 +1,4 @@
-From: Charles <security-research@probare.formal>
+From: Srijan Mandal <srijan@proton.me>
 Subject: [PATCH 1/2] io_uring/rsrc: reject IO_REGBUF_F_KBUF buffers in io_clone_buffers()
 
 Kernel-registered request buffers initialized via io_kernel_buffer_init()
@@ -18,7 +18,7 @@ retains arbitrary read/write fixed-buffer access to the freed bio pages.
 Explicitly reject IO_REGBUF_F_KBUF in io_clone_buffers() with -EOPNOTSUPP.
 
 Fixes: 7cc2a6eadcd7 ("io_uring/rsrc: support cloning registered buffers")
-Signed-off-by: Charles <security-research@probare.formal>
+Signed-off-by: Srijan Mandal <srijan@proton.me>
 ---
  io_uring/rsrc.c | 4 ++++
  1 file changed, 4 insertions(+)
