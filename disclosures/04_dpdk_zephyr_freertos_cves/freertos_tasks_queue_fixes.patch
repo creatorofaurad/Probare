@@ -1,0 +1,32 @@
+--- a/tasks.c
++++ b/tasks.c
+@@ -3078,7 +3078,9 @@
+ 
+                     /* If the task can no longer run on the core it was running,
+                      * request the core to yield. */
+-                    if( ( uxCoreAffinityMask & ( ( UBaseType_t ) 1U << ( UBaseType_t ) xCoreID ) ) == 0U )
++                    if( ( xCoreID >= ( BaseType_t ) 0 ) &&
++                        ( xCoreID < ( BaseType_t ) configNUMBER_OF_CORES ) &&
++                        ( ( uxCoreAffinityMask & ( ( UBaseType_t ) 1U << ( UBaseType_t ) xCoreID ) ) == 0U ) )
+                     {
+                         prvYieldCore( xCoreID );
+                     }
+--- a/queue.c
++++ b/queue.c
+@@ -3184,7 +3184,14 @@
+ 
+         traceENTER_xQueueCreateSet( uxEventQueueLength );
+ 
+-        pxQueue = xQueueGenericCreate( uxEventQueueLength, ( UBaseType_t ) sizeof( Queue_t * ), queueQUEUE_TYPE_SET );
++        if( ( uxEventQueueLength > ( UBaseType_t ) 0U ) &&
++            ( ( SIZE_MAX / ( UBaseType_t ) sizeof( Queue_t * ) ) >= uxEventQueueLength ) )
++        {
++            pxQueue = xQueueGenericCreate( uxEventQueueLength, ( UBaseType_t ) sizeof( Queue_t * ), queueQUEUE_TYPE_SET );
++        }
++        else
++        {
++            pxQueue = NULL;
++        }
+ 
+         traceRETURN_xQueueCreateSet( pxQueue );
+ 

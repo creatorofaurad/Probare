@@ -1,0 +1,46 @@
+--- a/subsys/usb/device_next/class/usbd_cdc_ncm.c
++++ b/subsys/usb/device_next/class/usbd_cdc_ncm.c
+@@ -404,9 +404,11 @@ static int verify_nth16(struct cdc_ncm_eth_data *data,
+ 	ndphdr16 = (const struct ndp16 *)(ntb->data +
+ 					   sys_le16_to_cpu(nthdr16->wNdpIndex));
+ 
+-	if (sys_le16_to_cpu(ndphdr16->wLength) <
+-	    (sizeof(struct ndp16) + 2U * sizeof(struct ndp16_datagram))) {
++	if ((sys_le16_to_cpu(ndphdr16->wLength) <
++	     (sizeof(struct ndp16) + 2U * sizeof(struct ndp16_datagram))) ||
++	    ((uint32_t)sys_le16_to_cpu(nthdr16->wNdpIndex) +
++	     (uint32_t)sys_le16_to_cpu(ndphdr16->wLength) > (uint32_t)len)) {
+ 		LOG_DBG("DROP: %s len %d", "ndp16",
+ 			sys_le16_to_cpu(ndphdr16->wLength));
+ 		return -EINVAL;
+--- a/subsys/usb/device_next/usbd_init.c
++++ b/subsys/usb/device_next/usbd_init.c
+@@ -133,10 +133,16 @@ int usbd_init_configurations(struct usbd_context *const uds_ctx)
+ 			c_nd->ep_active |= class_ep_bm;
+ 
+ 			if (ifd->bAlternateSetting == 0) {
++				if (tmp_nif >= 32U) {
++					return -EINVAL;
++				}
+ 				ifd->bInterfaceNumber = tmp_nif;
+ 				c_nd->iface_bm |= BIT(tmp_nif);
+ 				tmp_nif++;
+ 			} else {
++				if (tmp_nif == 0U) {
++					return -EINVAL;
++				}
+ 				ifd->bInterfaceNumber = tmp_nif - 1;
+ 				/*
+ 				 * Unassign endpoints from last alternate,
+--- a/subsys/ipc/ipc_service/lib/icmsg.c
++++ b/subsys/ipc/ipc_service/lib/icmsg.c
+@@ -260,6 +260,9 @@ static bool Spinning_rx_loop(struct icmsg_data_t *dev_data)
+ 
+ 		if (len_available > 0 && sizeof(rx_buffer) >= len_available) {
+ 			len = pbuf_read(dev_data->rx_pb, rx_buffer, sizeof(rx_buffer));
++			if (len == 0 || len > sizeof(rx_buffer)) {
++				return false;
++			}
+ 		}
+ 
+ 		if (state == ICMSG_STATE_CONNECTED_SID_ENABLED &&

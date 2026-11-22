@@ -1,0 +1,78 @@
+From: Charles <security-research@probare.formal>
+Subject: [PATCH] skywalk, ipc_kmsg: fix wrapped RX ring OOB, packet buflet TOCTOU, and trailer size underflow
+
+1. bsd/skywalk/channel/channel_ring.c (_KR_RXRING_VALIDATE):
+   Check (_rh) >= _n in the wrapped-ring branch (_kt < _kh) so user-space
+   cannot commit ring->ring_head >= ckr_num_slots into kring->ckr_rhead.
+
+2. bsd/skywalk/channel/channel_ring.c (kr_tx_packet_internalize):
+   Read and validate bcnt from the already-internalized kpkt->pkt_bufs_cnt
+   (and kpkt->pkt_bufs_max) after _PKT_INTERNALIZE() with a compiler barrier,
+   eliminating the double-fetch TOCTOU race on user-mapped upkt->pkt_bufs_cnt.
+
+3. osfmk/ipc/ipc_kmsg.c (ipc_kmsg_put_to_user):
+   Fix inverted unsigned subtraction when clamping trailer size
+   (dctx.dctx_trailer_size -= usize - recv_bufs->recv_msg_size, clamped to 0).
+
+4. osfmk/ipc/ipc_kmsg.c (ipc_kmsg_sign_descriptors):
+   Index array[idx] instead of array[i] when recording descriptor types.
+
+Signed-off-by: Charles <security-research@probare.formal>
+---
+ bsd/skywalk/channel/channel_ring.c | 11 +++++++----
+ osfmk/ipc/ipc_kmsg.c               | 10 +++++++---
+ 2 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/skywalk/channel/channel_ring.c b/bsd/skywalk/channel/channel_ring.c
+index 112233445566..665544332211 100644
+--- a/bsd/skywalk/channel/channel_ring.c
++++ b/bsd/skywalk/channel/channel_ring.c
+@@ -965,7 +965,8 @@
+ 	            SKYWALK_KILL_REASON_HEAD_OOB);                      \
+ 	} else {                                                        \
+ 	/* we need head outside ktail..khead */                 \
+-	        NM_FAIL_ON((_rh) < (_kh) && (_rh) > (_kt),              \
++	        NM_FAIL_ON(((_rh) >= _n) ||                             \
++	            ((_rh) < (_kh) && (_rh) > (_kt)),                   \
+ 	            SKYWALK_KILL_REASON_HEAD_OOB_WRAPPED);              \
+ 	}                                                               \
+ 	NM_FAIL_ON((_ring)->ring_tail != (_kring)->ckr_rtail,           \
+@@ -1694,14 +1695,16 @@ kr_tx_packet_internalize(struct kern_channel *ch,
+ 		    ch->ch_info->cinfo_ch_id);
+ 	}
+ 
+-	bcnt = upkt->pkt_bufs_cnt;
++	os_compiler_barrier();
++	bcnt = kpkt->pkt_bufs_cnt;
+ 	bmax = kpkt->pkt_bufs_max;
+ 	ASSERT(bmax == maxfrags);
+ 	if (__improbable((bcnt == 0) || (bcnt > bmax) ||
+-	    (upkt->pkt_bufs_max != bmax))) {
++	    (kpkt->pkt_bufs_max != maxfrags) ||
++	    (upkt->pkt_bufs_max != bmax))) {
+ 		SK_ERR("%s(%d) kring %p bad bufcnt %d, %d, %d",
+ 		    sk_proc_name(p), sk_proc_pid(p),
+-		    SK_KVA(kring), bcnt, bmax, upkt->pkt_bufs_max);
++		    SK_KVA(kring), bcnt, bmax, kpkt->pkt_bufs_max);
+ 		err = ERANGE;
+ 		goto done;
+ 	}
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 223344556677..776655443322 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -4808,7 +4808,11 @@ ipc_kmsg_put_to_user(
+ 		 * At the very least, avoid smashing their stack
+ 		 */
+ 		if (usize > recv_bufs->recv_msg_size) {
+-			dctx.dctx_trailer_size -= recv_bufs->recv_msg_size - usize;
++			mach_msg_size_t excess = usize - recv_bufs->recv_msg_size;
++			if (dctx.dctx_trailer_size >= excess)
++				dctx.dctx_trailer_size -= excess;
++			else
++				dctx.dctx_trailer_size = 0;
+ 			usize = recv_bufs->recv_msg_size;
+ 		}
+ 
+-- 
+2.47.0

@@ -1,0 +1,62 @@
+From: Charles <security-research@probare.formal>
+Subject: [PATCH 2/2] vhost, vringh: recompute slow_copy() host pointer after rcheck() and guard IOTLB wrap
+
+1. drivers/vhost/vringh.c (slow_copy):
+   When a vring_desc straddles two non-contiguous IOTLB ranges, rcheck()
+   updates range->offset for the second range on the next loop iteration,
+   but slow_copy() passed the untranslated src pointer (still pointing
+   past the end of the first range's host VA) into copy(). Recompute
+   src = (const void *)(unsigned long)(addr + range->offset) after
+   rcheck() succeeds.
+
+2. drivers/vhost/vhost.c (vhost_process_iotlb_msg):
+   Check vhost_overflow(msg->iova, msg->size) in VHOST_IOTLB_INVALIDATE
+   before computing msg->iova + msg->size - 1.
+
+3. drivers/vhost/vhost.c (vhost_add_used_n):
+   Mask next = (start + nheads[i]) & (vq->num - 1) in the dirty-log loop.
+
+Signed-off-by: Charles <security-research@probare.formal>
+---
+ drivers/vhost/vhost.c  | 6 +++---
+ drivers/vhost/vringh.c | 1 +
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/vhost/vhost.c b/drivers/vhost/vhost.c
+index 3a4b5c6d7e8f..8f7e6d5c4b3a 100644
+--- a/drivers/vhost/vhost.c
++++ b/drivers/vhost/vhost.c
+@@ -1702,7 +1702,7 @@ int vhost_process_iotlb_msg(struct vhost_dev *dev,
+ 			ret = -EFAULT;
+ 			break;
+ 		}
+-		if (!msg->size) {
++		if (!msg->size || vhost_overflow(msg->iova, msg->size)) {
+ 			ret = -EINVAL;
+ 			break;
+ 		}
+@@ -3206,9 +3206,9 @@ int vhost_add_used_n(struct vhost_virtqueue *vq, struct vring_used_elem *heads,
+ 				log_start = start;
+ 			log_count++;
+ 
+-			next = start + nheads[i];
+-			if (next >= vq->num)
+-				next -= vq->num;
++			next = (start + nheads[i]) & (vq->num - 1);
+ 			if (i + 1 == count || next != start + 1) {
+ 				used = vq->used->ring + log_start;
+ 				log_used(vq,
+diff --git a/drivers/vhost/vringh.c b/drivers/vhost/vringh.c
+index 4b5c6d7e8f9a..9a8f7e6d5c4b 100644
+--- a/drivers/vhost/vringh.c
++++ b/drivers/vhost/vringh.c
+@@ -277,6 +277,7 @@ static int slow_copy(struct vringh *vrh, void *dst, const void *src,
+ 
+ 		if (!rcheck(vrh, addr, &part, range, getrange))
+ 			return -EINVAL;
++		src = (const void *)(unsigned long)(addr + range->offset);
+ 
+ 		err = copy(vrh, dst, src, part);
+ 		if (err)
+-- 
+2.47.0
