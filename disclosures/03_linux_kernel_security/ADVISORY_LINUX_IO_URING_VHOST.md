@@ -5,37 +5,44 @@
   1. `io_uring` Registered Buffers (`io_uring/rsrc.c`)
   2. `drivers/vhost` (`drivers/vhost/vringh.c`, `drivers/vhost/vhost.c`)
 - **Upstream Version Verified**: Linux `7.4.0-rc3`
-- **Formal Verification Proof Bundle**: `targets/linux_kernel/certs/linux_unpatched_refuted.pch` (Refuted / Counterexamples Confirmed) & `targets/linux_kernel/certs/linux_patched_proved.pch` (Remediation Proved `UNSAT`)
 
 ---
 
-## Finding 1 (`LNX-05` — CRITICAL): Page-Level Use-After-Free via `IORING_REGISTER_CLONE_BUFFERS` on `IO_REGBUF_F_KBUF` Buffers (`io_uring/rsrc.c:1162, 1261-1271, 1525-1538`)
+## Finding 1 (`LNX-05` — CRITICAL): Page-Level Use-After-Free via `IORING_REGISTER_CLONE_BUFFERS` on `IO_REGBUF_F_KBUF` Buffers (`io_uring/rsrc.c:238-258, 1162, 1261-1271, 1525-1538`)
 
 ### 1. Affected Component & Exact Location
 - **File**: `io_uring/rsrc.c`
 - **Functions**:
+  - `io_buffer_unmap()` (`io_uring/rsrc.c:238-258`)
   - `io_kernel_buffer_init()` (`io_uring/rsrc.c:1145-1169`)
-  - `io_buffer_unregister()` (`io_uring/rsrc.c:1241-1277`)
+  - `io_buffer_unregister()` (`io_uring/rsrc.c:1241-1272`)
   - `io_clone_buffers()` (`io_uring/rsrc.c:1463-1565`)
 - **CWE Classification**: `CWE-416` (Use-After-Free — Dangling Physical Page Reference across `io_ring_ctx`)
 
 ### 2. Root-Cause Analysis
-In Linux `io_uring/rsrc.c`, kernel-registered request buffers (registered via `io_buffer_register_request()`, e.g. by `ublk_drv` zero-copy request handling) initialize an `io_mapped_ubuf` via `io_kernel_buffer_init()` (`rsrc.c:1162`):
+In Linux `io_uring/rsrc.c`, kernel-registered request buffers (registered via `io_buffer_register_request()` / `io_buffer_register_bvec()`, e.g. by `ublk_drv` zero-copy request handling) initialize an `io_mapped_ubuf` via `io_kernel_buffer_init()` (`rsrc.c:1158-1163`):
 ```c
-imu->flags = IO_REGBUF_F_KBUF;
-imu->release = req-> release callback;
-refcount_set(&imu->refs, 1);
+	refcount_set(&imu->refs, 1);
+	imu->release = release;
+	imu->priv = priv;
+	imu->dir = dir;
+	imu->flags = IO_REGBUF_F_KBUF;
 ```
-Unlike normal user-pinned registered buffers (which hold long-term `FOLL_PIN` page references until the last `imu->refs` drops in `io_rsrc_buf_put()`), an `IO_REGBUF_F_KBUF` buffer borrows bio/request `struct page *` pointers owned by an in-flight block request and relies on `io_buffer_unregister()` (`rsrc.c:1261-1271`) to revoke access before the block request finishes:
+Unlike normal user-pinned registered buffers (which hold long-term `FOLL_PIN` page references until `io_release_ubuf()` runs when the last `imu->refs` drops), an `IO_REGBUF_F_KBUF` buffer borrows bio/request `struct page *` pointers owned by an in-flight block request and relies on `io_buffer_unregister()` (`rsrc.c:1261-1268`) -> `io_put_rsrc_node()` -> `io_buffer_unmap()` (`rsrc.c:245-258`) to release the buffer before the block request finishes:
 ```c
-        if (refcount_dec_and_test(&imu->refs)) {
-                io_ring_submit_unlock(ctx, issue_flags);
-                imu->release(imu->priv);
-                io_free_kbuf(imu);
-                return 0;
-        }
-        io_ring_submit_unlock(ctx, issue_flags);
-        return 0;
+	if (unlikely(refcount_read(&imu->refs) > 1)) {
+		if (!refcount_dec_and_test(&imu->refs)) {
+			if (acct_pages)
+				io_unaccount_mem(ctx->user, ctx->mm_account, acct_pages);
+			return;
+		}
+	}
+
+	acct_pages += io_imu_unaccount_reg_pages(ctx, imu);
+	if (acct_pages)
+		io_unaccount_mem(ctx->user, ctx->mm_account, acct_pages);
+	imu->release(imu->priv);
+	io_free_imu(ctx, imu);
 ```
 However, `io_clone_buffers()` (`IORING_REGISTER_CLONE_BUFFERS`, `io_uring/rsrc.c:1525-1538`) allows user space to clone registered buffers from `src_ctx` into a second ring `ctx` (`dst_ctx`). At line `1525`, `io_clone_buffers()` checks `IO_REGBUF_F_DMABUF`, **but completely forgets to reject `IO_REGBUF_F_KBUF`**:
 ```c
@@ -129,8 +136,6 @@ In `vhost_add_used_n()`, `next = start + nheads[i]; if (next >= vq->num) next -=
 
 ## Remediation Patches
 
-See attached unified patches:
+See attached unified patches against Linux `7.4.0-rc3`:
 1. `0001-io_uring-rsrc-reject-IO_REGBUF_F_KBUF-in-io_clone_buffers.patch`
 2. `0002-vhost-vringh-fix-slow_copy-iotlb-and-used-log-bounds.patch`
-
-Both patches are formally verified `UNSAT` (`PROVED` safe) via `targets/linux_kernel/certs/linux_patched_proved.pch`.

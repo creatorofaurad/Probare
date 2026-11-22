@@ -5,13 +5,13 @@
 - **Threat Boundary**:
   1. **User-Space Process -> XNU Kernel (`Ring 0` / EL1)** via shared memory-mapped Skywalk channel rings (`struct __user_channel_ring`, `struct __user_packet`)
   2. **DriverKit / Kernel Extension Mach IPC Endpoint (`MACH64_POLICY_KERNEL_EXTENSION`) -> ARM64e PAC Kernel Heap**
-- **Formal Verification Proof Bundle**: `targets/xnu_skywalk/certs/xnu_unpatched_refuted.pch` (Refuted / Counterexamples Confirmed) & `targets/xnu_skywalk/certs/xnu_patched_proved.pch` (Remediation Proved `UNSAT`)
+- **Portal Filing Note**: Submit **Finding 1 (`XNU-01`)**, **Finding 2 (`XNU-03`)**, and **Finding 3 (`XNU-02`)** as **3 separate Apple Security Research tickets** so each subsystem root cause is triaged and rewarded independently.
 
 ---
 
 ## Executive Summary
 
-Using the **Probare** LLVM IR + SMT formal verification engine (`Z3` / `cvc5`), we audited XNU (`xnu-12377.1.9`) across Skywalk (`bsd/skywalk/channel/channel_ring.c`) and Mach IPC (`osfmk/ipc/ipc_kmsg.c`) and confirmed **three high-impact kernel memory safety violations** (note: `XNU-05` in `ipc_kmsg_put_to_user()` line `4811` is dead stores on `dctx_trailer_size` and has been excluded so only live exploitable kernel primitives are reported):
+Source audit of XNU (`xnu-12377.1.9`) across Skywalk (`bsd/skywalk/channel/channel_ring.c`) and Mach IPC (`osfmk/ipc/ipc_kmsg.c`) identified **three kernel memory safety vulnerabilities**:
 
 1. **`XNU-01` (`CWE-787` / `CWE-835`) — Unbounded Kernel Heap Overflow on `kring->ckr_scratch[nfree++]` in `kr_rxprologue()` via Wrapped-Ring `_KR_RXRING_VALIDATE` Missing `(_rh) >= _n` (`bsd/skywalk/channel/channel_ring.c:956-973, 1027, 772-805`)**:
    - When a Skywalk RX ring is in a wrapped state (`ckr_ktail < ckr_khead`), `_KR_RXRING_VALIDATE` (`channel_ring.c:966-970`) checks `NM_FAIL_ON((_rh) < (_kh) && (_rh) > (_kt), ...)` but **omits the upper-bound check `(_rh) >= _n`** (`ckr_num_slots`).
@@ -160,4 +160,4 @@ and in `ipc_kmsg_strip_descriptors()` (`lines 668-678`):
 
 ## Remediation Patch
 
-See attached unified patch `0001-xnu-skywalk-mach-ipc-bounds-and-toctou-fixes.patch`, formally verified `UNSAT` (`PROVED` safe across all invariants) via `targets/xnu_skywalk/certs/xnu_patched_proved.pch`.
+See attached unified patch `0001-xnu-skywalk-mach-ipc-bounds-and-toctou-fixes.patch` against `xnu-12377.1.9`.

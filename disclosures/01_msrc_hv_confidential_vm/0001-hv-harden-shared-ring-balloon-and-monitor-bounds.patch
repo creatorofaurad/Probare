@@ -15,8 +15,9 @@ shared VMBus ring buffer headers or send malformed VMBus control packets:
    memory is strictly less than rbi->ring_datasize.
 
 3. drivers/hv/hv_kvp.c (hv_kvp_init):
-   Clamp recv_channel->max_pkt_size to HV_HYP_PAGE_SIZE * 3 to match the
-   PAGE_SIZE * 3 allocation of srv->recv_buffer in hv_util_probe().
+   Clamp recv_channel->max_pkt_size to HV_HYP_PAGE_SIZE * 3 so max_pkt_size
+   cannot exceed the 3-page ring_datasize configured by HV_UTIL_RING_RECV_SIZE
+   and overrun the 2 * ring_datasize wraparound vmap window.
 
 4. drivers/hv/channel_mgmt.c (vmbus_setup_channel_state):
    Bound channel->monitor_grp to the 4 elements of

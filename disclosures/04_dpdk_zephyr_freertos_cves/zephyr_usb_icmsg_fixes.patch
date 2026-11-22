@@ -34,13 +34,15 @@
  				 * Unassign endpoints from last alternate,
 --- a/subsys/ipc/ipc_service/lib/icmsg.c
 +++ b/subsys/ipc/ipc_service/lib/icmsg.c
-@@ -260,6 +260,9 @@ static bool Spinning_rx_loop(struct icmsg_data_t *dev_data)
+@@ -260,6 +260,11 @@ static bool Spinning_rx_loop(struct icmsg_data_t *dev_data)
  
  		if (len_available > 0 && sizeof(rx_buffer) >= len_available) {
- 			len = pbuf_read(dev_data->rx_pb, rx_buffer, sizeof(rx_buffer));
-+			if (len == 0 || len > sizeof(rx_buffer)) {
+-			len = pbuf_read(dev_data->rx_pb, rx_buffer, sizeof(rx_buffer));
++			int ret = pbuf_read(dev_data->rx_pb, rx_buffer, sizeof(rx_buffer));
++			if (ret <= 0 || (size_t)ret > sizeof(rx_buffer)) {
 +				return false;
 +			}
++			len = (uint16_t)ret;
  		}
  
  		if (state == ICMSG_STATE_CONNECTED_SID_ENABLED &&

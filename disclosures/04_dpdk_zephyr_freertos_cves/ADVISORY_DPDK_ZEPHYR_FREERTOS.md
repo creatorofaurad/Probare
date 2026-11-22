@@ -1,9 +1,9 @@
 # Coordinated CVE Disclosure Package: DPDK `lib/vhost`, Zephyr RTOS (`usb_device_next` & `ipc_service`), and FreeRTOS Kernel
 
 This folder contains the three ready-to-submit CVE disclosures and upstream unified patches for:
-1. **DPDK (`v26.11-rc4`)** — `security@dpdk.org` (`targets/dpdk_vhost/certs/dpdk_unpatched_refuted.pch` & `dpdk_patched_proved.pch`)
-2. **Zephyr RTOS (`v4.5.99`)** — `vulnerabilities@zephyrproject.org` or GitHub Security Advisory at `https://github.com/zephyrproject-rtos/zephyr/security/advisories/new` (`targets/zephyr_rtos/certs/zephyr_unpatched_refuted.pch` & `zephyr_patched_proved.pch`)
-3. **FreeRTOS Kernel (`83a45bf`)** — `aws-security@amazon.com` or GitHub Security Advisory at `https://github.com/FreeRTOS/FreeRTOS-Kernel/security/advisories/new` (`targets/freertos_kernel/certs/freertos_unpatched_refuted.pch` & `freertos_patched_proved.pch`)
+1. **DPDK (`v26.11-rc4`)** — `security@dpdk.org` (`dpdk_vhost_fixes.patch`)
+2. **Zephyr RTOS (`v4.5.99`)** — `vulnerabilities@zephyrproject.org` or GitHub Security Advisory at `https://github.com/zephyrproject-rtos/zephyr/security/advisories/new` (`zephyr_usb_icmsg_fixes.patch`)
+3. **FreeRTOS Kernel (`83a45bf`)** — `aws-security@amazon.com` or GitHub Security Advisory at `https://github.com/FreeRTOS/FreeRTOS-Kernel/security/advisories/new` (`freertos_tasks_queue_fixes.patch`)
 
 ---
 
