@@ -18,14 +18,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use probare_ir::predicates::{safe_index, to_twos_complement};
-use probare_ir::{Formula, Sort, Term};
+use probare_ir::{AllocatorState, Formula, Sort, Term};
 
 use crate::error::{LlvmError, LlvmResult};
+use crate::heap_model::{
+    new_function_allocator, push_heap_write_obligations, record_heap_alloc, record_heap_free,
+    HeapEmitCtx,
+};
 use crate::ir::{
-    size_and_align, BinOp, Block, Function, ICmpPred, Inst, Module, Operand, StructLayout, Type,
+    size_and_align, AtomicRmwOp, BinOp, Block, Function, ICmpPred, Inst, Module, Operand,
+    StructLayout, Type,
 };
 use crate::labels::obligation_label;
 use crate::lower::{Obligation, ParamInfo};
+use crate::refcount::{
+    classify_alloc_call, classify_free_call, classify_refcount_call, infer_slab_object_size,
+    push_free_liveness_obligation, push_refcount_underflow_obligation, push_uaf_obligation,
+    AllocSpec, RefcountCallKind, RefcountEmitCtx,
+};
 
 /// A topological Tseitin definition emitted during linear-space CFG lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +173,9 @@ struct ObjInfo {
 struct GlobalMemState {
     mem: Term,
     written: Term,
+    refcounts: BTreeMap<u64, Term>,
+    freed: BTreeMap<u64, Term>,
+    alloc_state: AllocatorState,
 }
 
 struct FuzzMemCtx {
@@ -187,6 +200,9 @@ impl FuzzMemCtx {
             initial_mem: GlobalMemState {
                 mem: Term::var("global.mem.0", Sort::array(bv64.clone(), Sort::BitVec(8))),
                 written: Term::var("global.written.0", Sort::array(bv64, Sort::BitVec(1))),
+                refcounts: BTreeMap::new(),
+                freed: BTreeMap::new(),
+                alloc_state: new_function_allocator(),
             },
             ext_generation: HashMap::new(),
             ext_read_memo: HashMap::new(),
@@ -671,6 +687,18 @@ fn operand_to_ptrval_fuzz(
                 true,
             )
         }
+        Operand::Global(gname) => {
+            let id = *global_objs
+                .entry(gname.clone())
+                .or_insert_with(|| mem.fresh_external(format!("global_{gname}")));
+            (
+                PtrVal::Base {
+                    obj: id,
+                    off: Term::bv_lit(0, 64),
+                },
+                false,
+            )
+        }
         _ => {
             let id = mem.fresh_external("anon_ptr".to_string());
             (
@@ -924,18 +952,41 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
         }
     }
 
-    // Pre-scan local allocas
+    // Pre-scan local allocas and heap allocations
     let mut alloca_obj: HashMap<String, (u64, Type)> = HashMap::new();
+    let mut alloc_calls: HashMap<String, (u64, AllocSpec)> = HashMap::new();
+    let mut tracked_objs: HashSet<u64> = HashSet::new();
     for b in &func.blocks {
         for inst in &b.insts {
-            if let Inst::Alloca { ty, result } = inst {
-                let sz = type_size_lenient(ty, module).max(1);
-                let id = mem.fresh_local(sz, format!("alloca_{result}"));
-                alloca_obj.insert(result.clone(), (id, ty.clone()));
+            match inst {
+                Inst::Alloca { ty, result } => {
+                    let sz = type_size_lenient(ty, module).max(1);
+                    let id = mem.fresh_local(sz, format!("alloca_{result}"));
+                    alloca_obj.insert(result.clone(), (id, ty.clone()));
+                }
+                Inst::Call {
+                    ret_ty: Type::Ptr,
+                    callee,
+                    args,
+                    result: Some(res),
+                } => {
+                    if let Some(spec) = classify_alloc_call(callee) {
+                        let sz = match spec.size_arg.and_then(|idx| args.get(idx)) {
+                            Some((Operand::ConstInt(n), _)) if *n > 0 => *n as u64,
+                            _ => infer_slab_object_size(func, module, res).max(8),
+                        };
+                        let id = mem.fresh_local(sz, format!("heap_{res}"));
+                        tracked_objs.insert(id);
+                        mem.initial_mem.refcounts.insert(id, Term::bv_lit(1, 32));
+                        mem.initial_mem.freed.insert(id, Term::bv_lit(0, 1));
+                        alloc_calls.insert(res.clone(), (id, spec));
+                    }
+                }
+                _ => {}
             }
         }
     }
-    let has_local_allocas = !alloca_obj.is_empty();
+    let has_local_allocas = !alloca_obj.is_empty() || !alloc_calls.is_empty();
     let mut ptr_slot_store: HashMap<u64, PtrVal> = HashMap::new();
 
     let block_map: HashMap<String, &Block> =
@@ -988,10 +1039,13 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
         let mut has_unwind = false;
         let mut unmodeled_reasons: Vec<String> = Vec::new();
 
-        // Only thread/join `GlobalMemState` when local stack `alloca`s actually exist!
-        if has_local_allocas && bname != &entry {
+        // Only thread/join `GlobalMemState` when local stack or heap objects exist!
+        if (has_local_allocas || !tracked_objs.is_empty()) && bname != &entry {
             let mut mem_term: Option<Term> = None;
             let mut wr_term: Option<Term> = None;
+            let mut rc_joined: BTreeMap<u64, Term> = BTreeMap::new();
+            let mut fr_joined: BTreeMap<u64, Term> = BTreeMap::new();
+            let mut alloc_joined: Option<AllocatorState> = None;
             for p in &b_preds {
                 let ec = edge_cond
                     .get(&(p.clone(), bname.clone()))
@@ -1001,6 +1055,10 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                     .get(p)
                     .cloned()
                     .unwrap_or_else(|| mem.initial_mem.clone());
+                alloc_joined = Some(match alloc_joined {
+                    None => pred_m.alloc_state.clone(),
+                    Some(rest) => AllocatorState::join(&ec, &pred_m.alloc_state, &rest),
+                });
                 mem_term = Some(match mem_term {
                     None => pred_m.mem,
                     Some(rest) => {
@@ -1017,14 +1075,54 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                         if pred_m.written == rest {
                             rest
                         } else {
-                            Term::Ite(Box::new(ec), Box::new(pred_m.written), Box::new(rest))
+                            Term::Ite(
+                                Box::new(ec.clone()),
+                                Box::new(pred_m.written),
+                                Box::new(rest),
+                            )
                         }
                     }
                 });
+                for &oid in &tracked_objs {
+                    let prc = pred_m
+                        .refcounts
+                        .get(&oid)
+                        .cloned()
+                        .unwrap_or_else(|| Term::bv_lit(1, 32));
+                    let next_rc = match rc_joined.remove(&oid) {
+                        None => prc,
+                        Some(rest) if prc == rest => rest,
+                        Some(rest) => {
+                            let ite =
+                                Term::Ite(Box::new(ec.clone()), Box::new(prc), Box::new(rest));
+                            mem.bind_bv_def(&format!("rc_{oid}_{block_index}"), ite, 32)
+                        }
+                    };
+                    rc_joined.insert(oid, next_rc);
+
+                    let pfr = pred_m
+                        .freed
+                        .get(&oid)
+                        .cloned()
+                        .unwrap_or_else(|| Term::bv_lit(0, 1));
+                    let next_fr = match fr_joined.remove(&oid) {
+                        None => pfr,
+                        Some(rest) if pfr == rest => rest,
+                        Some(rest) => {
+                            let ite =
+                                Term::Ite(Box::new(ec.clone()), Box::new(pfr), Box::new(rest));
+                            mem.bind_bv_def(&format!("fr_{oid}_{block_index}"), ite, 1)
+                        }
+                    };
+                    fr_joined.insert(oid, next_fr);
+                }
             }
             cur_mem = GlobalMemState {
                 mem: mem_term.unwrap_or_else(|| mem.initial_mem.mem.clone()),
                 written: wr_term.unwrap_or_else(|| mem.initial_mem.written.clone()),
+                refcounts: rc_joined,
+                freed: fr_joined,
+                alloc_state: alloc_joined.unwrap_or_else(|| mem.initial_mem.alloc_state.clone()),
             };
         }
 
@@ -1411,7 +1509,9 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                     }
                     ssa.insert(result.clone(), Val::Ptr(base_pval.add_offset(&delta)));
                 }
-                Inst::Load { ty, ptr, result } => {
+                Inst::Load {
+                    ty, ptr, result, ..
+                } => {
                     let (pval, unmod_ptr) =
                         operand_to_ptrval_fuzz(ptr, &mut ssa, &mut mem, &mut global_objs);
                     let obj = pval.primary_obj();
@@ -1459,6 +1559,27 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                             .and_then(|id| module.debug_info.get_location(id))
                             .map(|loc| loc.line)
                             .filter(|&l| l > 0);
+                        if tracked_objs.contains(obj) {
+                            let rc = cur_mem
+                                .refcounts
+                                .get(obj)
+                                .cloned()
+                                .unwrap_or_else(|| Term::bv_lit(1, 32));
+                            let fr = cur_mem
+                                .freed
+                                .get(obj)
+                                .cloned()
+                                .unwrap_or_else(|| Term::bv_lit(0, 1));
+                            let emit_ctx = RefcountEmitCtx {
+                                func_name: &func.name,
+                                block_name: bname,
+                                instr_label: result,
+                                hypotheses: &hyps,
+                                dbg_id,
+                                source_line,
+                            };
+                            push_uaf_obligation(&emit_ctx, &rc, &fr, &mut obligations);
+                        }
                         obligations.push(Obligation {
                             label: obligation_label(&func.name, bname, result, "Oob"),
                             kind: "Oob".to_string(),
@@ -1484,7 +1605,7 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                         unmodeled_reasons.push(format!("union_load:{result}"));
                     }
                 }
-                Inst::Store { ty, val, ptr } => {
+                Inst::Store { ty, val, ptr, .. } => {
                     let (pval, unmod_ptr) =
                         operand_to_ptrval_fuzz(ptr, &mut ssa, &mut mem, &mut global_objs);
                     let obj = pval.primary_obj();
@@ -1519,14 +1640,52 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                             .and_then(|id| module.debug_info.get_location(id))
                             .map(|loc| loc.line)
                             .filter(|&l| l > 0);
+                        let hyps = mem.snapshot_hypotheses(&active_pc);
+                        if tracked_objs.contains(obj) {
+                            let rc = cur_mem
+                                .refcounts
+                                .get(obj)
+                                .cloned()
+                                .unwrap_or_else(|| Term::bv_lit(1, 32));
+                            let fr = cur_mem
+                                .freed
+                                .get(obj)
+                                .cloned()
+                                .unwrap_or_else(|| Term::bv_lit(0, 1));
+                            let emit_ctx = RefcountEmitCtx {
+                                func_name: &func.name,
+                                block_name: bname,
+                                instr_label: "store",
+                                hypotheses: &hyps,
+                                dbg_id,
+                                source_line,
+                            };
+                            push_uaf_obligation(&emit_ctx, &rc, &fr, &mut obligations);
+                        }
                         obligations.push(Obligation {
                             label: obligation_label(&func.name, bname, "store", "Oob"),
                             kind: "Oob".to_string(),
-                            hypotheses: mem.snapshot_hypotheses(&active_pc),
+                            hypotheses: hyps.clone(),
                             goal: oob_goal(off, obj_size, bytes),
                             dbg_id,
                             source_line,
                         });
+                        let heap_ctx = HeapEmitCtx {
+                            func_name: &func.name,
+                            block_name: bname,
+                            instr_label: "store",
+                            hypotheses: &hyps,
+                            dbg_id,
+                            source_line,
+                        };
+                        push_heap_write_obligations(
+                            &cur_mem.alloc_state,
+                            *obj,
+                            off,
+                            bytes,
+                            &heap_ctx,
+                            &mut obligations,
+                        );
                         cur_mem.mem = store_bytes(&cur_mem.mem, *obj, off, &vterm, bytes, w);
                         cur_mem.written = store_written(&cur_mem.written, *obj, off, bytes);
                     } else {
@@ -1581,6 +1740,209 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                             dbg_id,
                             source_line,
                         });
+                        continue;
+                    }
+                    if let Some(res_name) = result {
+                        if let Some(&(obj_id, spec)) = alloc_calls.get(res_name) {
+                            cur_mem.refcounts.insert(obj_id, Term::bv_lit(1, 32));
+                            cur_mem.freed.insert(obj_id, Term::bv_lit(0, 1));
+                            let sz = mem.objects.get(&obj_id).map(|o| o.size).unwrap_or(16);
+                            let _ = record_heap_alloc(
+                                &mut cur_mem.alloc_state,
+                                obj_id,
+                                &Term::bv_lit(sz as u128, 64),
+                                &Formula::True,
+                            );
+                            if spec.zero_init {
+                                let sz = mem.objects.get(&obj_id).map(|o| o.size).unwrap_or(8);
+                                if sz <= 256 {
+                                    let zb = Term::bv_lit(0, 8);
+                                    for i in 0..sz {
+                                        let off = Term::bv_lit(i as u128, 64);
+                                        cur_mem.mem =
+                                            store_bytes(&cur_mem.mem, obj_id, &off, &zb, 1, 8);
+                                        cur_mem.written =
+                                            store_written(&cur_mem.written, obj_id, &off, 1);
+                                    }
+                                }
+                            }
+                            ssa.insert(
+                                res_name.clone(),
+                                Val::Ptr(PtrVal::Base {
+                                    obj: obj_id,
+                                    off: Term::bv_lit(0, 64),
+                                }),
+                            );
+                            continue;
+                        }
+                    }
+                    if let Some(ptr_op) = classify_free_call(callee, args) {
+                        let (pval, _) =
+                            operand_to_ptrval_fuzz(ptr_op, &mut ssa, &mut mem, &mut global_objs);
+                        let obj = pval.primary_obj();
+                        tracked_objs.insert(obj);
+                        let hyps = mem.snapshot_hypotheses(&active_pc);
+                        let call_key = format!("call:{callee}");
+                        let dbg_id = func
+                            .inst_dbg
+                            .get(&(bname.clone(), call_key.clone()))
+                            .copied();
+                        let source_line = dbg_id
+                            .and_then(|id| module.debug_info.get_location(id))
+                            .map(|loc| loc.line)
+                            .filter(|&l| l > 0);
+                        let fr = cur_mem
+                            .freed
+                            .get(&obj)
+                            .cloned()
+                            .unwrap_or_else(|| Term::bv_lit(0, 1));
+                        let emit_ctx = RefcountEmitCtx {
+                            func_name: &func.name,
+                            block_name: bname,
+                            instr_label: &call_key,
+                            hypotheses: &hyps,
+                            dbg_id,
+                            source_line,
+                        };
+                        push_free_liveness_obligation(&emit_ctx, &fr, &mut obligations);
+                        cur_mem.freed.insert(obj, Term::bv_lit(1, 1));
+                        cur_mem.refcounts.insert(obj, Term::bv_lit(0, 32));
+                        record_heap_free(&mut cur_mem.alloc_state, obj, &Formula::True);
+                        continue;
+                    }
+                    if let Some(rc_action) = classify_refcount_call(callee) {
+                        if let Some((ptr_op, _)) = args.first() {
+                            let (pval, _) = operand_to_ptrval_fuzz(
+                                ptr_op,
+                                &mut ssa,
+                                &mut mem,
+                                &mut global_objs,
+                            );
+                            let obj = pval.primary_obj();
+                            tracked_objs.insert(obj);
+                            let cur_rc = cur_mem
+                                .refcounts
+                                .get(&obj)
+                                .cloned()
+                                .unwrap_or_else(|| Term::bv_lit(1, 32));
+                            let cur_fr = cur_mem
+                                .freed
+                                .get(&obj)
+                                .cloned()
+                                .unwrap_or_else(|| Term::bv_lit(0, 1));
+                            let hyps = mem.snapshot_hypotheses(&active_pc);
+                            let instr_key =
+                                result.clone().unwrap_or_else(|| format!("call:{callee}"));
+                            let dbg_id = func
+                                .inst_dbg
+                                .get(&(bname.clone(), instr_key.clone()))
+                                .copied();
+                            let source_line = dbg_id
+                                .and_then(|id| module.debug_info.get_location(id))
+                                .map(|loc| loc.line)
+                                .filter(|&l| l > 0);
+                            let emit_ctx = RefcountEmitCtx {
+                                func_name: &func.name,
+                                block_name: bname,
+                                instr_label: &instr_key,
+                                hypotheses: &hyps,
+                                dbg_id,
+                                source_line,
+                            };
+                            let (next_rc, next_fr, hit_zero) = match rc_action {
+                                RefcountCallKind::InitOne => {
+                                    (Term::bv_lit(1, 32), Term::bv_lit(0, 1), Formula::False)
+                                }
+                                RefcountCallKind::SetVal { val_arg } => {
+                                    let vt = if let Some((vop, vty)) = args.get(val_arg) {
+                                        let vw = int_width_opt(vty).unwrap_or(32);
+                                        let raw = operand_to_term_fuzz(
+                                            vop, vw, &func.name, &mut ssa, &mut mem,
+                                        );
+                                        coerce_bv_width(raw, vw, 32)
+                                    } else {
+                                        Term::bv_lit(1, 32)
+                                    };
+                                    let z = Formula::eq(vt.clone(), Term::bv_lit(0, 32));
+                                    let f = Term::Ite(
+                                        Box::new(z.clone()),
+                                        Box::new(Term::bv_lit(1, 1)),
+                                        Box::new(Term::bv_lit(0, 1)),
+                                    );
+                                    (vt, f, z)
+                                }
+                                RefcountCallKind::Inc => {
+                                    push_uaf_obligation(
+                                        &emit_ctx,
+                                        &cur_rc,
+                                        &cur_fr,
+                                        &mut obligations,
+                                    );
+                                    let inc = Term::BVAdd(
+                                        Box::new(cur_rc),
+                                        Box::new(Term::bv_lit(1, 32)),
+                                    );
+                                    let b = mem.bind_bv_def("rc_inc", inc, 32);
+                                    (b, cur_fr, Formula::False)
+                                }
+                                _ => {
+                                    push_refcount_underflow_obligation(
+                                        &emit_ctx,
+                                        &cur_rc,
+                                        &cur_fr,
+                                        &mut obligations,
+                                    );
+                                    let dec = Term::BVSub(
+                                        Box::new(cur_rc),
+                                        Box::new(Term::bv_lit(1, 32)),
+                                    );
+                                    let b = mem.bind_bv_def("rc_dec", dec, 32);
+                                    let z = Formula::eq(b.clone(), Term::bv_lit(0, 32));
+                                    let f = if rc_action == RefcountCallKind::DecAutoFree {
+                                        let ite = Term::Ite(
+                                            Box::new(z.clone()),
+                                            Box::new(Term::bv_lit(1, 1)),
+                                            Box::new(cur_fr),
+                                        );
+                                        mem.bind_bv_def("fr_dec", ite, 1)
+                                    } else {
+                                        cur_fr
+                                    };
+                                    (b, f, z)
+                                }
+                            };
+                            cur_mem.refcounts.insert(obj, next_rc.clone());
+                            cur_mem.freed.insert(obj, next_fr);
+                            if let Some(res_name) = result {
+                                if *ret_ty == Type::Int(1) {
+                                    ssa.insert(res_name.clone(), Val::Bool(hit_zero));
+                                } else {
+                                    let rw = int_width_opt(ret_ty).unwrap_or(32);
+                                    let rterm = if rc_action == RefcountCallKind::DecReturnRemaining
+                                    {
+                                        coerce_bv_width(next_rc, 32, rw)
+                                    } else {
+                                        Term::Ite(
+                                            Box::new(hit_zero),
+                                            Box::new(Term::bv_lit(1, rw)),
+                                            Box::new(Term::bv_lit(0, rw)),
+                                        )
+                                    };
+                                    let b = mem.bind_bv_def(res_name, rterm, rw);
+                                    ssa.insert(res_name.clone(), Val::Bv(b, rw));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if crate::concurrency::classify_sync_call(callee, args).is_some()
+                        || crate::concurrency::classify_thread_spawn(callee, args).is_some()
+                        || crate::concurrency::is_concurrency_noop_call(callee)
+                    {
+                        if let Some(res_name) = result {
+                            let rw = int_width_opt(ret_ty).unwrap_or(32);
+                            ssa.insert(res_name.clone(), Val::Bv(Term::bv_lit(0, rw), rw));
+                        }
                         continue;
                     }
                     if let Some(res) = result {
@@ -1658,13 +2020,75 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                 Inst::Unwind => {
                     has_unwind = true;
                 }
+                Inst::Fence { .. } => {}
+                Inst::AtomicRmw {
+                    op,
+                    ptr,
+                    ty,
+                    val,
+                    result,
+                    ..
+                } => {
+                    let (pval, _) =
+                        operand_to_ptrval_fuzz(ptr, &mut ssa, &mut mem, &mut global_objs);
+                    let obj = pval.primary_obj();
+                    let w = int_width_opt(ty).unwrap_or(32);
+                    let vt = operand_to_term_fuzz(val, w, &func.name, &mut ssa, &mut mem);
+                    if tracked_objs.contains(&obj)
+                        && matches!(op, AtomicRmwOp::Add | AtomicRmwOp::Sub)
+                    {
+                        let cur_rc = cur_mem
+                            .refcounts
+                            .get(&obj)
+                            .cloned()
+                            .unwrap_or_else(|| Term::bv_lit(1, 32));
+                        let cur_fr = cur_mem
+                            .freed
+                            .get(&obj)
+                            .cloned()
+                            .unwrap_or_else(|| Term::bv_lit(0, 1));
+                        let hyps = mem.snapshot_hypotheses(&active_pc);
+                        let dbg_id = func.inst_dbg.get(&(bname.clone(), result.clone())).copied();
+                        let source_line = dbg_id
+                            .and_then(|id| module.debug_info.get_location(id))
+                            .map(|loc| loc.line)
+                            .filter(|&l| l > 0);
+                        let emit_ctx = RefcountEmitCtx {
+                            func_name: &func.name,
+                            block_name: bname,
+                            instr_label: result,
+                            hypotheses: &hyps,
+                            dbg_id,
+                            source_line,
+                        };
+                        let d32 = coerce_bv_width(vt, w, 32);
+                        let next = if *op == AtomicRmwOp::Sub {
+                            push_refcount_underflow_obligation(
+                                &emit_ctx,
+                                &cur_rc,
+                                &cur_fr,
+                                &mut obligations,
+                            );
+                            Term::BVSub(Box::new(cur_rc.clone()), Box::new(d32))
+                        } else {
+                            push_uaf_obligation(&emit_ctx, &cur_rc, &cur_fr, &mut obligations);
+                            Term::BVAdd(Box::new(cur_rc.clone()), Box::new(d32))
+                        };
+                        let bound = mem.bind_bv_def(result, next, 32);
+                        cur_mem.refcounts.insert(obj, bound);
+                        ssa.insert(result.clone(), Val::Bv(coerce_bv_width(cur_rc, 32, w), w));
+                    } else {
+                        let sym = mem.fresh_sym_bv(&func.name, result, w);
+                        ssa.insert(result.clone(), Val::Bv(sym, w));
+                    }
+                }
                 Inst::Unsupported { opcode } => {
                     unmodeled_reasons.push(format!("unsupported:{opcode}"));
                 }
             }
         }
 
-        if has_local_allocas {
+        if has_local_allocas || !tracked_objs.is_empty() {
             block_mem.insert(bname.clone(), cur_mem.clone());
         }
         let exit_pc = mem.snapshot_pc_formula(&active_pc);
@@ -1687,6 +2111,19 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
             has_unwind,
             unmodeled_reason,
         });
+    }
+
+    if let Ok((_tinfos, race_obs)) = crate::concurrency::generate_concurrency_obligations(
+        func,
+        module,
+        crate::concurrency::DEFAULT_CTX_BOUND,
+        crate::verify::DEFAULT_UNWIND_BOUND,
+    ) {
+        if !race_obs.is_empty() {
+            if let Some(first_blk) = lowered_blocks.first_mut() {
+                first_blk.obligations.extend(race_obs);
+            }
+        }
     }
 
     Ok(LoweredCfg {

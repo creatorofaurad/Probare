@@ -595,3 +595,11 @@ fn extract_bounds(
 fn is_var_term(term: &Term, var_name: &str) -> bool {
     matches!(term, Term::Var(n, _) if n == var_name)
 }
+
+/// Evaluates a [`crate::predicates::SafetyPredicate`] in a concrete model environment.
+pub fn eval_safety_predicate(
+    pred: &crate::predicates::SafetyPredicate,
+    env: &HashMap<String, ModelValue>,
+) -> Result<bool, EvalError> {
+    eval_formula(&pred.to_formula(), env)
+}

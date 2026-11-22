@@ -70,6 +70,51 @@ pub struct AuditOutcome {
     pub summary_path: String,
 }
 
+/// Compiles multiple `.c` translation units to LLVM bitcode (`.bc`) and links them
+/// into a single whole-subsystem module (`output`) via `llvm-link` (`Primitive 4`).
+pub fn link_subsystem(source_files: &[PathBuf], output: &Path) -> Result<PathBuf> {
+    if source_files.is_empty() {
+        bail!("link_subsystem requires at least one C source file");
+    }
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let work_dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut bc_files: Vec<PathBuf> = Vec::with_capacity(source_files.len());
+    for (idx, src) in source_files.iter().enumerate() {
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
+        let bc = work_dir.join(format!("{stem}_{idx}.bc"));
+        let status = std::process::Command::new("clang")
+            .args(["-O0", "-emit-llvm", "-c", "-g", "-fno-discard-value-names"])
+            .arg(src)
+            .arg("-o")
+            .arg(&bc)
+            .status()
+            .with_context(|| format!("failed invoking clang on '{}'", src.display()))?;
+        if !status.success() {
+            bail!("clang failed compiling '{}' to bitcode", src.display());
+        }
+        bc_files.push(bc);
+    }
+
+    let mut link_cmd = std::process::Command::new("llvm-link");
+    link_cmd.arg("-S").arg("-o").arg(output);
+    for bc in &bc_files {
+        link_cmd.arg(bc);
+    }
+    let link_status = link_cmd.status().context("failed invoking llvm-link")?;
+    if !link_status.success() {
+        bail!("llvm-link failed producing '{}'", output.display());
+    }
+    Ok(output.to_path_buf())
+}
+
 /// Verifies that a harness binary exists and has executable permissions.
 pub fn verify_harness_executable(harness_path: &Path) -> Result<()> {
     if !harness_path.exists() {
@@ -753,4 +798,28 @@ pub async fn audit_target_c(base_cfg: &FuzzConfig, target_c: &Path) -> Result<Au
         sarif_path: triage_dir.join("probare_fuzz.sarif").display().to_string(),
         summary_path: out_dir.join("summary.md").display().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_link_subsystem_merges_cross_file_bitcode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a_c = dir.path().join("mod_a.c");
+        let b_c = dir.path().join("mod_b.c");
+        let out_ll = dir.path().join("linked.ll");
+        fs::write(&a_c, "int helper_fn(int x) { return x + 1; }\n")?;
+        fs::write(
+            &b_c,
+            "extern int helper_fn(int x);\nint caller_fn(int y) { return helper_fn(y); }\n",
+        )?;
+        let res = link_subsystem(&[a_c, b_c], &out_ll)?;
+        assert!(res.is_file());
+        let ir = fs::read_to_string(&res)?;
+        assert!(ir.contains("@helper_fn"));
+        assert!(ir.contains("@caller_fn"));
+        Ok(())
+    }
 }

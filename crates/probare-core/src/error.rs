@@ -21,6 +21,14 @@ pub enum RuntimeError {
     PreconditionFailed,
     /// A loop invariant evaluated to false.
     InvariantFailed,
+    /// Temporal memory safety violation: dereference of freed or zero-refcount object.
+    UseAfterFree,
+    /// Reference count decremented when already zero or freed.
+    RefcountUnderflow,
+    /// Unsynchronized conflicting concurrent memory access across threads.
+    DataRace,
+    /// Write or free corrupting heap/slab allocator chunk metadata or freelist invariants.
+    HeapCorruption,
     /// An internal interpreter lookup or resolution failure.
     Internal(&'static str),
 }
@@ -36,6 +44,10 @@ impl RuntimeError {
             RuntimeError::AssertFail => "assert_fail",
             RuntimeError::PreconditionFailed => "precondition_failed",
             RuntimeError::InvariantFailed => "invariant_failed",
+            RuntimeError::UseAfterFree => "use_after_free",
+            RuntimeError::RefcountUnderflow => "refcount_underflow",
+            RuntimeError::DataRace => "data_race",
+            RuntimeError::HeapCorruption => "heap_corruption",
             RuntimeError::Internal(_) => "internal_error",
         }
     }

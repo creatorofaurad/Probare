@@ -23,11 +23,16 @@ pub use config::{CliOverrides, FuzzConfig};
 pub use daemon::{
     spawn_fuzz_daemon, DaemonHandle, OP_GET_SEEDS, OP_QUEUE_FILTER, OP_SHUTDOWN, OP_SOLVE_STUCK,
 };
-pub use harness_gen::{compile_c_harness, generate_c_harness, GeneratedHarness};
+pub use harness_gen::{
+    compile_c_harness, generate_c_harness, generate_ops_harness, GeneratedHarness, OpSpec, OpsTable,
+};
 pub use map::{
     build_map, build_map_with_includes, BlockVerdict, ParamSpec, ProbareMap, VerdictStatus,
 };
 pub use pch_fuzz::{emit_fuzz_pch, emit_verdict_pch, verify_fuzz_pch, PchFuzzSummary};
-pub use run::{audit_target_c, run_fuzz_session, AuditOutcome, FuzzSessionReport};
-pub use seeds::{synthesize_seeds, synthesize_seeds_mut, FuzzSeed};
+pub use run::{audit_target_c, link_subsystem, run_fuzz_session, AuditOutcome, FuzzSessionReport};
+pub use seeds::{
+    synthesize_heap_feng_shui_seed, synthesize_race_schedule_seed, synthesize_seeds,
+    synthesize_seeds_mut, synthesize_uaf_lifecycle_seed, FuzzSeed,
+};
 pub use triage::{triage_crashes, triage_crashes_with_harness, TriageResult};

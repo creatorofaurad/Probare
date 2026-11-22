@@ -16,7 +16,7 @@ use crate::error::{LlvmError, LlvmResult};
 use crate::lower::{lower_function, LoweredFunction, Obligation};
 use crate::parser::parse_module;
 use crate::replay::replay_confirms;
-use crate::unroll::{has_loop, unroll_function};
+use crate::unroll::has_loop;
 use crate::REPLAY_ENGINE;
 
 /// Default per-obligation per-solver timeout.
@@ -405,6 +405,16 @@ fn solve_obligation(
     }
 }
 
+/// Crate-internal entry point running dual-solver + concrete replay on a [`LoweredFunction`].
+pub(crate) fn verify_lowered_pub(
+    func: &LoweredFunction,
+    timeout: Duration,
+    unwind_bound: Option<u64>,
+    solver: Option<&str>,
+) -> LlvmFunctionReport {
+    verify_lowered(func, timeout, unwind_bound, solver)
+}
+
 /// Verifies one lowered function.
 fn verify_lowered(
     func: &LoweredFunction,
@@ -416,6 +426,22 @@ fn verify_lowered(
     let mut outcomes = Vec::new();
 
     for ob in &func.obligations {
+        if ob.kind == "DynamicOffsetUnknown" {
+            let unk = Outcome::Unknown(probare_verdict::UnknownReason::SolverUnknown);
+            outcomes.push(unk.clone());
+            ob_reports.push(LlvmObligationReport {
+                label: ob.label.clone(),
+                kind: ob.kind.clone(),
+                outcome: unk,
+                z3_answer: "unknown".to_string(),
+                cvc5_answer: "unknown".to_string(),
+                replay_result: "not_applicable".to_string(),
+                model: None,
+                dbg_id: ob.dbg_id,
+                source_line: ob.source_line,
+            });
+            continue;
+        }
         let (outcome, z3, cvc5, replay, model) = solve_obligation(ob, timeout, solver);
         outcomes.push(outcome.clone());
         ob_reports.push(LlvmObligationReport {
@@ -506,6 +532,7 @@ pub fn verify_module_with_options(
         }
     };
 
+    let summaries = crate::summary::compute_summaries(&module);
     let mut func_reports = Vec::new();
     let mut fn_outcomes = Vec::new();
     for func in &module.functions {
@@ -636,8 +663,8 @@ pub fn verify_module_with_options(
             continue;
         }
 
-        // Standard Bounded Unrolling Path (T7)
-        let unrolled = match unroll_function(func, k) {
+        // Symbolic Loop Acceleration + Bounded Unrolling Fallback (Primitive 2 + T7)
+        let unrolled = match crate::accelerate::accelerate_or_unroll_function(func, k) {
             Ok(f) => f,
             Err(e) => {
                 let fr = LlvmFunctionReport {
@@ -653,24 +680,63 @@ pub fn verify_module_with_options(
             }
         };
 
-        let mut fr = match lower_function(&unrolled, &module) {
-            Ok(lowered) => verify_lowered(
-                &lowered,
-                timeout,
-                if looped { Some(k) } else { None },
-                solver,
-            ),
-            Err(e) => {
-                eprintln!("  [DIAGNOSTIC] lower_function error: {e}");
-                LlvmFunctionReport {
+        if unrolled.blocks.len() >= crate::summary::SUMMARY_BLOCK_THRESHOLD {
+            let mut fr = match crate::block_lower::lower_function_blocks(&unrolled, &module) {
+                Ok(bcfg) => {
+                    let tdefs: Vec<probare_ir::Formula> = bcfg
+                        .tseitin_defs
+                        .iter()
+                        .map(crate::block_lower::TseitinDef::to_formula)
+                        .collect();
+                    let mut obs = Vec::new();
+                    for lb in bcfg.blocks {
+                        for mut ob in lb.obligations {
+                            let mut full_hyps = tdefs.clone();
+                            full_hyps.extend(ob.hypotheses);
+                            ob.hypotheses = full_hyps;
+                            obs.push(ob);
+                        }
+                    }
+                    let lf = LoweredFunction {
+                        name: func.name.clone(),
+                        params: bcfg.params,
+                        obligations: obs,
+                    };
+                    verify_lowered(&lf, timeout, if looped { Some(k) } else { None }, solver)
+                }
+                Err(e) => LlvmFunctionReport {
                     name: func.name.clone(),
                     outcome: error_to_outcome(&e),
                     obligations: Vec::new(),
                     unwind_bound: if looped { Some(k) } else { None },
                     recommended_k: rec_k,
+                },
+            };
+            fr.recommended_k = rec_k;
+            fn_outcomes.push(fr.outcome.clone());
+            func_reports.push(fr);
+            continue;
+        }
+
+        let mut fr =
+            match crate::lower::lower_function_with_summaries(&unrolled, &module, &summaries) {
+                Ok(lowered) => verify_lowered(
+                    &lowered,
+                    timeout,
+                    if looped { Some(k) } else { None },
+                    solver,
+                ),
+                Err(e) => {
+                    eprintln!("  [DIAGNOSTIC] lower_function error: {e}");
+                    LlvmFunctionReport {
+                        name: func.name.clone(),
+                        outcome: error_to_outcome(&e),
+                        obligations: Vec::new(),
+                        unwind_bound: if looped { Some(k) } else { None },
+                        recommended_k: rec_k,
+                    }
                 }
-            }
-        };
+            };
         fr.recommended_k = rec_k;
         fn_outcomes.push(fr.outcome.clone());
         func_reports.push(fr);

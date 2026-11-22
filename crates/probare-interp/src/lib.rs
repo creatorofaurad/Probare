@@ -7,11 +7,15 @@
 
 pub mod eval;
 pub mod exec;
+pub mod stateful;
 pub mod value;
 
 pub use eval::{eval_expr, Env, EvalContext};
 pub use exec::{
     exec_block, exec_fn, replay_fn, replay_fn_with_fuel, ExecOutcome, ReplayOutcome,
     DEFAULT_REPLAY_FUEL,
+};
+pub use stateful::{
+    eval_interleaving_race_free, ConcreteRefcountTable, ConcreteThreadAccess, ObjectLifecycle,
 };
 pub use value::Value;

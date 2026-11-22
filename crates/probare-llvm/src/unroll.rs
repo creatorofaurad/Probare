@@ -205,6 +205,27 @@ fn reaches_unwind(blocks: &[Block], start: &str, region: &HashSet<String>) -> bo
     false
 }
 
+/// Public helper finding an innermost natural loop `(header, back_src, body)`.
+pub fn find_innermost_loop_pub(blocks: &[Block]) -> Option<(String, String, HashSet<String>)> {
+    find_innermost_loop(blocks).map(|l| (l.header, l.back_src, l.body))
+}
+
+/// Public crate helper unrolling a single natural loop `k` times.
+pub(crate) fn unroll_single_pub(
+    blocks: &[Block],
+    header: &str,
+    back_src: &str,
+    body: &HashSet<String>,
+    k: u64,
+) -> LlvmResult<Vec<Block>> {
+    let lp = Loop {
+        header: header.to_string(),
+        back_src: back_src.to_string(),
+        body: body.clone(),
+    };
+    unroll_single(blocks, &lp, k)
+}
+
 /// Finds an innermost loop: one whose body contains no other loop's back-edge.
 fn find_innermost_loop(blocks: &[Block]) -> Option<Loop> {
     let back_edges = find_back_edges(blocks);
@@ -537,12 +558,32 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                         ty: ty.clone(),
                         result: with_copy(result, i),
                     },
-                    Inst::Load { ty, ptr, result } => Inst::Load {
+                    Inst::Load {
+                        atomic,
+                        volatile,
+                        addrspace,
+                        ty,
+                        ptr,
+                        result,
+                    } => Inst::Load {
+                        atomic: *atomic,
+                        volatile: *volatile,
+                        addrspace: *addrspace,
                         ty: ty.clone(),
                         ptr: rename_operand(ptr, i, &loop_locals),
                         result: with_copy(result, i),
                     },
-                    Inst::Store { ty, val, ptr } => Inst::Store {
+                    Inst::Store {
+                        atomic,
+                        volatile,
+                        addrspace,
+                        ty,
+                        val,
+                        ptr,
+                    } => Inst::Store {
+                        atomic: *atomic,
+                        volatile: *volatile,
+                        addrspace: *addrspace,
                         ty: ty.clone(),
                         val: rename_operand(val, i, &loop_locals),
                         ptr: rename_operand(ptr, i, &loop_locals),
@@ -562,6 +603,24 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                             .map(|(v, t)| (rename_operand(v, i, &loop_locals), t.clone()))
                             .collect(),
                         result: with_copy(result, i),
+                    },
+                    Inst::AtomicRmw {
+                        op,
+                        ptr,
+                        ty,
+                        val,
+                        ordering,
+                        result,
+                    } => Inst::AtomicRmw {
+                        op: *op,
+                        ptr: rename_operand(ptr, i, &loop_locals),
+                        ty: ty.clone(),
+                        val: rename_operand(val, i, &loop_locals),
+                        ordering: ordering.clone(),
+                        result: with_copy(result, i),
+                    },
+                    Inst::Fence { ordering } => Inst::Fence {
+                        ordering: ordering.clone(),
                     },
                     Inst::Unsupported { opcode } => Inst::Unsupported {
                         opcode: opcode.clone(),
@@ -714,7 +773,7 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                     }
                 }
                 Inst::Load { ptr, .. } => add(ptr),
-                Inst::Store { val, ptr, .. } => {
+                Inst::Store { val, ptr, .. } | Inst::AtomicRmw { ptr, val, .. } => {
                     add(val);
                     add(ptr);
                 }
@@ -961,15 +1020,50 @@ fn rewrite_non_loop_inst(
             ty: ty.clone(),
             result: result.clone(),
         },
-        Inst::Load { ty, ptr, result } => Inst::Load {
+        Inst::Load {
+            atomic,
+            volatile,
+            addrspace,
+            ty,
+            ptr,
+            result,
+        } => Inst::Load {
+            atomic: *atomic,
+            volatile: *volatile,
+            addrspace: *addrspace,
             ty: ty.clone(),
             ptr: rename(ptr),
             result: result.clone(),
         },
-        Inst::Store { ty, val, ptr } => Inst::Store {
+        Inst::Store {
+            atomic,
+            volatile,
+            addrspace,
+            ty,
+            val,
+            ptr,
+        } => Inst::Store {
+            atomic: *atomic,
+            volatile: *volatile,
+            addrspace: *addrspace,
             ty: ty.clone(),
             val: rename(val),
             ptr: rename(ptr),
+        },
+        Inst::AtomicRmw {
+            op,
+            ptr,
+            ty,
+            val,
+            ordering,
+            result,
+        } => Inst::AtomicRmw {
+            op: *op,
+            ptr: rename(ptr),
+            ty: ty.clone(),
+            val: rename(val),
+            ordering: ordering.clone(),
+            result: result.clone(),
         },
         Inst::GetElementPtr {
             inbounds,
@@ -1025,8 +1119,10 @@ pub fn unroll_function(func: &Function, k: u64) -> LlvmResult<Function> {
         name: func.name.clone(),
         ret_ty: func.ret_ty.clone(),
         params: func.params.clone(),
+        param_addrspaces: func.param_addrspaces.clone(),
         blocks,
         preconditions: func.preconditions.clone(),
+        concurrent_peers: func.concurrent_peers.clone(),
         inst_dbg: func.inst_dbg.clone(),
     })
 }

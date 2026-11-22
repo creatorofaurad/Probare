@@ -6,7 +6,8 @@
 
 use crate::error::{LlvmError, LlvmResult};
 use crate::ir::{
-    size_and_align, BinOp, Block, Function, ICmpPred, Inst, Module, Operand, StructLayout, Type,
+    size_and_align, AtomicRmwOp, BinOp, Block, Function, ICmpPred, Inst, Module, Operand,
+    StructLayout, Type,
 };
 
 /// Tokenizes a single line into whitespace/punctuation-separated tokens.
@@ -281,27 +282,47 @@ fn block_label(line: &str) -> Option<String> {
     Some(label.trim_start_matches('%').to_string())
 }
 
-/// Parses a type from the token cursor.
-fn parse_type(c: &mut Cursor) -> LlvmResult<Type> {
+/// Parses an optional `addrspace(<N>)` qualifier immediately following `ptr`.
+fn parse_optional_addrspace(c: &mut Cursor) -> u32 {
+    if c.peek() == Some("addrspace") {
+        c.next();
+        let mut as_num = 0u32;
+        if c.eat("(") {
+            if let Some(tok) = c.next() {
+                as_num = tok.parse::<u32>().unwrap_or(0);
+            }
+            c.eat(")");
+        }
+        as_num
+    } else {
+        0
+    }
+}
+
+/// Parses a type from the token cursor, along with its pointer `addrspace` (`0` if none).
+fn parse_type_with_addrspace(c: &mut Cursor) -> LlvmResult<(Type, u32)> {
     let t = c.next().ok_or_else(|| c.err("expected type"))?;
-    match t.as_str() {
-        "void" => Ok(Type::Void),
-        "i1" => Ok(Type::Int(1)),
-        "i8" => Ok(Type::Int(8)),
-        "i16" => Ok(Type::Int(16)),
-        "i32" => Ok(Type::Int(32)),
-        "i64" => Ok(Type::Int(64)),
-        "i128" => Ok(Type::Int(128)),
-        "ptr" => Ok(Type::Ptr),
-        "label" => Ok(Type::Label),
-        "metadata" => Ok(Type::Metadata),
-        "half" => Ok(Type::Float(16)),
-        "bfloat" => Ok(Type::Float(16)),
-        "float" => Ok(Type::Float(32)),
-        "double" => Ok(Type::Float(64)),
-        "x86_fp80" => Ok(Type::Float(80)),
-        "fp128" => Ok(Type::Float(128)),
-        "ppc_fp128" => Ok(Type::Float(128)),
+    if t == "ptr" {
+        let as_id = parse_optional_addrspace(c);
+        return Ok((Type::Ptr, as_id));
+    }
+    let ty = match t.as_str() {
+        "void" => Type::Void,
+        "i1" => Type::Int(1),
+        "i8" => Type::Int(8),
+        "i16" => Type::Int(16),
+        "i32" => Type::Int(32),
+        "i64" => Type::Int(64),
+        "i128" => Type::Int(128),
+        "label" => Type::Label,
+        "metadata" => Type::Metadata,
+        "half" => Type::Float(16),
+        "bfloat" => Type::Float(16),
+        "float" => Type::Float(32),
+        "double" => Type::Float(64),
+        "x86_fp80" => Type::Float(80),
+        "fp128" => Type::Float(128),
+        "ppc_fp128" => Type::Float(128),
         "[" => {
             let n_str = c.next().ok_or_else(|| c.err("expected array length"))?;
             let n: u64 = n_str
@@ -310,7 +331,7 @@ fn parse_type(c: &mut Cursor) -> LlvmResult<Type> {
             c.eat("x");
             let elem = parse_type(c)?;
             c.eat("]");
-            Ok(Type::Array(n, Box::new(elem)))
+            Type::Array(n, Box::new(elem))
         }
         "<" => {
             let n_str = c.next().ok_or_else(|| c.err("expected vector length"))?;
@@ -320,16 +341,22 @@ fn parse_type(c: &mut Cursor) -> LlvmResult<Type> {
             c.eat("x");
             let elem = parse_type(c)?;
             c.eat(">");
-            Ok(Type::Vector(n, Box::new(elem)))
+            Type::Vector(n, Box::new(elem))
         }
         s if s.starts_with('i') && s.len() > 1 => {
             let w: u32 = s[1..]
                 .parse()
                 .map_err(|_| c.err(format!("invalid integer type '{s}'")))?;
-            Ok(Type::Int(w))
+            Type::Int(w)
         }
-        other => Ok(Type::Other(other.to_string())),
-    }
+        other => Type::Other(other.to_string()),
+    };
+    Ok((ty, 0))
+}
+
+/// Parses a type from the token cursor.
+fn parse_type(c: &mut Cursor) -> LlvmResult<Type> {
+    parse_type_with_addrspace(c).map(|(ty, _)| ty)
 }
 
 /// Parses an operand (SSA local, constant, or block reference).
@@ -351,8 +378,7 @@ fn parse_operand(c: &mut Cursor) -> LlvmResult<Operand> {
         if c.lenient {
             return Ok(Operand::Local(format!("__global_{name}")));
         }
-        // A bare global/function reference is unsupported as an operand in T5.
-        return Err(c.unsupported(format!("global reference @{name}")));
+        return Ok(Operand::Global(name.to_string()));
     }
     if (t == "undef" || t == "poison" || t == "zeroinitializer") && c.lenient {
         return Ok(Operand::ConstInt(0));
@@ -403,8 +429,8 @@ fn is_wide_int_literal(s: &str) -> bool {
 }
 
 /// Parses a parameter list entry: `<type> [attrs...] %name`.
-fn parse_param(c: &mut Cursor) -> LlvmResult<(String, Type)> {
-    let ty = parse_type(c)?;
+fn parse_param(c: &mut Cursor) -> LlvmResult<(String, Type, u32)> {
+    let (ty, as_id) = parse_type_with_addrspace(c)?;
     c.skip_attributes()?;
     // Skip parameter attributes until we reach the %name.
     loop {
@@ -412,7 +438,7 @@ fn parse_param(c: &mut Cursor) -> LlvmResult<(String, Type)> {
             Some(t) if t.starts_with('%') => {
                 let name = t.strip_prefix('%').unwrap_or("").to_string();
                 c.next();
-                return Ok((name, ty));
+                return Ok((name, ty, as_id));
             }
             Some(t) if t.starts_with('!') => {
                 // metadata attribute on a param; consume the metadata ref too.
@@ -523,12 +549,14 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
 
     c.eat("(");
     let mut params = Vec::new();
+    let mut param_addrspaces = Vec::new();
     while c.peek() != Some(")") && c.peek().is_some() {
         if c.eat("...") {
             return Err(c.unsupported("varargs"));
         }
-        let (pname, pty) = parse_param(&mut c)?;
+        let (pname, pty, pas) = parse_param(&mut c)?;
         params.push((pname, pty));
+        param_addrspaces.push(pas);
         c.eat(",");
     }
     c.eat(")");
@@ -623,14 +651,26 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
         });
     }
 
-    // Check preceding lines or current line for `__probare_requires` contracts
+    // Check preceding lines or current line for `__probare_requires` and `__probare_concurrent` contracts
     let mut preconditions = Vec::new();
+    let mut concurrent_peers = Vec::new();
     let scan_start = start.saturating_sub(10);
     for l in &lines[scan_start..=start] {
         if let Some(pos) = l.find("__probare_requires(") {
             let after = &l[pos + "__probare_requires(".len()..];
             if let Some(end) = after.find(')') {
                 preconditions.push(after[..end].trim().to_string());
+            }
+        }
+        if let Some(pos) = l.find("__probare_concurrent(") {
+            let after = &l[pos + "__probare_concurrent(".len()..];
+            if let Some(end) = after.find(')') {
+                for peer in after[..end].split(',') {
+                    let clean = peer.trim().trim_start_matches('@');
+                    if !clean.is_empty() {
+                        concurrent_peers.push(clean.to_string());
+                    }
+                }
             }
         }
     }
@@ -640,8 +680,10 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
             name,
             ret_ty,
             params,
+            param_addrspaces,
             blocks,
             preconditions,
+            concurrent_peers,
             inst_dbg,
         },
         i,
@@ -704,6 +746,22 @@ fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<
         "load" => parse_load(&mut c, result),
         "store" => parse_store(&mut c, result),
         "getelementptr" => parse_gep(&mut c, result),
+        "atomicrmw" => parse_atomicrmw(&mut c, result),
+        "fence" => parse_fence(&mut c, result),
+        "addrspacecast" | "bitcast" => {
+            let res = result.ok_or_else(|| c.err("cast requires a result"))?;
+            let _from = parse_type(&mut c)?;
+            let val = parse_operand(&mut c)?;
+            c.eat("to");
+            let _to = parse_type(&mut c)?;
+            Ok(Inst::GetElementPtr {
+                inbounds: false,
+                ty: Type::Int(8),
+                base: val,
+                indices: vec![(Operand::ConstInt(0), Type::Int(64))],
+                result: res,
+            })
+        }
         "freeze" => {
             if lenient {
                 if let Some(res) = result {
@@ -728,10 +786,11 @@ fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<
         }
         "switch" | "indirectbr" | "invoke" | "landingpad" | "resume" | "catchswitch"
         | "extractvalue" | "insertvalue" | "extractelement" | "insertelement" | "shufflevector"
-        | "atomicrmw" | "cmpxchg" | "fence" | "va_arg" | "catchpad" | "cleanuppad" | "catchret"
-        | "cleanupret" => Ok(Inst::Unsupported {
-            opcode: op.to_string(),
-        }),
+        | "cmpxchg" | "va_arg" | "catchpad" | "cleanuppad" | "catchret" | "cleanupret" => {
+            Ok(Inst::Unsupported {
+                opcode: op.to_string(),
+            })
+        }
         "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fcmp" | "fneg" | "fptoui" | "fptosi"
         | "uitofp" | "sitofp" | "fptrunc" | "fpext" => Ok(Inst::Unsupported {
             opcode: format!("floating-point op '{op}'"),
@@ -747,35 +806,15 @@ fn parse_ret(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         return Err(c.err("'ret' cannot have a result"));
     }
     // `ret void` or `ret <ty> <value>`.
-    let t = c.next().ok_or_else(|| c.err("expected ret operand"))?;
-    if t == "void" {
+    if c.peek() == Some("void") {
+        c.next();
         return Ok(Inst::Ret { value: None });
     }
-    // Reinterpret the type token, then parse the value.
-    let ty = parse_type_token(&t, c);
+    let ty = parse_type(c)?;
     let val = parse_operand(c)?;
     Ok(Inst::Ret {
         value: Some((val, ty)),
     })
-}
-
-/// Parses a type that was already consumed as a single token.
-fn parse_type_token(t: &str, _c: &Cursor) -> Type {
-    match t {
-        "i1" => Type::Int(1),
-        "i8" => Type::Int(8),
-        "i16" => Type::Int(16),
-        "i32" => Type::Int(32),
-        "i64" => Type::Int(64),
-        "ptr" => Type::Ptr,
-        "float" => Type::Float(32),
-        "double" => Type::Float(64),
-        s if s.starts_with('i') => s[1..]
-            .parse::<u32>()
-            .map(Type::Int)
-            .unwrap_or(Type::Other(t.to_string())),
-        other => Type::Other(other.to_string()),
-    }
 }
 
 fn parse_br(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
@@ -1117,33 +1156,123 @@ fn parse_alloca(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     Ok(Inst::Alloca { ty, result })
 }
 
-/// `%v = load [volatile] <ty>, ptr <ptr>[, align <n>]`.
+/// `%v = load [atomic] [volatile] <ty>, ptr [addrspace(N)] <ptr>[, ...]`.
 fn parse_load(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     let result = result.ok_or_else(|| c.err("'load' requires a result"))?;
-    c.eat("volatile");
+    let mut atomic = false;
+    let mut volatile = false;
+    loop {
+        if c.eat("atomic") {
+            atomic = true;
+        } else if c.eat("volatile") {
+            volatile = true;
+        } else {
+            break;
+        }
+    }
     let ty = parse_type(c)?;
     c.eat(",");
     if !c.eat("ptr") {
         return Err(c.unsupported("load from non-ptr operand (typed pointers)"));
     }
+    let addrspace = parse_optional_addrspace(c);
     let ptr = parse_operand(c)?;
-    Ok(Inst::Load { ty, ptr, result })
+    Ok(Inst::Load {
+        atomic,
+        volatile,
+        addrspace,
+        ty,
+        ptr,
+        result,
+    })
 }
 
-/// `store [volatile] <ty> <val>, ptr <ptr>[, align <n>]`.
+/// `store [atomic] [volatile] <ty> <val>, ptr [addrspace(N)] <ptr>[, ...]`.
 fn parse_store(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     if result.is_some() {
         return Err(c.err("'store' cannot have a result"));
     }
-    c.eat("volatile");
+    let mut atomic = false;
+    let mut volatile = false;
+    loop {
+        if c.eat("atomic") {
+            atomic = true;
+        } else if c.eat("volatile") {
+            volatile = true;
+        } else {
+            break;
+        }
+    }
     let ty = parse_type(c)?;
     let val = parse_operand(c)?;
     c.eat(",");
     if !c.eat("ptr") {
         return Err(c.unsupported("store to non-ptr operand (typed pointers)"));
     }
+    let addrspace = parse_optional_addrspace(c);
     let ptr = parse_operand(c)?;
-    Ok(Inst::Store { ty, val, ptr })
+    Ok(Inst::Store {
+        atomic,
+        volatile,
+        addrspace,
+        ty,
+        val,
+        ptr,
+    })
+}
+
+/// `fence [syncscope(...)] <ordering>`.
+fn parse_fence(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    if result.is_some() {
+        return Err(c.err("'fence' cannot have a result"));
+    }
+    if c.eat("syncscope") && c.eat("(") {
+        while let Some(tok) = c.next() {
+            if tok == ")" {
+                break;
+            }
+        }
+    }
+    let ordering = c.next().unwrap_or_else(|| "seq_cst".to_string());
+    Ok(Inst::Fence { ordering })
+}
+
+/// `%r = atomicrmw [volatile] <op> ptr <ptr>, <ty> <val> [syncscope(...)] <ordering>[, align <n>]`.
+fn parse_atomicrmw(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
+    let result = result.ok_or_else(|| c.err("'atomicrmw' requires a result"))?;
+    c.eat("volatile");
+    let sub_tok = c
+        .next()
+        .ok_or_else(|| c.err("expected atomicrmw operation"))?;
+    let Some(op) = AtomicRmwOp::parse(&sub_tok) else {
+        return Ok(Inst::Unsupported {
+            opcode: format!("atomicrmw {sub_tok}"),
+        });
+    };
+    if !c.eat("ptr") {
+        return Err(c.unsupported("atomicrmw on non-ptr operand (typed pointers)"));
+    }
+    let _ = parse_optional_addrspace(c);
+    let ptr = parse_operand(c)?;
+    c.eat(",");
+    let ty = parse_type(c)?;
+    let val = parse_operand(c)?;
+    if c.eat("syncscope") && c.eat("(") {
+        while let Some(tok) = c.next() {
+            if tok == ")" {
+                break;
+            }
+        }
+    }
+    let ordering = c.next().unwrap_or_else(|| "seq_cst".to_string());
+    Ok(Inst::AtomicRmw {
+        op,
+        ptr,
+        ty,
+        val,
+        ordering,
+        result,
+    })
 }
 
 /// `%q = getelementptr [inbounds] [nuw] [nusw] <ty>, ptr <base>, <indices...>`.
@@ -1168,6 +1297,7 @@ fn parse_gep(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     if !c.eat("ptr") {
         return Err(c.unsupported("getelementptr on non-ptr operand (typed pointers)"));
     }
+    let _ = parse_optional_addrspace(c);
     let base = parse_operand(c)?;
     c.eat(",");
     let mut indices = Vec::new();
@@ -1200,11 +1330,91 @@ pub fn parse_module_lenient(source: &str) -> LlvmResult<Module> {
     parse_module_internal(source, true)
 }
 
+fn parse_global_decl(body: &str, line: usize, lenient: bool) -> Option<(String, Type)> {
+    let toks = tokenize(body);
+    let mut c = Cursor::new_with_mode(toks, line, lenient);
+    let raw_name = c.next()?;
+    let gname = raw_name.strip_prefix('@')?.to_string();
+    if !c.eat("=") {
+        return None;
+    }
+    let mut saw_global_kw = false;
+    while let Some(tok) = c.peek() {
+        if tok == "global" {
+            saw_global_kw = true;
+            c.next();
+            break;
+        }
+        if tok == "constant" || tok == "alias" {
+            return None;
+        }
+        c.next();
+    }
+    if !saw_global_kw {
+        return None;
+    }
+    let ty = parse_type(&mut c).ok()?;
+    if ty.is_supported() && ty != Type::Void {
+        Some((gname, ty))
+    } else {
+        None
+    }
+}
+
 fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
     let lines: Vec<&str> = source.lines().collect();
     let mut functions = Vec::new();
     let mut structs: Vec<(String, StructLayout)> = Vec::new();
+    let mut globals: Vec<(String, Type)> = Vec::new();
     let mut i = 0;
+
+    // Pre-pass: resolve `%name = type { ... }` struct layouts across forward/nested declarations.
+    let mut raw_struct_lines: Vec<(usize, &str)> = Vec::new();
+    for (line_idx, raw) in lines.iter().enumerate() {
+        let body = raw.split(';').next().unwrap_or("").trim();
+        if body.starts_with('%') && body.contains("= type") {
+            raw_struct_lines.push((line_idx + 1, body));
+        }
+    }
+    if !raw_struct_lines.is_empty() {
+        let mut pending = raw_struct_lines;
+        let mut progress = true;
+        while progress && !pending.is_empty() {
+            progress = false;
+            let mut still_pending = Vec::new();
+            for (lno, sbody) in pending {
+                if lenient && sbody.ends_with("type opaque") {
+                    let name = sbody
+                        .split('=')
+                        .next()
+                        .unwrap_or("%opaque")
+                        .trim()
+                        .to_string();
+                    structs.push((
+                        name,
+                        StructLayout {
+                            size: 8,
+                            fields: Vec::new(),
+                        },
+                    ));
+                    progress = true;
+                } else {
+                    match parse_struct_type(sbody, lno, lenient, &structs) {
+                        Ok(pair) => {
+                            structs.push(pair);
+                            progress = true;
+                        }
+                        Err(_) => still_pending.push((lno, sbody)),
+                    }
+                }
+            }
+            pending = still_pending;
+        }
+        for (lno, sbody) in pending {
+            let (name, layout) = parse_struct_type(sbody, lno, lenient, &structs)?;
+            structs.push((name, layout));
+        }
+    }
 
     while i < lines.len() {
         let raw = lines[i];
@@ -1231,33 +1441,18 @@ fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
             i += 1;
             continue;
         }
-        // Named struct type definition `%name = type { ... }` (T8).
+        // Named struct type definition `%name = type { ... }` (already resolved in pre-pass).
         if body.starts_with('%') && body.contains("= type") {
-            if lenient && body.ends_with("type opaque") {
-                let name = body
-                    .split('=')
-                    .next()
-                    .unwrap_or("%opaque")
-                    .trim()
-                    .to_string();
-                structs.push((
-                    name,
-                    StructLayout {
-                        size: 8,
-                        fields: Vec::new(),
-                    },
-                ));
-                i += 1;
-                continue;
-            }
-            let (name, layout) = parse_struct_type(body, i + 1, lenient, &structs)?;
-            structs.push((name, layout));
             i += 1;
             continue;
         }
         // Global variable / constant definition.
-        // Tolerated and skipped: benchmarking counters, string constants, etc.
+        // Mutable `global <ty>` declarations are recorded for concurrency & shared-memory modeling;
+        // string constants and benchmarking counters without `global` are skipped.
         if body.starts_with('@') && body.contains('=') {
+            if let Some((gname, gty)) = parse_global_decl(body, i + 1, lenient) {
+                globals.push((gname, gty));
+            }
             i += 1;
             continue;
         }
@@ -1283,6 +1478,7 @@ fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
     Ok(Module {
         functions,
         structs,
+        globals,
         debug_info,
     })
 }
@@ -1320,15 +1516,12 @@ fn parse_struct_type(
         }
         let ty = parse_type(&mut c)?;
         let (size, a) = match &ty {
-            // A named struct field references another struct: unsupported for
-            // the flattened v1 layout unless in lenient fuzz-discovery mode.
+            // A named struct field referencing a previously resolved `%struct.*` layout.
             Type::Other(s) if s.starts_with('%') => {
-                if lenient {
-                    if let Some((_, sub)) = known_structs.iter().find(|(n, _)| n == s) {
-                        (sub.size.max(1), 8.min(sub.size.max(1)))
-                    } else {
-                        (8, 8)
-                    }
+                if let Some((_, sub)) = known_structs.iter().find(|(n, _)| n == s) {
+                    (sub.size.max(1), 8.min(sub.size.max(1)))
+                } else if lenient {
+                    (8, 8)
                 } else {
                     return Err(c.unsupported(format!("nested struct field '{s}'")));
                 }

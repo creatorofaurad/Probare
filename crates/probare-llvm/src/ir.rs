@@ -102,6 +102,8 @@ pub enum Operand {
     ConstBool(bool),
     /// `null`.
     ConstNull,
+    /// `@name` global variable or function symbol reference.
+    Global(String),
     /// Floating-point literal (kept verbatim; the type is unsupported).
     ConstFloat(String),
     /// `label %block` reference (phi incoming edge / br target).
@@ -214,6 +216,38 @@ impl BinOp {
             "and" => BinOp::And,
             "or" => BinOp::Or,
             "xor" => BinOp::Xor,
+            _ => return None,
+        })
+    }
+}
+
+/// Atomic read-modify-write sub-operations (`atomicrmw <op>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtomicRmwOp {
+    /// `atomicrmw add`.
+    Add,
+    /// `atomicrmw sub`.
+    Sub,
+    /// `atomicrmw xchg`.
+    Xchg,
+    /// `atomicrmw and`.
+    And,
+    /// `atomicrmw or`.
+    Or,
+    /// `atomicrmw xor`.
+    Xor,
+}
+
+impl AtomicRmwOp {
+    /// Parses an `atomicrmw` sub-opcode token.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "add" => Self::Add,
+            "sub" => Self::Sub,
+            "xchg" => Self::Xchg,
+            "and" => Self::And,
+            "or" => Self::Or,
+            "xor" => Self::Xor,
             _ => return None,
         })
     }
@@ -367,8 +401,14 @@ pub enum Inst {
         /// SSA result name.
         result: String,
     },
-    /// `%v = load <ty>, ptr <ptr>[, align <n>]` (T8).
+    /// `%v = load [atomic] [volatile] <ty>, ptr [addrspace(N)] <ptr>[, align <n>]` (T8).
     Load {
+        /// Whether `atomic` was present on the load.
+        atomic: bool,
+        /// Whether `volatile` was present on the load.
+        volatile: bool,
+        /// Pointer address space (`0` default, `1` = `__user`, `3` = `__iomem`).
+        addrspace: u32,
         /// Loaded element type.
         ty: Type,
         /// Pointer operand.
@@ -376,8 +416,14 @@ pub enum Inst {
         /// SSA result name.
         result: String,
     },
-    /// `store <ty> <val>, ptr <ptr>[, align <n>]` (T8).
+    /// `store [atomic] [volatile] <ty> <val>, ptr [addrspace(N)] <ptr>[, align <n>]` (T8).
     Store {
+        /// Whether `atomic` was present on the store.
+        atomic: bool,
+        /// Whether `volatile` was present on the store.
+        volatile: bool,
+        /// Pointer address space (`0` default, `1` = `__user`, `3` = `__iomem`).
+        addrspace: u32,
         /// Stored element type.
         ty: Type,
         /// Value operand.
@@ -397,6 +443,26 @@ pub enum Inst {
         indices: Vec<(Operand, Type)>,
         /// SSA result name.
         result: String,
+    },
+    /// `%r = atomicrmw [volatile] <op> ptr <ptr>, <ty> <val> <ordering>`.
+    AtomicRmw {
+        /// Atomic sub-operation (`add`, `sub`, `xchg`, ...).
+        op: AtomicRmwOp,
+        /// Target pointer operand.
+        ptr: Operand,
+        /// Value and result integer type.
+        ty: Type,
+        /// Right-hand-side operand.
+        val: Operand,
+        /// Memory ordering token (`monotonic`, `acquire`, `release`, `acq_rel`, `seq_cst`).
+        ordering: String,
+        /// SSA result name receiving the old value.
+        result: String,
+    },
+    /// `fence [syncscope(...)] <ordering>` memory barrier instruction.
+    Fence {
+        /// Memory ordering token (`acquire`, `release`, `acq_rel`, `seq_cst`).
+        ordering: String,
     },
     /// A known but unsupported opcode (float, memory, control flow, etc.).
     /// Parsed so the surrounding function structure survives; the lowering
@@ -421,7 +487,8 @@ impl Inst {
             | Inst::Phi { result, .. }
             | Inst::Alloca { result, .. }
             | Inst::Load { result, .. }
-            | Inst::GetElementPtr { result, .. } => Some(result),
+            | Inst::GetElementPtr { result, .. }
+            | Inst::AtomicRmw { result, .. } => Some(result),
             Inst::Call { result, .. } => result.as_deref(),
             Inst::Assume { .. }
             | Inst::Ret { .. }
@@ -430,6 +497,7 @@ impl Inst {
             | Inst::Unreachable
             | Inst::Unwind
             | Inst::Store { .. }
+            | Inst::Fence { .. }
             | Inst::Unsupported { .. } => None,
         }
     }
@@ -441,7 +509,8 @@ impl Inst {
             | Inst::Select { ty, .. }
             | Inst::MinMax { ty, .. }
             | Inst::Phi { ty, .. }
-            | Inst::Load { ty, .. } => Some(ty),
+            | Inst::Load { ty, .. }
+            | Inst::AtomicRmw { ty, .. } => Some(ty),
             Inst::ICmp { .. } => Some(&Type::Int(1)),
             Inst::Trunc { to, .. } | Inst::ZExt { to, .. } | Inst::SExt { to, .. } => Some(to),
             Inst::Alloca { .. } | Inst::GetElementPtr { .. } => Some(&Type::Ptr),
@@ -463,6 +532,7 @@ impl Inst {
             Inst::Ret { .. } => "ret".to_string(),
             Inst::BrCond { .. } | Inst::BrUncond { .. } => "br".to_string(),
             Inst::Call { callee, .. } => format!("call:{callee}"),
+            Inst::Fence { .. } => "fence".to_string(),
             _ => "inst".to_string(),
         }
     }
@@ -486,10 +556,14 @@ pub struct Function {
     pub ret_ty: Type,
     /// Parameters: `(name, type)`.
     pub params: Vec<(String, Type)>,
+    /// Optional LLVM pointer address space per parameter (`0` default, `1` = `__user`, `3` = `__iomem`).
+    pub param_addrspaces: Vec<u32>,
     /// Basic blocks in source order.
     pub blocks: Vec<Block>,
     /// Preconditions (e.g. from `__probare_requires` contracts or `.pre` files).
     pub preconditions: Vec<String>,
+    /// Peer functions declared concurrent with this function (`; __probare_concurrent(...)`).
+    pub concurrent_peers: Vec<String>,
     /// Mapping from `(block_name, inst_dbg_key)` to LLVM `!dbg !N` metadata ID.
     pub inst_dbg: std::collections::BTreeMap<(String, String), u64>,
 }
@@ -502,6 +576,8 @@ pub struct Module {
     /// Named struct types and their layouts, keyed by name (with the leading
     /// `%`, e.g. `%struct.S`). Populated from `%name = type { ... }` (T8).
     pub structs: Vec<(String, StructLayout)>,
+    /// Module-level global variables `(name_without_at, value_type)` for shared-state verification.
+    pub globals: Vec<(String, Type)>,
     /// Parsed `!dbg` / `!DILocation` metadata table for source-line reporting.
     pub debug_info: crate::debuginfo::DebugInfoTable,
 }

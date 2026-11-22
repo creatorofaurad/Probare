@@ -1,0 +1,96 @@
+/*
+ * Defensive Formal Verification Suite — Target 6: Zephyr RTOS v4.5.99 (REMEDIATED)
+ * Mathematically hardened fixes across ZEPHYR-01, ZEPHYR-02, ZEPHYR-03, and ZEPHYR-04.
+ */
+
+#include <stdint.h>
+
+extern void *dma_alloc_coherent(uint64_t size);
+
+struct zephyr_icmsg_shared {
+    uint32_t pkt_len;
+};
+
+uint32_t
+verify_zephyr_usb_ncm_oob_patched(uint16_t wNdpIndex, uint16_t ndp_wLength, uint32_t seed) {
+    uint32_t ntb_frame[8];
+    ntb_frame[0] = seed;      ntb_frame[1] = seed ^ 1U;
+    ntb_frame[2] = seed ^ 2U; ntb_frame[3] = seed ^ 3U;
+    ntb_frame[4] = seed ^ 4U; ntb_frame[5] = seed ^ 5U;
+    ntb_frame[6] = seed ^ 6U; ntb_frame[7] = seed ^ 7U;
+
+    uint32_t len = 8U;
+    if (wNdpIndex < 2U || ndp_wLength < 2U || ((uint32_t)wNdpIndex + (uint32_t)ndp_wLength) > len) {
+        return 0U;
+    }
+
+    return ntb_frame[(uint32_t)wNdpIndex + (uint32_t)ndp_wLength - 1U];
+}
+
+uint8_t
+verify_zephyr_usb_init_alt_underflow_patched(uint8_t tmp_nif, uint8_t bAlternateSetting, uint8_t seed) {
+    uint8_t if_num_alt[8];
+    if_num_alt[0] = seed;      if_num_alt[1] = seed ^ 1U;
+    if_num_alt[2] = seed ^ 2U; if_num_alt[3] = seed ^ 3U;
+    if_num_alt[4] = seed ^ 4U; if_num_alt[5] = seed ^ 5U;
+    if_num_alt[6] = seed ^ 6U; if_num_alt[7] = seed ^ 7U;
+
+    if (tmp_nif >= 8U) {
+        return 0U;
+    }
+
+    uint8_t bInterfaceNumber;
+    if (bAlternateSetting == 0U) {
+        bInterfaceNumber = tmp_nif;
+    } else {
+        /* Hardened fix: reject `bAlternateSetting != 0` when no base interface (`tmp_nif == 0`) precedes it! */
+        if (tmp_nif == 0U) {
+            return 0U;
+        }
+        bInterfaceNumber = (uint8_t)(tmp_nif - 1U);
+    }
+
+    return if_num_alt[bInterfaceNumber];
+}
+
+uint8_t
+verify_zephyr_usb_cdc_acm_neg_size_patched(int32_t size, uint16_t head_len, uint8_t payload) {
+    uint8_t rx_data[8];
+    rx_data[0] = 0U; rx_data[1] = 0U; rx_data[2] = 0U; rx_data[3] = 0U;
+    rx_data[4] = 0U; rx_data[5] = 0U; rx_data[6] = 0U; rx_data[7] = 0U;
+
+    /* Hardened fix: reject `size <= 0` at `cdc_acm_fifo_read` entry! */
+    if (size <= 0 || size > 8 || head_len == 0U || head_len > 8U) {
+        return 0U;
+    }
+
+    uint32_t rem = (uint32_t)size;
+    uint32_t hlen = (uint32_t)head_len;
+    uint64_t copy_len = (uint64_t)((rem < hlen) ? rem : hlen);
+
+    rx_data[copy_len - 1ULL] = payload;
+    return rx_data[0];
+}
+
+uint8_t
+verify_zephyr_ipc_icmsg_double_fetch_patched(uint8_t seed) {
+    struct zephyr_icmsg_shared *shm =
+        (struct zephyr_icmsg_shared *)dma_alloc_coherent(sizeof(struct zephyr_icmsg_shared));
+    uint8_t rx_buffer[4];
+    rx_buffer[0] = seed;      rx_buffer[1] = seed ^ 1U;
+    rx_buffer[2] = seed ^ 2U; rx_buffer[3] = seed ^ 3U;
+
+    uint32_t avail_len = shm->pkt_len;
+    if (avail_len == 0U || avail_len > 4U) {
+        return 0U;
+    }
+
+    uint32_t read_len = shm->pkt_len;
+    int ret = (read_len > 4U) ? -12 : (int)read_len;
+    if (ret <= 0 || (uint32_t)ret > 4U) {
+        return 0U;
+    }
+
+    uint32_t len = (uint32_t)ret;
+    return rx_buffer[len - 1U];
+}

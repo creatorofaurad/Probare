@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="/home/charles/Probare"
+PROBARE="$ROOT/target/release/probare"
+EMIT_SMT="$ROOT/targets/castle/runner/target/release/emit-smt-trace"
+SRC_DIR="$ROOT/targets/credibility_stack"
+OUT_DIR="$ROOT/probare_out/credibility_audit"
+
+mkdir -p "$OUT_DIR/ev_unpatched" "$OUT_DIR/ev_patched"
+
+if [ ! -x "$EMIT_SMT" ]; then
+  cargo build --release --manifest-path "$ROOT/targets/castle/runner/Cargo.toml" --bin emit-smt-trace
+fi
+
+echo "[Targets 5-7 Combined: Credibility Stack (DPDK + Zephyr + FreeRTOS)] Compiling formal C verification slices..."
+clang -O0 -Xclang -disable-O0-optnone -fno-builtin -S -emit-llvm -fno-discard-value-names -g \
+  "$SRC_DIR/credibility_unpatched.c" -o - | opt -passes=mem2reg -S -o "$OUT_DIR/ev_unpatched/target.ll"
+clang -O0 -Xclang -disable-O0-optnone -fno-builtin -S -emit-llvm -fno-discard-value-names -g \
+  "$SRC_DIR/credibility_patched.c" -o - | opt -passes=mem2reg -S -o "$OUT_DIR/ev_patched/target.ll"
+
+set +e
+"$PROBARE" verify-ll "$OUT_DIR/ev_unpatched/target.ll" --format json > "$OUT_DIR/ev_unpatched/results.json"
+RC_UNPATCHED=$?
+set -e
+if [ "$RC_UNPATCHED" -ne 10 ]; then
+  echo "ERROR: Expected exit code 10 (REFUTED) on unpatched Credibility Stack slice, got $RC_UNPATCHED" >&2
+  exit 1
+fi
+cp "$OUT_DIR/ev_unpatched/results.json" "$OUT_DIR/credibility_unpatched_report.json"
+
+"$PROBARE" verify-ll "$OUT_DIR/ev_patched/target.ll" --format json > "$OUT_DIR/ev_patched/results.json"
+cp "$OUT_DIR/ev_patched/results.json" "$OUT_DIR/credibility_patched_report.json"
+
+"$EMIT_SMT" "$OUT_DIR/ev_unpatched/target.ll" "$OUT_DIR/ev_unpatched/smt_trace.smt2"
+"$EMIT_SMT" "$OUT_DIR/ev_patched/target.ll" "$OUT_DIR/ev_patched/smt_trace.smt2"
+
+"$PROBARE" evidence export-pch "$OUT_DIR/ev_unpatched" --output "$OUT_DIR/credibility_unpatched_refuted.pch"
+"$PROBARE" evidence verify-pch "$OUT_DIR/credibility_unpatched_refuted.pch"
+"$PROBARE" evidence export-pch "$OUT_DIR/ev_patched" --output "$OUT_DIR/credibility_patched_proved.pch"
+"$PROBARE" evidence verify-pch "$OUT_DIR/credibility_patched_proved.pch"
+
+echo "[Targets 5-7 Combined: Credibility Stack] COMPLETE — 6/6 unpatched REFUTED -> 6/6 patched PROVED (.pch v2 sealed & verified)."

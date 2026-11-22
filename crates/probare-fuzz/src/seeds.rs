@@ -286,6 +286,9 @@ fn serialize_model_and_raw_to_seed(
         if let Some(val) = lookup_model_u128(model, &p.name) {
             any_bound = true;
             push_le_bits(&mut out, val, p.bit_width);
+        } else if p.name.ends_with(".refcount") {
+            // Bias unconstrained initial refcounts to 1 to expose single-decrement UAF/underflow paths.
+            push_le_bits(&mut out, 1, p.bit_width);
         } else {
             push_le_bits(&mut out, 0, p.bit_width);
         }
@@ -581,4 +584,73 @@ pub async fn synthesize_seeds_mut(
 pub async fn synthesize_seeds(map: &ProbareMap, output_dir: &Path) -> Result<Vec<FuzzSeed>> {
     let mut cloned = map.clone();
     synthesize_seeds_mut(&mut cloned, output_dir).await
+}
+
+/// Encodes a deterministic UAF lifecycle fuzzing seed (`[initial_rc, get_ops, put_ops, deref_mask, ...]`)
+/// targeting temporal reference-count state transitions.
+pub fn synthesize_uaf_lifecycle_seed(
+    initial_rc: u32,
+    gets: u8,
+    puts: u8,
+    deref_after: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MIN_SEED_BYTES);
+    out.extend_from_slice(&initial_rc.to_le_bytes());
+    out.push(gets);
+    out.push(puts);
+    out.push(u8::from(deref_after));
+    out.resize(MIN_SEED_BYTES, 0);
+    out
+}
+
+/// Encodes a deterministic two-thread context-switch schedule seed
+/// (`[k_ctx, num_switches, switch_points..., thread1_payload..., thread2_payload...]`).
+pub fn synthesize_race_schedule_seed(
+    k_ctx: u8,
+    switch_points: &[u16],
+    thread1_input: &[u8],
+    thread2_input: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MIN_SEED_BYTES + thread1_input.len() + thread2_input.len());
+    out.push(k_ctx);
+    out.push(switch_points.len().min(16) as u8);
+    for &sp in switch_points.iter().take(16) {
+        out.extend_from_slice(&sp.to_le_bytes());
+    }
+    out.extend_from_slice(&(thread1_input.len() as u16).to_le_bytes());
+    out.extend_from_slice(thread1_input);
+    out.extend_from_slice(&(thread2_input.len() as u16).to_le_bytes());
+    out.extend_from_slice(thread2_input);
+    if out.len() < MIN_SEED_BYTES {
+        out.resize(MIN_SEED_BYTES, 0);
+    }
+    out
+}
+
+/// Encodes a deterministic Heap Feng Shui layout seed
+/// (`[num_allocs, alloc_sizes_le32..., num_frees, free_indices..., oob_offset_le32, payload...]`).
+pub fn synthesize_heap_feng_shui_seed(
+    alloc_sizes: &[u32],
+    free_indices: &[u8],
+    oob_offset: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MIN_SEED_BYTES + alloc_sizes.len() * 4 + payload.len());
+    let n_alloc = alloc_sizes.len().min(16) as u8;
+    out.push(n_alloc);
+    for &sz in alloc_sizes.iter().take(16) {
+        out.extend_from_slice(&sz.to_le_bytes());
+    }
+    let n_free = free_indices.len().min(16) as u8;
+    out.push(n_free);
+    for &fi in free_indices.iter().take(16) {
+        out.push(fi);
+    }
+    out.extend_from_slice(&oob_offset.to_le_bytes());
+    out.extend_from_slice(&(payload.len().min(4096) as u16).to_le_bytes());
+    out.extend_from_slice(&payload[..payload.len().min(4096)]);
+    if out.len() < MIN_SEED_BYTES {
+        out.resize(MIN_SEED_BYTES, 0);
+    }
+    out
 }

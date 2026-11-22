@@ -310,7 +310,8 @@ fn term_has_arrays(term: &Term) -> bool {
         | Term::BVXor(a, b)
         | Term::BVShl(a, b)
         | Term::BVLshr(a, b)
-        | Term::BVAshr(a, b) => term_has_arrays(a) || term_has_arrays(b),
+        | Term::BVAshr(a, b)
+        | Term::BVConcat(a, b) => term_has_arrays(a) || term_has_arrays(b),
         Term::BVNeg(a)
         | Term::BVNot(a)
         | Term::ZeroExtend(_, a)

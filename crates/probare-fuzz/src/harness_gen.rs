@@ -13,6 +13,78 @@ use anyhow::{bail, Context, Result};
 use probare_llvm::ir::Type;
 use probare_llvm::{parse_module, parse_module_lenient};
 
+/// Specification of a single subsystem operation in an [`OpsTable`].
+#[derive(Debug, Clone)]
+pub struct OpSpec {
+    /// Operation name (e.g., `"open"`, `"read"`, `"ioctl"`).
+    pub name: String,
+    /// C statement template invoked at this dispatch arm.
+    pub call_template: String,
+}
+
+/// Subsystem operations table (`file_operations`, `net_device_ops`, driver vtable)
+/// used by [`generate_ops_harness`] to emit `K_seq`-step symbolic driver sequences.
+#[derive(Debug, Clone)]
+pub struct OpsTable {
+    /// C struct or subsystem name.
+    pub struct_name: String,
+    /// Ordered list of callable operations.
+    pub operations: Vec<OpSpec>,
+}
+
+/// Generates a `K_seq`-step symbolic multi-operation driver harness for `ops_struct`,
+/// writing the C source to `output_path` and returning the generated C text.
+pub fn generate_ops_harness(
+    ops_struct: &OpsTable,
+    k_seq: u32,
+    output_path: &Path,
+) -> Result<String> {
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut harness = String::with_capacity(2048);
+    let _ = writeln!(
+        harness,
+        "/* Auto-generated {k_seq}-step OpsTable harness for {} */",
+        ops_struct.struct_name
+    );
+    harness.push_str("#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n");
+    harness.push_str("int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n");
+    harness.push_str("    if (!data || size < 2U) { return 0; }\n\n");
+    harness.push_str("    int ops[16] = {0};\n");
+    harness.push_str("    for (size_t i = 0U; i < 16U && i * 2U < size; i++) {\n");
+    harness.push_str("        ops[i] = (int)data[i * 2U];\n");
+    harness.push_str("    }\n\n");
+    harness.push_str("    int fd = -1;\n");
+    harness.push_str("    void *ptr = NULL;\n");
+    harness.push_str("    uint64_t arg = 0ULL;\n");
+    harness.push_str("    (void)fd; (void)ptr; (void)arg;\n\n");
+
+    let n_ops = ops_struct.operations.len().max(1);
+    for step in 0..k_seq {
+        let _ = writeln!(harness, "    /* Step {step} */");
+        let _ = writeln!(harness, "    if ((size_t)({step}U * 2U + 1U) < size) {{");
+        let _ = writeln!(harness, "        arg = (uint64_t)data[{step}U * 2U + 1U];");
+        let _ = writeln!(
+            harness,
+            "        switch ((unsigned int)ops[{step}U % 16U] % {n_ops}U) {{"
+        );
+        for (idx, op) in ops_struct.operations.iter().enumerate() {
+            let _ = writeln!(harness, "            case {idx}U: /* {} */", op.name);
+            let _ = writeln!(harness, "                {};", op.call_template);
+            harness.push_str("                break;\n");
+        }
+        harness.push_str("            default:\n                break;\n        }\n    }\n\n");
+    }
+
+    harness.push_str("    return 0;\n}\n");
+    fs::write(output_path, &harness)
+        .with_context(|| format!("failed writing ops harness '{}'", output_path.display()))?;
+    Ok(harness)
+}
+
 /// Metadata describing an auto-generated C harness file.
 #[derive(Debug, Clone)]
 pub struct GeneratedHarness {
@@ -456,6 +528,34 @@ mod tests {
         assert!(src.contains("extern uint32_t demo_fn(uint32_t arg_0, void * arg_1);"));
         assert!(src.contains("g_probare_ptr_arg_1[256]"));
         assert!(src.contains("g_counter"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_generate_ops_harness_emits_k_seq_switch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out_c = dir.path().join("ops_harness.c");
+        let table = OpsTable {
+            struct_name: "demo_file_operations".to_string(),
+            operations: vec![
+                OpSpec {
+                    name: "open".to_string(),
+                    call_template: "fd = demo_open((int)arg)".to_string(),
+                },
+                OpSpec {
+                    name: "ioctl".to_string(),
+                    call_template: "demo_ioctl(fd, arg)".to_string(),
+                },
+                OpSpec {
+                    name: "release".to_string(),
+                    call_template: "demo_close(fd)".to_string(),
+                },
+            ],
+        };
+        let src = generate_ops_harness(&table, 4, &out_c)?;
+        assert!(out_c.is_file());
+        assert!(src.contains("/* Step 3 */"));
+        assert!(src.contains("demo_ioctl(fd, arg);"));
         Ok(())
     }
 }

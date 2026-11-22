@@ -21,11 +21,39 @@ impl std::fmt::Display for SourceLocation {
     }
 }
 
+/// Field descriptor extracted from DWARF `!DIDerivedType(tag: DW_TAG_member, ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DwarfFieldInfo {
+    /// Member field name.
+    pub name: String,
+    /// Byte offset inside the enclosing struct (`offset / 8`).
+    pub offset_bytes: u64,
+    /// Byte size of the field (`size / 8`).
+    pub size_bytes: u64,
+    /// Name of the embedded struct if this field's base type is a `DW_TAG_structure_type`.
+    pub target_struct_name: Option<String>,
+}
+
+/// Struct descriptor extracted from DWARF `!DICompositeType(tag: DW_TAG_structure_type, ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DwarfStructInfo {
+    /// Unqualified C struct tag name (e.g., `"list_head"`, `"usb_device"`).
+    pub name: String,
+    /// Source declaration line number used for deterministic source-order `type_id` assignment.
+    pub line: u32,
+    /// Total struct size in bytes (`size / 8`).
+    pub size_bytes: u64,
+    /// Ordered struct members.
+    pub fields: Vec<DwarfFieldInfo>,
+}
+
 /// Metadata table parsed from LLVM IR containing DIFile and DILocation definitions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DebugInfoTable {
     /// Maps metadata node index (e.g., 10 from `!10 = !DILocation(...)`) to SourceLocation.
     pub locations: HashMap<u64, SourceLocation>,
+    /// DWARF C struct definitions ordered by `(line, name)`.
+    pub dwarf_structs: Vec<DwarfStructInfo>,
 }
 
 impl DebugInfoTable {
@@ -123,7 +151,11 @@ impl DebugInfoTable {
             }
         }
 
-        Self { locations }
+        let dwarf_structs = parse_dwarf_structs(llvm_ir);
+        Self {
+            locations,
+            dwarf_structs,
+        }
     }
 
     /// Looks up source location by metadata index.
@@ -245,6 +277,120 @@ fn extract_int_field(s: &str, field: &str) -> Option<u32> {
         return num_part.parse::<u32>().ok();
     }
     None
+}
+
+fn extract_u64_field(s: &str, field: &str) -> Option<u64> {
+    if let Some(pos) = s.find(field) {
+        let rest = s[pos + field.len()..].trim();
+        let num_part = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>();
+        return num_part.parse::<u64>().ok();
+    }
+    None
+}
+
+fn parse_dwarf_structs(llvm_ir: &str) -> Vec<DwarfStructInfo> {
+    let mut meta: HashMap<u64, &str> = HashMap::new();
+    let mut struct_names_by_node: HashMap<u64, String> = HashMap::new();
+
+    for raw in llvm_ir.lines() {
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed.strip_prefix('!') else {
+            continue;
+        };
+        let Some(eq_pos) = rest.find('=') else {
+            continue;
+        };
+        let id_str = rest[..eq_pos].trim();
+        let val_str = rest[eq_pos + 1..].trim();
+        if let Ok(id) = id_str.parse::<u64>() {
+            meta.insert(id, val_str);
+            if val_str.contains("!DICompositeType(") && val_str.contains("DW_TAG_structure_type") {
+                if let Some(sname) = extract_field(val_str, "name:") {
+                    if !sname.is_empty() {
+                        struct_names_by_node.insert(id, sname);
+                    }
+                }
+            }
+        }
+    }
+
+    let resolve_struct_base = |mut tid: u64| -> Option<String> {
+        for _ in 0..8 {
+            if let Some(sn) = struct_names_by_node.get(&tid) {
+                return Some(sn.clone());
+            }
+            let v = meta.get(&tid)?;
+            if v.contains("!DIDerivedType(") {
+                let next_s = extract_field_ref(v, "baseType:")?;
+                tid = next_s.parse::<u64>().ok()?;
+            } else {
+                return None;
+            }
+        }
+        None
+    };
+
+    let mut out: Vec<DwarfStructInfo> = Vec::new();
+    for (&_id, &val_str) in &meta {
+        if !val_str.contains("!DICompositeType(") || !val_str.contains("DW_TAG_structure_type") {
+            continue;
+        }
+        let Some(sname) = extract_field(val_str, "name:") else {
+            continue;
+        };
+        if sname.is_empty() {
+            continue;
+        }
+        let line = extract_int_field(val_str, "line:").unwrap_or(0);
+        let size_bytes = extract_u64_field(val_str, "size:").unwrap_or(0) / 8;
+        let mut fields = Vec::new();
+        if let Some(elem_ref) = extract_field_ref(val_str, "elements:") {
+            if let Ok(eid) = elem_ref.parse::<u64>() {
+                if let Some(&elist) = meta.get(&eid) {
+                    if let (Some(lb), Some(rb)) = (elist.find('{'), elist.rfind('}')) {
+                        for part in elist[lb + 1..rb].split(',') {
+                            let pt = part.trim().trim_start_matches('!');
+                            if let Ok(mid) = pt.parse::<u64>() {
+                                if let Some(&mval) = meta.get(&mid) {
+                                    if mval.contains("DW_TAG_member") {
+                                        let fname = extract_field(mval, "name:")
+                                            .unwrap_or_else(|| format!("field_{}", fields.len()));
+                                        let fsize =
+                                            extract_u64_field(mval, "size:").unwrap_or(0) / 8;
+                                        let foff =
+                                            extract_u64_field(mval, "offset:").unwrap_or(0) / 8;
+                                        let target_struct_name =
+                                            extract_field_ref(mval, "baseType:")
+                                                .and_then(|s| s.parse::<u64>().ok())
+                                                .and_then(resolve_struct_base);
+                                        fields.push(DwarfFieldInfo {
+                                            name: fname,
+                                            offset_bytes: foff,
+                                            size_bytes: fsize,
+                                            target_struct_name,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(DwarfStructInfo {
+            name: sname,
+            line,
+            size_bytes,
+            fields,
+        });
+    }
+
+    out.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.name.cmp(&b.name)));
+    out.dedup_by(|a, b| a.name == b.name);
+    out
 }
 
 #[cfg(test)]

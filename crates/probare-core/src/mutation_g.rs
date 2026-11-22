@@ -9,6 +9,188 @@ use crate::mutation::MutantInfo;
 
 /// Lane G registry slice.
 pub const MUTANTS_G: &[MutantInfo] = &[
+    // Primitive 1: Double-Fetch TOCTOU mutants (M304..M308)
+    MutantInfo {
+        id: "M304",
+        component: "probare-llvm",
+        description:
+            "double_fetch: disable shared-region fresh-read encoding (all loads use cached read)",
+        location: "crates/probare-llvm/src/lower.rs:2650",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M305",
+        component: "probare-llvm",
+        description: "double_fetch: reuse same shared_load_0 symbol without incrementing counter",
+        location: "crates/probare-llvm/src/lower.rs:2675",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M306",
+        component: "probare-llvm",
+        description:
+            "double_fetch: mark all memory regions as SHARED (false positive on copy-once fix)",
+        location: "crates/probare-llvm/src/shared_region.rs:220",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M307",
+        component: "probare-llvm",
+        description: "double_fetch: mark all memory regions as PRIVATE (shared_flags = 0)",
+        location: "crates/probare-llvm/src/shared_region.rs:218",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M308",
+        component: "probare-llvm",
+        description: "double_fetch: ignore volatile load/store attribute in shared_flags check",
+        location: "crates/probare-llvm/src/shared_region.rs:289",
+        killer_suite: "tests:probare-llvm",
+    },
+    // Primitive 2: Loop Acceleration mutants (M309..M313)
+    MutantInfo {
+        id: "M309",
+        component: "probare-llvm",
+        description: "loop_accel: disable symbolic loop acceleration (always fall back to K-unrolling)",
+        location: "crates/probare-llvm/src/accelerate.rs:342",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M310",
+        component: "probare-llvm",
+        description: "loop_accel: restrict symbolic N < 2^(width-1) instead of 2^width, missing upper wrap",
+        location: "crates/probare-llvm/src/accelerate.rs:765",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M311",
+        component: "probare-llvm",
+        description: "loop_accel: omit negated exit guard !G(ind + N * step) after N iterations",
+        location: "crates/probare-llvm/src/accelerate.rs:845",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M312",
+        component: "probare-llvm",
+        description: "loop_accel: only accelerate innermost loop and leave outer loops unaccelerated",
+        location: "crates/probare-llvm/src/accelerate.rs:1032",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M313",
+        component: "probare-llvm",
+        description: "loop_accel: perturb induction variable step (step + 1 instead of step)",
+        location: "crates/probare-llvm/src/accelerate.rs:395",
+        killer_suite: "tests:probare-llvm",
+    },
+    // Primitive 3: Type Confusion + CFI mutants (M314..M318)
+    MutantInfo {
+        id: "M314",
+        component: "probare-llvm",
+        description: "type_confusion: disable type_id verification (treat all downcasts as compatible)",
+        location: "crates/probare-llvm/src/lower.rs:2515",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M315",
+        component: "probare-llvm",
+        description: "type_confusion: disable embedded-field compatibility check (only allow exact type_id == expected)",
+        location: "crates/probare-llvm/src/type_graph.rs:69",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M316",
+        component: "probare-llvm",
+        description: "type_confusion: disable fn_sig indirect-call CFI verification",
+        location: "crates/probare-llvm/src/lower.rs:2565",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M317",
+        component: "probare-llvm",
+        description: "type_confusion: use perturbed byte offset in field_index compatibility check",
+        location: "crates/probare-llvm/src/type_graph.rs:73",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M318",
+        component: "probare-llvm",
+        description: "type_confusion: omit type_id tracking on kmem_cache_alloc slab allocations",
+        location: "crates/probare-llvm/src/lower.rs:2680",
+        killer_suite: "tests:probare-llvm",
+    },
+    // Primitive 4: Inter-Procedural Summaries mutants (M319..M323)
+    MutantInfo {
+        id: "M319",
+        component: "probare-llvm",
+        description: "interprocedural: ignore callee ensures and return_rel postconditions at call sites",
+        location: "crates/probare-llvm/src/lower.rs:3065",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M320",
+        component: "probare-llvm",
+        description: "interprocedural: omit havocing callee modifies globals at call sites",
+        location: "crates/probare-llvm/src/lower.rs:3030",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M321",
+        component: "probare-llvm",
+        description: "interprocedural: reuse a single summary across callees instead of per-function summaries",
+        location: "crates/probare-llvm/src/summary.rs:395",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M322",
+        component: "probare-llvm",
+        description: "interprocedural: mark large >=50-block functions as exact inlined instead of summarized",
+        location: "crates/probare-llvm/src/summary.rs:365",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M323",
+        component: "probare-llvm",
+        description: "interprocedural: skip checking callee requires preconditions at call sites",
+        location: "crates/probare-llvm/src/lower.rs:3010",
+        killer_suite: "tests:probare-llvm",
+    },
+    // Primitive 5: Taint Propagation + Differential Equivalence mutants (M324..M328)
+    MutantInfo {
+        id: "M324",
+        component: "probare-ir",
+        description: "taint_diff: disable taint sink verification (treat all sinks as safe)",
+        location: "crates/probare-ir/src/taint.rs:58",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M325",
+        component: "probare-ir",
+        description: "taint_diff: ignore capability/sanitizer authorization guard in safe_taint_sink",
+        location: "crates/probare-ir/src/taint.rs:62",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M326",
+        component: "probare-llvm",
+        description: "taint_diff: drop taint propagation across GEP-indexed memory stores",
+        location: "crates/probare-llvm/src/lower.rs:3920",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M327",
+        component: "probare-llvm",
+        description: "taint_diff: ignore NetworkRx, DmaShared, and MmioRead taint sources",
+        location: "crates/probare-llvm/src/taint_diff.rs:26",
+        killer_suite: "tests:probare-llvm",
+    },
+    MutantInfo {
+        id: "M328",
+        component: "probare-llvm",
+        description: "taint_diff: assume differential return equivalence without checking ret_old == ret_new",
+        location: "crates/probare-llvm/src/taint_diff.rs:148",
+        killer_suite: "tests:probare-llvm",
+    },
     // T11 mutant
     MutantInfo {
         id: "M303",

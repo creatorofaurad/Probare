@@ -261,3 +261,408 @@ pub fn safe_cast(e: Term, src_signed: bool, src_w: u32, dst_signed: bool, dst_w:
 
     Formula::and(vec![ge_check, le_check])
 }
+
+/// Arithmetic operator kind for [`SafetyPredicate::Overflow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArithPredOp {
+    /// Addition (`a + b`).
+    Add,
+    /// Subtraction (`a - b`).
+    Sub,
+    /// Multiplication (`a * b`).
+    Mul,
+}
+
+/// First-class safety predicate family in the Logic IR.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SafetyPredicate {
+    /// Out-of-bounds memory access (`base <= addr` and `addr + access <= base + size`).
+    Oob {
+        /// Target byte offset or address (`BV64`).
+        addr: Term,
+        /// Base address (`BV64`).
+        base: Term,
+        /// Maximum valid offset (`size - access_bytes`, `BV64`).
+        size: Term,
+    },
+    /// Signed or unsigned integer arithmetic overflow.
+    Overflow {
+        /// Arithmetic operator.
+        op: ArithPredOp,
+        /// Left operand.
+        a: Term,
+        /// Right operand.
+        b: Term,
+        /// Whether signed overflow semantics apply.
+        is_signed: bool,
+        /// Operand bit width.
+        width: u32,
+    },
+    /// Null pointer dereference (`ptr != 0`).
+    NullDeref {
+        /// Pointer term (`BV64`).
+        ptr: Term,
+    },
+    /// Division or remainder by zero (`b != 0`).
+    DivByZero {
+        /// Dividend.
+        a: Term,
+        /// Divisor.
+        b: Term,
+        /// Bit width.
+        width: u32,
+    },
+    /// Invalid shift amount (`0 <= b < width`).
+    InvalidShift {
+        /// Shifted operand.
+        a: Term,
+        /// Shift count.
+        b: Term,
+        /// Whether shift count is signed.
+        is_signed: bool,
+        /// Bit width.
+        width: u32,
+    },
+    /// Temporal Use-After-Free predicate at pointer dereference:
+    /// requires `freed == 0` AND `refcount > 0`.
+    UseAfterFree {
+        /// Dereferenced pointer address (`BV64`).
+        ptr: Term,
+        /// Target object identifier (`BV32`).
+        obj_id: Term,
+        /// Address of the object's reference count (`BV64`).
+        refcount_addr: Term,
+        /// Current 32-bit reference count (`BV32`).
+        refcount: Term,
+        /// Current 1-bit freed flag (`BV1`: `0` = alive, `1` = freed).
+        freed: Term,
+    },
+    /// Reference-count decrement underflow check:
+    /// requires `freed == 0` AND `refcount > 0` prior to decrement.
+    RefcountUnderflow {
+        /// Target object identifier (`BV32`).
+        obj_id: Term,
+        /// Address of the object's reference count (`BV64`).
+        refcount_addr: Term,
+        /// Current 32-bit reference count (`BV32`) before decrement.
+        refcount: Term,
+        /// Current 1-bit freed flag (`BV1`: `0` = alive, `1` = freed).
+        freed: Term,
+    },
+    /// Context-bounded concurrent data-race safety check (`conflict => synchronized`):
+    /// two accesses from distinct threads that overlap in byte address with at least one write
+    /// must be ordered by happens-before, protected by a common lock, or both atomic.
+    DataRace {
+        /// Byte address of the first thread's access (`BV64`).
+        addr1: Term,
+        /// Byte size of the first thread's access (`BV64`).
+        size1: Term,
+        /// Byte address of the second thread's access (`BV64`).
+        addr2: Term,
+        /// Byte size of the second thread's access (`BV64`).
+        size2: Term,
+        /// Whether at least one of the two accesses is a write (`Bool` formula).
+        has_write: Formula,
+        /// Whether happens-before, common lock, or dual-atomicity orders/protects the pair.
+        synchronized: Formula,
+    },
+    /// Bounded heap/slab allocator metadata corruption safety check:
+    /// a write `[write_addr, write_addr + write_size)` must not overlap any active
+    /// free chunk's `[chunk_addr, chunk_addr + 16)` `fd`/`bk` freelist pointers.
+    HeapCorruption {
+        /// Linear byte address of the memory write (`BV64`).
+        write_addr: Term,
+        /// Byte width of the memory write (`BV64`).
+        write_size: Term,
+        /// Linear start address of the candidate chunk (`BV64`).
+        chunk_addr: Term,
+        /// 1-bit flag indicating whether the candidate chunk is currently on the freelist (`BV1`).
+        is_free: Term,
+    },
+    /// Container / union / Mach-port `kotype` downcast safety check (`Primitive 3`):
+    /// `actual_type == expected_type || compatible(actual_type, field_type, offset)`.
+    TypeConfusion {
+        /// Underlying allocated object identifier (`BV32`).
+        obj_id: Term,
+        /// Expected target struct / kotype identifier.
+        expected_type: u32,
+        /// Actual runtime `type_id[obj_id]` term (`BV32`).
+        actual_type: Term,
+        /// Full compatibility disjunction formula.
+        assertion: Formula,
+    },
+    /// Control-Flow Integrity (CFI) indirect-call / vtable signature check (`Primitive 3`):
+    /// `fn_sig[obj_id] == expected_sig`.
+    CfiViolation {
+        /// Function-pointer / vtable slot object identifier (`BV32`).
+        obj_id: Term,
+        /// Expected call-site signature identifier.
+        expected_sig: u32,
+        /// Actual runtime `fn_sig[obj_id]` term (`BV32`).
+        actual_sig: Term,
+        /// Equality assertion formula (`actual_sig == expected_sig`).
+        assertion: Formula,
+    },
+    /// Untrusted taint-to-sensitive-sink authorization check (`Primitive 5`):
+    /// `(tainted == 1) => authorized`.
+    TaintSink {
+        /// Originating taint category (`UserInput`, `NetworkRx`, `DmaShared`, `MmioRead`).
+        source: crate::taint::TaintSource,
+        /// 1-bit symbolic taint term (`BV1`).
+        tainted: Term,
+        /// Dominating capability / sanitizer authorization formula.
+        authorized: Formula,
+    },
+}
+
+/// Computes temporal liveness safety predicate for dereferencing an object:
+/// `freed == 0 && bvugt(refcount, 0)`.
+pub fn safe_use_after_free(refcount: Term, freed: Term) -> Formula {
+    if mutant!("M121", true, false) {
+        return Formula::True;
+    }
+    let not_freed = Formula::eq(freed, Term::bv_lit(0, 1));
+    let zero_rc = Term::bv_lit(0, 32);
+    let rc_positive = if mutant!("M122", true, false) {
+        Formula::BvUGe(Box::new(refcount), Box::new(zero_rc))
+    } else {
+        Formula::BvUGt(Box::new(refcount), Box::new(zero_rc))
+    };
+    Formula::and(vec![not_freed, rc_positive])
+}
+
+/// Computes temporal safety predicate for an explicit deallocation (`free`/`kfree`):
+/// the object must not already be freed (`freed == 0`).
+pub fn safe_free_liveness(freed: Term) -> Formula {
+    if mutant!("M121", true, false) {
+        return Formula::True;
+    }
+    Formula::eq(freed, Term::bv_lit(0, 1))
+}
+
+/// Computes safety predicate for decrementing a 32-bit reference count:
+/// `freed == 0 && bvugt(refcount, 0)`.
+pub fn safe_refcount_underflow(refcount: Term, freed: Term) -> Formula {
+    if mutant!("M123", true, false) {
+        return Formula::True;
+    }
+    let not_freed = Formula::eq(freed, Term::bv_lit(0, 1));
+    let rc_positive = Formula::BvUGt(Box::new(refcount), Box::new(Term::bv_lit(0, 32)));
+    Formula::and(vec![not_freed, rc_positive])
+}
+
+/// Computes race-freedom safety predicate for two concurrent memory accesses:
+/// `(has_write && overlap(addr1, size1, addr2, size2)) => synchronized`.
+pub fn safe_data_race(
+    addr1: Term,
+    size1: Term,
+    addr2: Term,
+    size2: Term,
+    has_write: Formula,
+    synchronized: Formula,
+) -> Formula {
+    if mutant!("M126", true, false) {
+        return Formula::True;
+    }
+    let end1 = Term::BVAdd(Box::new(addr1.clone()), Box::new(size1));
+    let end2 = Term::BVAdd(Box::new(addr2.clone()), Box::new(size2));
+    let overlap = if mutant!("M127", true, false) {
+        Formula::False
+    } else {
+        Formula::and(vec![
+            Formula::BvULt(Box::new(addr1), Box::new(end2)),
+            Formula::BvULt(Box::new(addr2), Box::new(end1)),
+        ])
+    };
+    let conflict = Formula::and(vec![has_write, overlap]);
+    Formula::implies(conflict, synchronized)
+}
+
+impl SafetyPredicate {
+    /// Canonical obligation kind string recorded in reports and `.pch` metadata.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            SafetyPredicate::Oob { .. } => "Oob",
+            SafetyPredicate::Overflow { .. } => "Overflow",
+            SafetyPredicate::NullDeref { .. } => "NullDeref",
+            SafetyPredicate::DivByZero { .. } => "DivZero",
+            SafetyPredicate::InvalidShift { .. } => "ShiftRange",
+            SafetyPredicate::UseAfterFree { .. } => "UseAfterFree",
+            SafetyPredicate::RefcountUnderflow { .. } => "RefcountUnderflow",
+            SafetyPredicate::DataRace { .. } => "DataRace",
+            SafetyPredicate::HeapCorruption { .. } => "HeapCorruption",
+            SafetyPredicate::TypeConfusion { .. } => "TypeConfusion",
+            SafetyPredicate::CfiViolation { .. } => "CfiViolation",
+            SafetyPredicate::TaintSink { .. } => "TaintSink",
+        }
+    }
+
+    /// Lowers this safety predicate into a quantifier-free Logic IR [`Formula`].
+    pub fn to_formula(&self) -> Formula {
+        match self {
+            SafetyPredicate::Oob { addr, base, size } => Formula::and(vec![
+                Formula::BvUGe(Box::new(addr.clone()), Box::new(base.clone())),
+                Formula::BvULe(
+                    Box::new(addr.clone()),
+                    Box::new(Term::BVAdd(Box::new(base.clone()), Box::new(size.clone()))),
+                ),
+            ]),
+            SafetyPredicate::Overflow {
+                op,
+                a,
+                b,
+                is_signed,
+                width,
+            } => match op {
+                ArithPredOp::Add => safe_add(a.clone(), b.clone(), *is_signed, *width),
+                ArithPredOp::Sub => safe_sub(a.clone(), b.clone(), *is_signed, *width),
+                ArithPredOp::Mul => safe_mul(a.clone(), b.clone(), *is_signed, *width),
+            },
+            SafetyPredicate::NullDeref { ptr } => {
+                Formula::negate(Formula::eq(ptr.clone(), Term::bv_lit(0, 64)))
+            }
+            SafetyPredicate::DivByZero { b, width, .. } => {
+                Formula::negate(Formula::eq(b.clone(), Term::bv_lit(0, *width)))
+            }
+            SafetyPredicate::InvalidShift {
+                b,
+                is_signed,
+                width,
+                ..
+            } => safe_shift(b.clone(), *is_signed, *width),
+            SafetyPredicate::UseAfterFree {
+                refcount, freed, ..
+            } => safe_use_after_free(refcount.clone(), freed.clone()),
+            SafetyPredicate::RefcountUnderflow {
+                refcount, freed, ..
+            } => safe_refcount_underflow(refcount.clone(), freed.clone()),
+            SafetyPredicate::DataRace {
+                addr1,
+                size1,
+                addr2,
+                size2,
+                has_write,
+                synchronized,
+            } => safe_data_race(
+                addr1.clone(),
+                size1.clone(),
+                addr2.clone(),
+                size2.clone(),
+                has_write.clone(),
+                synchronized.clone(),
+            ),
+            SafetyPredicate::HeapCorruption {
+                write_addr,
+                write_size,
+                chunk_addr,
+                is_free,
+            } => crate::allocator_model::safe_heap_corruption(
+                write_addr.clone(),
+                write_size.clone(),
+                chunk_addr.clone(),
+                is_free.clone(),
+            ),
+            SafetyPredicate::TypeConfusion { assertion, .. }
+            | SafetyPredicate::CfiViolation { assertion, .. } => assertion.clone(),
+            SafetyPredicate::TaintSink {
+                tainted,
+                authorized,
+                ..
+            } => crate::taint::safe_taint_sink(tainted.clone(), authorized.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{eval_formula, ModelValue};
+    use crate::sort::Sort;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_use_after_free_predicate_rejects_zero_refcount_and_freed() {
+        let rc = Term::var("rc", Sort::BitVec(32));
+        let fr = Term::var("fr", Sort::BitVec(1));
+        let pred = SafetyPredicate::UseAfterFree {
+            ptr: Term::bv_lit(0x1000, 64),
+            obj_id: Term::bv_lit(1, 32),
+            refcount_addr: Term::bv_lit(0x1000, 64),
+            refcount: rc,
+            freed: fr,
+        };
+        assert_eq!(pred.kind(), "UseAfterFree");
+        let f = pred.to_formula();
+
+        // Alive (fr = 0, rc = 1) -> true
+        let mut env = HashMap::new();
+        env.insert("rc".to_string(), ModelValue::BitVec(1, 32));
+        env.insert("fr".to_string(), ModelValue::BitVec(0, 1));
+        assert_eq!(eval_formula(&f, &env), Ok(true));
+
+        // Zero refcount (fr = 0, rc = 0) -> false (kills M121 and M122)
+        env.insert("rc".to_string(), ModelValue::BitVec(0, 32));
+        assert_eq!(eval_formula(&f, &env), Ok(false));
+
+        // Explicitly freed (fr = 1, rc = 1) -> false (kills M121)
+        env.insert("rc".to_string(), ModelValue::BitVec(1, 32));
+        env.insert("fr".to_string(), ModelValue::BitVec(1, 1));
+        assert_eq!(eval_formula(&f, &env), Ok(false));
+    }
+
+    #[test]
+    fn test_refcount_underflow_predicate_rejects_zero_and_freed() {
+        let rc = Term::var("rc", Sort::BitVec(32));
+        let fr = Term::var("fr", Sort::BitVec(1));
+        let pred = SafetyPredicate::RefcountUnderflow {
+            obj_id: Term::bv_lit(1, 32),
+            refcount_addr: Term::bv_lit(0x1000, 64),
+            refcount: rc,
+            freed: fr,
+        };
+        assert_eq!(pred.kind(), "RefcountUnderflow");
+        let f = pred.to_formula();
+
+        let mut env = HashMap::new();
+        env.insert("rc".to_string(), ModelValue::BitVec(2, 32));
+        env.insert("fr".to_string(), ModelValue::BitVec(0, 1));
+        assert_eq!(eval_formula(&f, &env), Ok(true));
+
+        // Decrement at rc = 0 -> false (kills M123)
+        env.insert("rc".to_string(), ModelValue::BitVec(0, 32));
+        assert_eq!(eval_formula(&f, &env), Ok(false));
+    }
+
+    #[test]
+    fn test_data_race_predicate_detects_unsynchronized_overlapping_write() {
+        let a1 = Term::var("a1", Sort::BitVec(64));
+        let a2 = Term::var("a2", Sort::BitVec(64));
+        let sync = Formula::Var("sync".to_string());
+        let pred = SafetyPredicate::DataRace {
+            addr1: a1,
+            size1: Term::bv_lit(4, 64),
+            addr2: a2,
+            size2: Term::bv_lit(4, 64),
+            has_write: Formula::True,
+            synchronized: sync,
+        };
+        assert_eq!(pred.kind(), "DataRace");
+        let f = pred.to_formula();
+
+        let mut env = HashMap::new();
+        // Overlapping [0x1000..0x1004) and [0x1002..0x1006) without sync -> false (kills M126 & M127)
+        env.insert("a1".to_string(), ModelValue::BitVec(0x1000, 64));
+        env.insert("a2".to_string(), ModelValue::BitVec(0x1002, 64));
+        env.insert("sync".to_string(), ModelValue::Bool(false));
+        assert_eq!(eval_formula(&f, &env), Ok(false));
+
+        // Same overlap WITH synchronization -> true
+        env.insert("sync".to_string(), ModelValue::Bool(true));
+        assert_eq!(eval_formula(&f, &env), Ok(true));
+
+        // Disjoint [0x1000..0x1004) and [0x1004..0x1008) without sync -> true
+        env.insert("a2".to_string(), ModelValue::BitVec(0x1004, 64));
+        env.insert("sync".to_string(), ModelValue::Bool(false));
+        assert_eq!(eval_formula(&f, &env), Ok(true));
+    }
+}

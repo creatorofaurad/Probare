@@ -1,8 +1,17 @@
 # Rust & CMake build directories
 node_modules/
 target/
+targets/castle/runner/target/
 crates/probare-fuzz/mutator/build/
 crates/probare-fuzz/mutator/*.so
+
+# Cloned external target source repositories (keep Probare formal slices & runners tracked)
+targets/castle-meta/
+targets/castle-source/
+targets/dpdk-sparse/
+targets/freertos/
+targets/linux-sparse/
+targets/zephyr-usb/
 
 # Intermediate LLVM IR & object build artifacts (keep test fixtures)
 *.ll

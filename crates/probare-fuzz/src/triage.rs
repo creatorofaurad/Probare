@@ -58,14 +58,31 @@ struct ReplayViolation {
     smt_trace: String,
 }
 
-/// Normalizes internal obligation / sanitizer labels into the 9 canonical triage classes.
+/// Normalizes internal obligation / sanitizer labels into canonical triage classes.
 pub fn normalize_triage_bug_type(raw: &str) -> String {
     let up = raw.trim().to_ascii_uppercase();
-    if up.contains("DUP_FREE") || up.contains("DUPLICATE_FREE") || up.contains("DOUBLE-FREE") {
+    if up.contains("REFCOUNTUNDERFLOW")
+        || up.contains("REFCOUNT_UNDERFLOW")
+        || up.contains("REFCOUNT-UNDERFLOW")
+    {
+        "REFCOUNT_UNDERFLOW".to_string()
+    } else if up.contains("DATARACE") || up.contains("DATA_RACE") || up.contains("DATA-RACE") {
+        "DATA_RACE".to_string()
+    } else if up.contains("HEAPCORRUPTION")
+        || up.contains("HEAP_CORRUPTION")
+        || up.contains("HEAP-CORRUPTION")
+    {
+        "HEAP_CORRUPTION".to_string()
+    } else if up.contains("DUP_FREE") || up.contains("DUPLICATE_FREE") || up.contains("DOUBLE-FREE")
+    {
         "DUP_FREE".to_string()
     } else if up.contains("STALE_CB") || up.contains("CALLBACK") {
         "STALE_CB".to_string()
-    } else if up.contains("USE-AFTER-FREE") || up.contains("USE_AFTER_FREE") || up == "UAF" {
+    } else if up.contains("USE-AFTER-FREE")
+        || up.contains("USE_AFTER_FREE")
+        || up.contains("USEAFTERFREE")
+        || up == "UAF"
+    {
         "USE_AFTER_FREE".to_string()
     } else if up.contains("DIV") {
         "DIV_BY_ZERO".to_string()

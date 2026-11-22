@@ -109,6 +109,12 @@ pub enum PchBugType {
     StaleCb = 9,
     /// Other memory-safety or invariant violation.
     Other = 10,
+    /// Reference-count underflow on decrement.
+    RefcountUnderflow = 11,
+    /// Context-bounded concurrent data race.
+    DataRace = 12,
+    /// Heap or slab allocator metadata corruption.
+    HeapCorruption = 13,
 }
 
 impl PchBugType {
@@ -126,6 +132,9 @@ impl PchBugType {
             Self::DupFree => "DUP_FREE",
             Self::StaleCb => "STALE_CB",
             Self::Other => "OTHER",
+            Self::RefcountUnderflow => "REFCOUNT_UNDERFLOW",
+            Self::DataRace => "DATA_RACE",
+            Self::HeapCorruption => "HEAP_CORRUPTION",
         }
     }
 
@@ -135,13 +144,32 @@ impl PchBugType {
         if up.is_empty() || up == "NONE" {
             return Self::None;
         }
+        if up.contains("REFCOUNTUNDERFLOW")
+            || up.contains("REFCOUNT_UNDERFLOW")
+            || up.contains("REFCOUNT-UNDERFLOW")
+        {
+            return Self::RefcountUnderflow;
+        }
+        if up.contains("DATARACE") || up.contains("DATA_RACE") || up.contains("DATA-RACE") {
+            return Self::DataRace;
+        }
+        if up.contains("HEAPCORRUPTION")
+            || up.contains("HEAP_CORRUPTION")
+            || up.contains("HEAP-CORRUPTION")
+        {
+            return Self::HeapCorruption;
+        }
         if up.contains("DUP_FREE") || up.contains("DUPLICATE_FREE") || up.contains("DOUBLE-FREE") {
             return Self::DupFree;
         }
         if up.contains("STALE_CB") || up.contains("CALLBACK") {
             return Self::StaleCb;
         }
-        if up.contains("USE-AFTER-FREE") || up.contains("USE_AFTER_FREE") || up == "UAF" {
+        if up.contains("USE-AFTER-FREE")
+            || up.contains("USE_AFTER_FREE")
+            || up.contains("USEAFTERFREE")
+            || up == "UAF"
+        {
             return Self::Uaf;
         }
         if up.contains("OOB_WRITE") || up.contains("WRITE") {
@@ -197,6 +225,9 @@ impl PchBugType {
             8 => Ok(Self::DupFree),
             9 => Ok(Self::StaleCb),
             10 => Ok(Self::Other),
+            11 => Ok(Self::RefcountUnderflow),
+            12 => Ok(Self::DataRace),
+            13 => Ok(Self::HeapCorruption),
             other => Err(PchError::InvalidBugType(other)),
         }
     }
