@@ -13,7 +13,7 @@
                      }
 --- a/queue.c
 +++ b/queue.c
-@@ -3184,7 +3184,14 @@
+@@ -3184,6 +3186,14 @@
  
          traceENTER_xQueueCreateSet( uxEventQueueLength );
  

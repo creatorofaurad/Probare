@@ -35,7 +35,7 @@ index 3a4b5c6d7e8f..8f7e6d5c4b3a 100644
  			ret = -EINVAL;
  			break;
  		}
-@@ -3206,9 +3206,9 @@ int vhost_add_used_n(struct vhost_virtqueue *vq, struct vring_used_elem *heads,
+@@ -3206,9 +3206,7 @@ int vhost_add_used_n(struct vhost_virtqueue *vq, struct vring_used_elem *heads,
  				log_start = start;
  			log_count++;
  
@@ -50,7 +50,7 @@ diff --git a/drivers/vhost/vringh.c b/drivers/vhost/vringh.c
 index 4b5c6d7e8f9a..9a8f7e6d5c4b 100644
 --- a/drivers/vhost/vringh.c
 +++ b/drivers/vhost/vringh.c
-@@ -277,6 +277,7 @@ static int slow_copy(struct vringh *vrh, void *dst, const void *src,
+@@ -277,5 +277,6 @@ static int slow_copy(struct vringh *vrh, void *dst, const void *src,
  
  		if (!rcheck(vrh, addr, &part, range, getrange))
  			return -EINVAL;

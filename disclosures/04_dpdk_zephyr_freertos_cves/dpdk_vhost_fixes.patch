@@ -47,7 +47,7 @@
  
 --- a/lib/vhost/vhost_crypto.c
 +++ b/lib/vhost/vhost_crypto.c
-@@ -1534,8 +1534,11 @@ vhost_crypto_process_one_req(struct virtio_net *dev,
+@@ -1534,8 +1534,10 @@ vhost_crypto_process_one_req(struct virtio_net *dev,
  		VC_LOG_ERR("Cannot process num of descriptors %u", nb_descs);
  		if (nb_descs > 0) {
  			struct vring_desc *inhdr_desc = head;
@@ -59,7 +59,7 @@
  					return -1;
  				inhdr_desc = &head[inhdr_desc->next];
  			}
-@@ -1549,6 +1552,7 @@ vhost_crypto_process_one_req(struct virtio_net *dev,
+@@ -1549,6 +1551,7 @@ vhost_crypto_process_one_req(struct virtio_net *dev,
  			inhdr->status = VIRTIO_CRYPTO_ERR;
  			return -1;
  		}

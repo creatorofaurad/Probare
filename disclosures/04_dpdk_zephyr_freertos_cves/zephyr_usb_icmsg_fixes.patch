@@ -1,6 +1,6 @@
 --- a/subsys/usb/device_next/class/usbd_cdc_ncm.c
 +++ b/subsys/usb/device_next/class/usbd_cdc_ncm.c
-@@ -404,9 +404,11 @@ static int verify_nth16(struct cdc_ncm_eth_data *data,
+@@ -404,8 +404,10 @@ static int verify_nth16(struct cdc_ncm_eth_data *data,
  	ndphdr16 = (const struct ndp16 *)(ntb->data +
  					   sys_le16_to_cpu(nthdr16->wNdpIndex));
  
@@ -15,7 +15,7 @@
  		return -EINVAL;
 --- a/subsys/usb/device_next/usbd_init.c
 +++ b/subsys/usb/device_next/usbd_init.c
-@@ -133,10 +133,16 @@ int usbd_init_configurations(struct usbd_context *const uds_ctx)
+@@ -133,9 +133,15 @@ int usbd_init_configurations(struct usbd_context *const uds_ctx)
  			c_nd->ep_active |= class_ep_bm;
  
  			if (ifd->bAlternateSetting == 0) {
@@ -34,7 +34,7 @@
  				 * Unassign endpoints from last alternate,
 --- a/subsys/ipc/ipc_service/lib/icmsg.c
 +++ b/subsys/ipc/ipc_service/lib/icmsg.c
-@@ -260,6 +260,11 @@ static bool Spinning_rx_loop(struct icmsg_data_t *dev_data)
+@@ -260,6 +260,10 @@ static bool Spinning_rx_loop(struct icmsg_data_t *dev_data)
  
  		if (len_available > 0 && sizeof(rx_buffer) >= len_available) {
 -			len = pbuf_read(dev_data->rx_pb, rx_buffer, sizeof(rx_buffer));
