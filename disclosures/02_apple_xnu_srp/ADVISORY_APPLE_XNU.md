@@ -1,46 +1,57 @@
-# Apple Security Bounty Vulnerability Report: XNU Skywalk Channel Ring & Mach IPC Memory Safety Violations (`xnu-12377.1.9`)
+# Apple Security Bounty Vulnerability Report: XNU Skywalk `kr_rxprologue` Kernel Heap Overflow & ARM64e PAC `ipc_kmsg_sign_descriptors` OOB R/W (`xnu-12377.1.9`)
 
 - **Portal**: Apple Security Research Portal (`https://security.apple.com/`) / `security-research@apple.com`
-- **Target Component**: XNU Kernel (`xnu-12377.1.9`) — Skywalk Networking (`bsd/skywalk/channel/channel_ring.c`) & Mach IPC (`osfmk/ipc/ipc_kmsg.c`)
-- **Threat Boundary**: **User-Space Application -> XNU Kernel (`Ring 0` / EL1)** via shared memory-mapped Skywalk channel rings (`struct __user_channel_ring`, `struct __user_packet`) and Mach IPC `mach_msg2_trap()`
+- **Target Component**: XNU Kernel (`xnu-12377.1.9`) — Skywalk Networking (`bsd/skywalk/channel/channel_ring.c`) & Mach IPC ARM64e PAC (`osfmk/ipc/ipc_kmsg.c`)
+- **Threat Boundary**:
+  1. **User-Space Process -> XNU Kernel (`Ring 0` / EL1)** via shared memory-mapped Skywalk channel rings (`struct __user_channel_ring`, `struct __user_packet`)
+  2. **DriverKit / Kernel Extension Mach IPC Endpoint (`MACH64_POLICY_KERNEL_EXTENSION`) -> ARM64e PAC Kernel Heap**
 - **Formal Verification Proof Bundle**: `targets/xnu_skywalk/certs/xnu_unpatched_refuted.pch` (Refuted / Counterexamples Confirmed) & `targets/xnu_skywalk/certs/xnu_patched_proved.pch` (Remediation Proved `UNSAT`)
 
 ---
 
 ## Executive Summary
 
-Using the **Probare** LLVM IR + SMT formal verification engine (`Z3` / `cvc5`), we audited XNU (`xnu-12377.1.9`) across the user-kernel shared-memory boundary in Skywalk (`bsd/skywalk/channel/channel_ring.c`) and Mach IPC (`osfmk/ipc/ipc_kmsg.c`) and formally confirmed **three directly reachable user-to-kernel vulnerabilities** (plus two defense-in-depth findings):
+Using the **Probare** LLVM IR + SMT formal verification engine (`Z3` / `cvc5`), we audited XNU (`xnu-12377.1.9`) across Skywalk (`bsd/skywalk/channel/channel_ring.c`) and Mach IPC (`osfmk/ipc/ipc_kmsg.c`) and confirmed **three high-impact kernel memory safety violations** (note: `XNU-05` in `ipc_kmsg_put_to_user()` line `4811` is dead stores on `dctx_trailer_size` and has been excluded so only live exploitable kernel primitives are reported):
 
-1. **`XNU-01` (`CWE-125` / `CWE-787`) — Missing `(_rh) >= _n` Upper-Bound Check in `_KR_RXRING_VALIDATE` Wrapped-Ring Branch (`bsd/skywalk/channel/channel_ring.c:956-973, 1015, 1040`)**:
-   When a Skywalk RX ring is in a wrapped state (`ckr_ktail < ckr_khead`), `_KR_RXRING_VALIDATE` checks `NM_FAIL_ON((_rh) < (_kh) && (_rh) > (_kt), ...)` but **omits the upper-bound check `(_rh) >= _n`** (`ckr_num_slots`). A user process writing `ring->ring_head >= ckr_num_slots` in the memory-mapped `__user_channel_ring` passes validation unconditionally, storing an out-of-bounds slot index into `kring->ckr_rhead` (line `1040`) and passing it directly into `kring->ckr_prologue(ch, kring, head, ...)` (line `1027`), corrupting kernel slot descriptor array indexing (`ckr_ksds[idx]`).
-2. **`XNU-02` (`CWE-367` / `CWE-476`) — Shared-Memory Double-Fetch TOCTOU on `upkt->pkt_bufs_cnt` inside `PKT_GET_NEXT_BUFLET` (`bsd/skywalk/channel/channel_ring.c:1697-1725`)**:
-   In `kr_tx_packet_internalize()` (`channel_ring.c:1697`), the kernel fetches `bcnt = upkt->pkt_bufs_cnt` from the user-mapped quantum/packet memory page and validates `(bcnt == 0) || (bcnt > bmax)`. Inside the loop at line `1720`, `PKT_GET_NEXT_BUFLET(kpkt, bcnt, pkbuf, kbuf)` expands internally or compares against `upkt->pkt_bufs_cnt` / kernel buflet chain pointers; furthermore, `_PKT_INTERNALIZE(upkt, kpkt)` at line `1690` copies `upkt->pkt_bufs_cnt` into `kpkt->pkt_bufs_cnt` **before** line `1697` fetches `bcnt = upkt->pkt_bufs_cnt` a second time! If a concurrent user thread mutates `upkt->pkt_bufs_cnt` in the shared memory page between line `1690` (`_PKT_INTERNALIZE`) and line `1697` (`bcnt = upkt->pkt_bufs_cnt`), `kpkt->pkt_bufs_cnt` and the validated local `bcnt` desynchronize, resulting in an out-of-bounds buflet walk or `NULL` `kbuf` dereference (`kbuf->buf_flag` at line `1722` when `ASSERT` is compiled out in release kernels).
-3. **`XNU-05` (`CWE-191` / `CWE-787`) — Inverted Unsigned Subtraction Underflows `dctx.dctx_trailer_size` in `ipc_kmsg_put_to_user()` (`osfmk/ipc/ipc_kmsg.c:4810-4813`)**:
-   In `ipc_kmsg_put_to_user()`, when `usize > recv_bufs->recv_msg_size`, line `4811` executes:
-   ```c
-   if (usize > recv_bufs->recv_msg_size) {
-       dctx.dctx_trailer_size -= recv_bufs->recv_msg_size - usize;
-       usize = recv_bufs->recv_msg_size;
-   }
-   ```
-   Because `usize > recv_bufs->recv_msg_size`, the quantity `(recv_bufs->recv_msg_size - usize)` wraps modulo $2^{32}$ to a large positive `mach_msg_size_t`, and subtracting it from `dctx.dctx_trailer_size` actually **adds** `(usize - recv_bufs->recv_msg_size)` to `dctx.dctx_trailer_size` instead of subtracting the excess bytes!
+1. **`XNU-01` (`CWE-787` / `CWE-835`) — Unbounded Kernel Heap Overflow on `kring->ckr_scratch[nfree++]` in `kr_rxprologue()` via Wrapped-Ring `_KR_RXRING_VALIDATE` Missing `(_rh) >= _n` (`bsd/skywalk/channel/channel_ring.c:956-973, 1027, 772-805`)**:
+   - When a Skywalk RX ring is in a wrapped state (`ckr_ktail < ckr_khead`), `_KR_RXRING_VALIDATE` (`channel_ring.c:966-970`) checks `NM_FAIL_ON((_rh) < (_kh) && (_rh) > (_kt), ...)` but **omits the upper-bound check `(_rh) >= _n`** (`ckr_num_slots`).
+   - Crucially, **before** the caller `channel_sync()` (`bsd/skywalk/channel/channel.c:1360`) can check the return value `if (kr_rxsync_prologue(ch, kring, p) >= kring->ckr_num_slots)`, `kr_rxsync_prologue()` immediately invokes `kring->ckr_prologue(ch, kring, head, ...)` at line `1027` -> **`kr_rxprologue()`** (`channel_ring.c:772-805`)!
+   - Inside `kr_rxprologue()` (lines `786-800`):
+     ```c
+     while (slot_idx != head) {
+             struct __kern_slot_desc *ksd = KR_KSD(kring, slot_idx);
+             struct __kern_quantum *kqum = ksd->sd_qum;
+             ...
+             (void) KR_SLOT_DETACH_METADATA(kring, ksd);
+             ASSERT(nfree < kring->ckr_num_slots);
+             kring->ckr_scratch[nfree++] = (uint64_t)kqum;
+
+             slot_idx = SLOT_NEXT(slot_idx, kring->ckr_lim);
+     }
+     ```
+     Because `SLOT_NEXT(slot_idx, kring->ckr_lim)` wraps `slot_idx` modulo `ckr_num_slots` (`0 .. ckr_num_slots - 1`) while `head >= ckr_num_slots`, **`slot_idx != head` is ALWAYS true!** In Release kernels (where `ASSERT(nfree < kring->ckr_num_slots)` compiles out), `kring->ckr_scratch[nfree++] = (uint64_t)kqum` writes `uint64_t` values sequentially past the end of the `kring->ckr_scratch` kernel heap buffer indefinitely!
+2. **`XNU-03` (`CWE-125` / `CWE-787`) — ARM64e PAC Kernel Heap Out-of-Bounds Read/Write in `ipc_kmsg_sign_descriptors()` and `ipc_kmsg_strip_descriptors()` (`osfmk/ipc/ipc_kmsg.c:596-598, 673-675`)**:
+   - Under `#if __has_feature(ptrauth_calls)` (all Apple Silicon ARM64e devices), both `ipc_kmsg_sign_descriptors()` (`lines 591-601`) and `ipc_kmsg_strip_descriptors()` (`lines 668-678`) iterate over an OOL port array `for (mach_msg_size_t j = 0; j < dsc->count; j++)` but index `array[i].port = ports[i]` and `ports[i] = array[i].port` using the **outer descriptor index `i`** (`0 .. dsc_count - 1`) instead of the inner port index `j` (`0 .. dsc->count - 1`)!
+   - Whenever a complex Mach message sent to or from a `MACH64_POLICY_KERNEL_EXTENSION` endpoint contains `dsc_count > dsc->count` (e.g., 10 descriptors where descriptor `i = 9` is a `MACH_MSG_OOL_PORTS_DESCRIPTOR` with `dsc->count = 1`), `array[i].port = ports[i]` reads and writes `8 * 9 = 72` bytes out-of-bounds past the 1-element `dsc->kext_address` (`kalloc_type`) port array on the ARM64e kernel heap!
+3. **`XNU-02` (`CWE-367` / `CWE-476`) — Shared-Memory Double-Fetch TOCTOU on `upkt->pkt_bufs_cnt` in `kr_tx_packet_internalize()` (`bsd/skywalk/channel/channel_ring.c:1690-1725`)**:
+   - At line `1690`, `_PKT_INTERNALIZE(upkt, kpkt)` copies `upkt->pkt_bufs_cnt` from user-shared packet memory into `kpkt->pkt_bufs_cnt`.
+   - At line `1697`, `bcnt = upkt->pkt_bufs_cnt` fetches `pkt_bufs_cnt` a **second time** from user-writable shared memory instead of reading `kpkt->pkt_bufs_cnt`. If a concurrent user thread mutates `upkt->pkt_bufs_cnt` between line `1690` and line `1697`, `kpkt->pkt_bufs_cnt` holds an unvalidated value while `bcnt` passes the bounds check (or vice versa), desynchronizing `PKT_GET_NEXT_BUFLET(kpkt, bcnt, pkbuf, kbuf)` and dereferencing `kbuf == NULL` at `kbuf->buf_flag` (`line 1722`).
 
 ---
 
-## Finding 1 (`XNU-01`): `_KR_RXRING_VALIDATE` Wrapped-Ring Missing Upper-Bound Check (`_rh >= _n`)
+## Finding 1 (`XNU-01`): Unbounded Kernel Heap Overflow on `kring->ckr_scratch[nfree++]` in `kr_rxprologue()`
 
 ### 1. Exact Location in `xnu-12377.1.9`
 - **File**: `bsd/skywalk/channel/channel_ring.c`
-- **Macro / Function**: `_KR_RXRING_VALIDATE` (lines `956-973`) invoked by `kr_rxsync_prologue()` (lines `981-1052`)
+- **Functions**:
+  - `_KR_RXRING_VALIDATE` (lines `956-973`)
+  - `kr_rxsync_prologue()` (lines `981-1052`)
+  - `kr_rxprologue()` (lines `772-805`)
 
-### 2. Vulnerable Code
-```c
-#define _KR_RXRING_VALIDATE(_kring, _ring, _kh, _kt, _rh)       do {    \
-        slot_idx_t _n = (_kring)->ckr_num_slots;                        \
-        /* kernel sanity checks */                                      \
-        NM_FAIL_ON((_kh) >= _n || (_kt) >= _n,                          \
-            SKYWALK_KILL_REASON_BASIC_SANITY);                          \
-        /* user sanity checks */                                        \
+### 2. Step-by-Step Execution Path to Kernel Heap Overflow
+1. **Wrapped RX Ring State**: The RX ring is in a wrapped configuration where `ckr_ktail < ckr_khead` (for example, `ckr_num_slots = 64`, `ckr_khead = 48`, `ckr_ktail = 16`).
+2. **Missing Upper-Bound Check in `_KR_RXRING_VALIDATE` (`channel_ring.c:966-970`)**:
+   ```c
         if ((_kt) >= (_kh)) {                                           \
         /* want khead <= head <= ktail */                               \
                 NM_FAIL_ON((_rh) < (_kh) || (_rh) > (_kt),              \
@@ -50,24 +61,79 @@ Using the **Probare** LLVM IR + SMT formal verification engine (`Z3` / `cvc5`), 
                 NM_FAIL_ON((_rh) < (_kh) && (_rh) > (_kt),              \
                     SKYWALK_KILL_REASON_HEAD_OOB_WRAPPED);              \
         }                                                               \
-        NM_FAIL_ON((_ring)->ring_tail != (_kring)->ckr_rtail,           \
-            SKYWALK_KILL_REASON_TAIL_MISMATCH);                         \
-} while (0)
-```
-Compare this directly with `_KR_TXRING_VALIDATE` (`channel_ring.c:696-718`) in the very same file, which explicitly checks `(_rt) >= _n` in its `else` branch:
-- In `_KR_RXRING_VALIDATE`, when `_kt < _kh` (the ring is wrapped around slot `0`), the valid range for user-supplied `_rh` (`ring->ring_head`) is `[0, _kt] U [_kh, _n - 1]`.
-- Because the `else` branch only rejects `(_rh) < (_kh) && (_rh) > (_kt)` and **never checks `(_rh) >= _n`**, any user-supplied `ring->ring_head >= _n` (e.g., `ring_head = 256` when `ckr_num_slots = 256`, `_kh = 200`, `_kt = 50`) satisfies `_rh >= _kh` and passes `_KR_RXRING_VALIDATE` without triggering `NM_FAIL_ON`!
-- Line `1027` then passes `head = 256` into `kring->ckr_prologue(ch, kring, head, ...)` and line `1040` commits `kring->ckr_rhead = head` (`>= ckr_num_slots`), breaking the fundamental Skywalk ring invariant `0 <= ckr_rhead < ckr_num_slots`.
+   ```
+   (Compare with `_KR_TXRING_VALIDATE` at `channel_ring.c:710`, which explicitly checks `(_rt) >= _n` in its `else` branch!)
+   When user space sets `ring->ring_head = 64` (or any value `>= ckr_num_slots` in the `mmap`'d `__user_channel_ring`) and calls `channel_sync(fd, CHANNEL_SYNC_RX, ...)`, `_KR_RXRING_VALIDATE` evaluates `(64 < 48 && 64 > 16) == false` and **passes validation**!
+3. **Immediate Callback Before Caller Return-Check (`channel_ring.c:1027` -> `786-800`)**:
+   Although `channel_sync()` (`bsd/skywalk/channel/channel.c:1360`) checks `if (kr_rxsync_prologue(ch, kring, p) >= kring->ckr_num_slots)`, that check happens **after** `kr_rxsync_prologue()` returns! Inside `kr_rxsync_prologue()`, line `1027` immediately invokes `kring->ckr_prologue(ch, kring, head, &byte_count, &err_reason, p)`:
+   - For standard netif/flowswitch rings (`kr_rxprologue`, `channel_ring.c:786-800`):
+     ```c
+     while (slot_idx != head) {
+             struct __kern_slot_desc *ksd = KR_KSD(kring, slot_idx);
+             struct __kern_quantum *kqum = ksd->sd_qum;
 
-### 3. Formal SMT Counterexample (`Z3` / `cvc5`)
-- `ckr_num_slots (_n) = 64`
-- `ckr_khead (_kh) = 48`, `ckr_ktail (_kt) = 16` (`_kt < _kh`, wrapped ring state)
-- User-mapped `ring->ring_head (_rh) = 64` (or `0xFFFF`)
-- `_KR_RXRING_VALIDATE` evaluates `(64 < 48 && 64 > 16) == false` -> validation succeeds -> `kring->ckr_rhead = 64` (**Out-of-Bounds slot index committed**).
+             ASSERT(KSD_VALID_METADATA(ksd));
+             /* # of new bytes transferred */
+             *byte_count += kqum->qum_len;
+
+             /* detach and free the packet */
+             (void) KR_SLOT_DETACH_METADATA(kring, ksd);
+             ASSERT(nfree < kring->ckr_num_slots);
+             kring->ckr_scratch[nfree++] = (uint64_t)kqum;
+
+             slot_idx = SLOT_NEXT(slot_idx, kring->ckr_lim);
+     }
+     ```
+   - `slot_idx` steps `0, 1, ..., ckr_num_slots - 1, 0, 1, ...` via `SLOT_NEXT(slot_idx, kring->ckr_lim)` (`ckr_lim = ckr_num_slots - 1`).
+   - Because `head >= ckr_num_slots`, **`slot_idx != head` never terminates!**
+   - After the first `ckr_num_slots` iterations, `nfree` exceeds `ckr_num_slots` (where `kring->ckr_scratch` was allocated with `ckr_num_slots` elements) and **`kring->ckr_scratch[nfree++]` overflows linearly across the XNU kernel heap**!
 
 ---
 
-## Finding 2 (`XNU-02`): Shared-Memory Double-Fetch TOCTOU on `upkt->pkt_bufs_cnt` in `kr_tx_packet_internalize()`
+## Finding 2 (`XNU-03`): ARM64e PAC Kernel Heap Out-of-Bounds R/W in `ipc_kmsg_sign_descriptors()` and `ipc_kmsg_strip_descriptors()`
+
+### 1. Exact Location in `xnu-12377.1.9`
+- **File**: `osfmk/ipc/ipc_kmsg.c`
+- **Functions**:
+  - `ipc_kmsg_sign_descriptors()` (lines `575-613`)
+  - `ipc_kmsg_strip_descriptors()` (lines `651-688`)
+
+### 2. Vulnerable Code (`osfmk/ipc/ipc_kmsg.c:591-601` & `668-678`)
+```c
+                case MACH_MSG_OOL_PORTS_DESCRIPTOR: {
+                        mach_msg_ool_ports_descriptor_t *dsc = &kdesc->kdesc_port_array;
+                        ipc_port_t          *ports = dsc->kext_address;
+                        mach_port_array_t    array = dsc->kext_address;
+
+                        for (mach_msg_size_t j = 0; j < dsc->count; j++) {
+                                array[i].port = ports[i];
+                        }
+                        dsc->address = array;
+                        break;
+                }
+```
+and in `ipc_kmsg_strip_descriptors()` (`lines 668-678`):
+```c
+                case MACH_MSG_OOL_PORTS_DESCRIPTOR: {
+                        mach_msg_ool_ports_descriptor_t *dsc = &dst_dsc->kdesc_port_array;
+                        ipc_port_t          *ports = dsc->address;
+                        mach_port_array_t    array = dsc->address;
+
+                        for (mach_msg_size_t j = 0; j < dsc->count; j++) {
+                                ports[i] = array[i].port;
+                        }
+                        dsc->kext_address = array;
+                        break;
+                }
+```
+1. Look at the loop variable vs. the array index: the inner loop iterates `for (mach_msg_size_t j = 0; j < dsc->count; j++)`, where `dsc->count` is the number of ports allocated in the `dsc->kext_address` buffer.
+2. However, the body accesses `array[i].port = ports[i]` (and `ports[i] = array[i].port`) using the **outer descriptor index `i`** (`0 <= i < dsc_count`) instead of `j`!
+3. When a Mach message contains `dsc_count` descriptors (say `dsc_count = 32`) and descriptor `i = 31` is a `MACH_MSG_OOL_PORTS_DESCRIPTOR` with `dsc->count = 1` (allocated in a 1-port `8`-byte buffer), `array[31].port = ports[31]` reads a raw pointer from offset `+248` bytes past `ports`, signs or strips its ARM64e PAC signature (`mach_port_array_t` has `ptrauth` qualifier on `.port`), and writes the PAC-signed/stripped pointer back to offset `+248` bytes on the kernel heap!
+4. Furthermore, for `j = 1 .. dsc->count - 1` when `i == 0`, ports `1 .. dsc->count - 1` are never PAC-signed or stripped at all (only `array[0]` is overwritten `dsc->count` times), causing a PAC authentication fault in the kernel when any OOL port at index `j >= 1` is consumed!
+
+---
+
+## Finding 3 (`XNU-02`): Shared-Memory Double-Fetch TOCTOU on `upkt->pkt_bufs_cnt` in `kr_tx_packet_internalize()`
 
 ### 1. Exact Location in `xnu-12377.1.9`
 - **File**: `bsd/skywalk/channel/channel_ring.c`
@@ -88,32 +154,7 @@ Compare this directly with `_KR_TXRING_VALIDATE` (`channel_ring.c:696-718`) in t
         if (__improbable((bcnt == 0) || (bcnt > bmax) ||
             (upkt->pkt_bufs_max != bmax))) {
 ```
-1. At line `1690`, `_PKT_INTERNALIZE(upkt, kpkt)` reads `upkt->pkt_bufs_cnt` (and `upkt->pkt_bufs_max`) from the user-mapped packet memory page into `kpkt->pkt_com`.
-2. At line `1697` and `1701`, the kernel performs a **second fetch** directly from user-writable shared memory (`bcnt = upkt->pkt_bufs_cnt` and `upkt->pkt_bufs_max != bmax`) instead of reading from the internalized kernel copy `kpkt->pkt_bufs_cnt` / `kpkt->pkt_bufs_max` (and then overwriting `kpkt->pkt_bufs_cnt = bcnt`).
-3. If a second user thread concurrently mutates `upkt->pkt_bufs_cnt` in shared memory between line `1690` and line `1697`, `kpkt->pkt_bufs_cnt` can hold an unvalidated value (`0` or `> bmax`) while `bcnt` passes the check at line `1700` (or vice versa), causing `PKT_GET_NEXT_BUFLET` and downstream packet consumers that read `kpkt->pkt_bufs_cnt` to walk beyond the allocated buflet chain (`kbuf == NULL` dereference at `kbuf->buf_flag`, line `1722`).
-
----
-
-## Finding 3 (`XNU-05`): Inverted Unsigned Subtraction in `ipc_kmsg_put_to_user()`
-
-### 1. Exact Location in `xnu-12377.1.9`
-- **File**: `osfmk/ipc/ipc_kmsg.c`
-- **Function**: `ipc_kmsg_put_to_user()` (lines `4810-4813`)
-
-### 2. Vulnerable Code
-```c
-        if (usize > recv_bufs->recv_msg_size) {
-                dctx.dctx_trailer_size -= recv_bufs->recv_msg_size - usize;
-                usize = recv_bufs->recv_msg_size;
-        }
-```
-When `usize > recv_bufs->recv_msg_size`, the author intended to shrink `dctx.dctx_trailer_size` by the excess `(usize - recv_bufs->recv_msg_size)`. Because the operands of the subtraction are reversed (`recv_bufs->recv_msg_size - usize`), subtracting a negative (wrapped unsigned) delta **increases** `dctx.dctx_trailer_size` by `(usize - recv_bufs->recv_msg_size)` instead of decreasing it, corrupting the trailer copyout length passed to `ipc_kmsg_Copyout_dest()`.
-
----
-
-## Additional Defense-in-Depth Findings Included in Patch
-- **`XNU-03` (`osfmk/ipc/ipc_kmsg.c:5033`)**: In `ipc_kmsg_sign_descriptors()`, `int idx = 0` is declared at line `4987` for `array[idx++]`, but line `5033` writes `array[i].type = desc_type` using loop index `i` (which ranges up to `dsc_count`, whereas `array` is allocated for `total_ool_Ports_count` elements).
-- **`XNU-04` (`bsd/skywalk/nexus/netif/nx_netif.c:2182`)**: Ensure `pkt_copy_multi_buflet()` validates target buflet `dbdoff + len <= dlim` before `bcopy()`.
+`_PKT_INTERNALIZE(upkt, kpkt)` at line `1690` copies `upkt->pkt_bufs_cnt` from user-mapped shared memory into `kpkt->pkt_bufs_cnt`, and line `1697` performs a **second fetch** (`bcnt = upkt->pkt_bufs_cnt`) from user-writable shared memory instead of reading `kpkt->pkt_bufs_cnt`.
 
 ---
 

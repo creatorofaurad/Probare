@@ -1,20 +1,18 @@
 From: Charles <security-research@probare.formal>
-Subject: [PATCH] Drivers: hv: harden VMBus shared-memory ring, balloon, KVP, and monitor bounds for Confidential VMs
+Subject: [PATCH] Drivers: hv: harden VMBus inbound ring, balloon, KVP, and monitor bounds for Confidential VMs
 
 Under Confidential VM threat models (AMD SEV-SNP / Intel TDX), the Hyper-V
 host (VTL0) resides outside the guest TCB and can concurrently mutate
 shared VMBus ring buffer headers or send malformed VMBus control packets:
 
-1. drivers/hv/ring_buffer.c (hv_ringbuffer_write):
-   Track the outbound write index in a guest-private shadow field or
-   read write_index/read_index once via READ_ONCE() and validate that
-   next_write_location < ring_datasize and that the copy range fits
-   within the ring buffer before invoking hv_copyto_ringbuffer(), avoiding
-   a triple-fetch TOCTOU race on outring_info->ring_buffer->write_index.
-
-2. drivers/hv/hv_balloon.c (balloon_down):
+1. drivers/hv/hv_balloon.c (balloon_down):
    Validate that req->range_count fits within the received VMBus packet
-   bounds before iterating over req->range_array[i].
+   buffer bounds before iterating over req->range_array[i] and calling
+   free_balloon_pages().
+
+2. drivers/hv/ring_buffer.c (hv_pkt_iter_avail):
+   Validate that the host-controlled inbound write_loc read from shared
+   memory is strictly less than rbi->ring_datasize.
 
 3. drivers/hv/hv_kvp.c (hv_kvp_init):
    Clamp recv_channel->max_pkt_size to HV_HYP_PAGE_SIZE * 3 to match the
@@ -26,32 +24,30 @@ shared VMBus ring buffer headers or send malformed VMBus control packets:
 
 Signed-off-by: Charles <security-research@probare.formal>
 ---
- drivers/hv/channel_mgmt.c |  4 ++--
- drivers/hv/hv_balloon.c   |  9 ++++++++-
+ drivers/hv/channel_mgmt.c |  2 +-
+ drivers/hv/hv_balloon.c   | 10 ++++++++++
  drivers/hv/hv_kvp.c       |  2 +-
- drivers/hv/ring_buffer.c  | 20 +++++++++++++++++---
- 4 files changed, 28 insertions(+), 7 deletions(-)
+ drivers/hv/ring_buffer.c  |  3 +++
+ 4 files changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/hv/channel_mgmt.c b/drivers/hv/channel_mgmt.c
 index 1a2b3c4d5e6f..7f8e9d0c1b2a 100644
 --- a/drivers/hv/channel_mgmt.c
 +++ b/drivers/hv/channel_mgmt.c
-@@ -972,8 +972,8 @@ static void vmbus_setup_channel_state(struct vmbus_channel *channel,
+@@ -974,7 +974,7 @@ static void vmbus_setup_channel_state(struct vmbus_channel *channel,
  
  	memcpy(&channel->offermsg, offer,
  	       sizeof(struct vmbus_channel_offer_channel));
 -	channel->monitor_grp = (u8)offer->monitorid / 32;
--	channel->monitor_bit = (u8)offer->monitorid % 32;
 +	channel->monitor_grp = ((u8)offer->monitorid / 32) & 0x3;
-+	channel->monitor_bit = (u8)offer->monitorid % 32;
+ 	channel->monitor_bit = (u8)offer->monitorid % 32;
  	channel->device_id = hv_get_dev_type(channel);
  }
- 
 diff --git a/drivers/hv/hv_balloon.c b/drivers/hv/hv_balloon.c
 index 2b3c4d5e6f7a..8a9b0c1d2e3f 100644
 --- a/drivers/hv/hv_balloon.c
 +++ b/drivers/hv/hv_balloon.c
-@@ -1344,10 +1344,17 @@ static void balloon_down(struct hv_dynmem_device *dm,
+@@ -1338,10 +1338,20 @@ static void balloon_down(struct hv_dynmem_device *dm,
  {
  	union dm_mem_page_range *range_array = req->range_array;
  	int range_count = req->range_count;
@@ -62,7 +58,9 @@ index 2b3c4d5e6f7a..8a9b0c1d2e3f 100644
  	int i;
  	unsigned int prev_pages_ballooned = dm->num_pages_ballooned;
  
-+	if (range_count < 0 || (size_t)range_count > max_ranges) {
++	if (range_count < 0 || (size_t)range_count > max_ranges ||
++	    req->hdr.size < offsetof(struct dm_unballoon_request, range_array) +
++			    (size_t)range_count * sizeof(union dm_mem_page_range)) {
 +		pr_err("Invalid unballoon range_count %d\n", range_count);
 +		return;
 +	}
@@ -87,52 +85,14 @@ diff --git a/drivers/hv/ring_buffer.c b/drivers/hv/ring_buffer.c
 index 4d5e6f7a8b9c..0c1d2e3f4a5b 100644
 --- a/drivers/hv/ring_buffer.c
 +++ b/drivers/hv/ring_buffer.c
-@@ -286,6 +286,8 @@ int hv_ringbuffer_write(struct vmbus_channel *channel,
- 	u32 bytes_avail_towrite;
- 	u32 totalbytes_towrite = sizeof(u64);
- 	u32 next_write_location;
-+	u32 read_location;
-+	u32 ring_datasize;
- 	u32 old_write;
- 	u64 prev_indices;
- 	unsigned long flags;
-@@ -297,7 +299,18 @@ int hv_ringbuffer_write(struct vmbus_channel *channel,
- 
- 	spin_lock_irqsave(&outring_info->ring_lock, flags);
- 
--	bytes_avail_towrite = hv_get_bytes_to_write(outring_info);
-+	ring_datasize = outring_info->ring_datasize;
-+	next_write_location = READ_ONCE(outring_info->ring_buffer->write_index);
-+	read_location = READ_ONCE(outring_info->ring_buffer->read_index);
-+	if (unlikely(next_write_location >= ring_datasize ||
-+		     read_location >= ring_datasize)) {
-+		spin_unlock_irqrestore(&outring_info->ring_lock, flags);
-+		return -EINVAL;
-+	}
-+	bytes_avail_towrite = next_write_location >= read_location ?
-+			      ring_datasize - (next_write_location - read_location) :
-+			      read_location - next_write_location;
- 
- 	/*
- 	 * If there is only room for the packet, assume it is full.
-@@ -317,8 +330,6 @@ int hv_ringbuffer_write(struct vmbus_channel *channel,
- 
- 	channel->out_full_flag = false;
- 
--	/* Write to the ring buffer */
--	next_write_location = hv_get_next_write_location(outring_info);
--
- 	old_write = next_write_location;
- 
- 	for (i = 0; i < kv_count; i++) {
-@@ -334,7 +345,7 @@ int hv_ringbuffer_write(struct vmbus_channel *channel,
- 	 * ring buffer.  Once this request ID is allocated, the completion
- 	 * path could find the data and free it.
+@@ -451,6 +451,9 @@ static u32 hv_pkt_iter_avail(const struct hv_ring_buffer_info *rbi)
+ 	 * stale data.
  	 */
--	prev_indices = hv_get_ring_bufferindices(outring_info);
-+	prev_indices = ((u64)old_write) << 32;
+ 	write_loc = virt_load_acquire(&rbi->ring_buffer->write_index);
++	if (unlikely(write_loc >= rbi->ring_datasize))
++		return 0;
  
- 	next_write_location = hv_copyto_ringbuffer(outring_info,
- 					     next_write_location,
+ 	if (write_loc >= priv_read_loc)
+ 		return write_loc - priv_read_loc;
 -- 
 2.47.0

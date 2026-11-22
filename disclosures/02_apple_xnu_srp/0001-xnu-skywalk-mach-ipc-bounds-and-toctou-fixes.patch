@@ -1,27 +1,27 @@
 From: Charles <security-research@probare.formal>
-Subject: [PATCH] skywalk, ipc_kmsg: fix wrapped RX ring OOB, packet buflet TOCTOU, and trailer size underflow
+Subject: [PATCH] skywalk, ipc_kmsg: fix wrapped RX ring kr_rxprologue heap overflow, ARM64e PAC OOL port OOB, and packet buflet TOCTOU
 
 1. bsd/skywalk/channel/channel_ring.c (_KR_RXRING_VALIDATE):
    Check (_rh) >= _n in the wrapped-ring branch (_kt < _kh) so user-space
-   cannot commit ring->ring_head >= ckr_num_slots into kring->ckr_rhead.
+   cannot pass head >= ckr_num_slots into kr_rxprologue(), where
+   while (slot_idx != head) loops forever and overflows
+   kring->ckr_scratch[nfree++] on the kernel heap.
 
-2. bsd/skywalk/channel/channel_ring.c (kr_tx_packet_internalize):
+2. osfmk/ipc/ipc_kmsg.c (ipc_kmsg_sign_descriptors, ipc_kmsg_strip_descriptors):
+   Index array[j].port and ports[j] using inner loop index j instead of
+   outer descriptor index i when signing/stripping MACH_MSG_OOL_PORTS_DESCRIPTOR
+   port arrays under ARM64e PAC (__has_feature(ptrauth_calls)).
+
+3. bsd/skywalk/channel/channel_ring.c (kr_tx_packet_internalize):
    Read and validate bcnt from the already-internalized kpkt->pkt_bufs_cnt
-   (and kpkt->pkt_bufs_max) after _PKT_INTERNALIZE() with a compiler barrier,
-   eliminating the double-fetch TOCTOU race on user-mapped upkt->pkt_bufs_cnt.
-
-3. osfmk/ipc/ipc_kmsg.c (ipc_kmsg_put_to_user):
-   Fix inverted unsigned subtraction when clamping trailer size
-   (dctx.dctx_trailer_size -= usize - recv_bufs->recv_msg_size, clamped to 0).
-
-4. osfmk/ipc/ipc_kmsg.c (ipc_kmsg_sign_descriptors):
-   Index array[idx] instead of array[i] when recording descriptor types.
+   after _PKT_INTERNALIZE() with a compiler barrier, eliminating the
+   double-fetch TOCTOU race on user-mapped upkt->pkt_bufs_cnt.
 
 Signed-off-by: Charles <security-research@probare.formal>
 ---
  bsd/skywalk/channel/channel_ring.c | 11 +++++++----
- osfmk/ipc/ipc_kmsg.c               | 10 +++++++---
- 2 files changed, 14 insertions(+), 7 deletions(-)
+ osfmk/ipc/ipc_kmsg.c               |  4 ++--
+ 2 files changed, 9 insertions(+), 6 deletions(-)
 
 diff --git a/bsd/skywalk/channel/channel_ring.c b/bsd/skywalk/channel/channel_ring.c
 index 112233445566..665544332211 100644
@@ -61,18 +61,23 @@ diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
 index 223344556677..776655443322 100644
 --- a/osfmk/ipc/ipc_kmsg.c
 +++ b/osfmk/ipc/ipc_kmsg.c
-@@ -4808,7 +4808,11 @@ ipc_kmsg_put_to_user(
- 		 * At the very least, avoid smashing their stack
- 		 */
- 		if (usize > recv_bufs->recv_msg_size) {
--			dctx.dctx_trailer_size -= recv_bufs->recv_msg_size - usize;
-+			mach_msg_size_t excess = usize - recv_bufs->recv_msg_size;
-+			if (dctx.dctx_trailer_size >= excess)
-+				dctx.dctx_trailer_size -= excess;
-+			else
-+				dctx.dctx_trailer_size = 0;
- 			usize = recv_bufs->recv_msg_size;
- 		}
+@@ -594,7 +594,7 @@ ipc_kmsg_sign_descriptors(
+ 			mach_port_array_t    array = dsc->kext_address;
  
+ 			for (mach_msg_size_t j = 0; j < dsc->count; j++) {
+-				array[i].port = ports[i];
++				array[j].port = ports[j];
+ 			}
+ 			dsc->address = array;
+ 			break;
+@@ -671,7 +671,7 @@ ipc_kmsg_strip_descriptors(
+ 			mach_port_array_t    array = dsc->address;
+ 
+ 			for (mach_msg_size_t j = 0; j < dsc->count; j++) {
+-				ports[i] = array[i].port;
++				ports[j] = array[j].port;
+ 			}
+ 			dsc->kext_address = array;
+ 			break;
 -- 
 2.47.0

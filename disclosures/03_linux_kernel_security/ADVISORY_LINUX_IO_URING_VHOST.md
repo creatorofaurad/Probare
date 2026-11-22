@@ -50,7 +50,9 @@ However, `io_clone_buffers()` (`IORING_REGISTER_CLONE_BUFFERS`, `io_uring/rsrc.c
                         dst_node->buf = src_node->buf;
 ```
 
-### 3. Exploitation / UAF Sequence
+### 3. Exploitation / UAF Sequence & Privilege Boundary (`CAP_SYS_ADMIN` -> Physical Page R/W / Kernel Lockdown Bypass)
+> **Scope Note**: The in-tree caller of `io_buffer_register_bvec()` is `ublk_drv` zero-copy (`UBLK_F_SUPPORT_ZERO_COPY`, which requires `CAP_SYS_ADMIN` per `include/uapi/linux/ublk_cmd.h:226-229`). Therefore, this is reported directly to `security@kernel.org` as a **mainline Linux Kernel Page-Level Use-After-Free (`CWE-416`) / Kernel Lockdown & Physical Page R/W primitive** (not as an unprivileged `kernelCTF` LTS submission).
+
 1. While an `IO_REGBUF_F_KBUF` buffer is active in `src_ctx->buf_table` (`imu->refs == 1`), user space invokes `io_uring_register(dst_fd, IORING_REGISTER_CLONE_BUFFERS, ...)` from `src_ctx` to `dst_ctx`.
 2. `io_clone_buffers()` increments `imu->refs` from `1 -> 2` and installs `dst_node->buf = imu` into `dst_ctx->buf_table`.
 3. When the in-flight kernel request completes and calls `io_buffer_unregister()` on `src_ctx`, `src_ctx`'s slot is cleared and `refcount_dec_and_test(&imu->refs)` decrements `imu->refs` from `2 -> 1` (returning `false`).
