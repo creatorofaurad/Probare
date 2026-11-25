@@ -28,7 +28,8 @@ pub fn parity(v: u64) -> bool {
 
 /// ADD flags: result = a + b at `width` bits (normative Intel SDM boolean formulas).
 pub fn add_flags(a: u64, b: u64, width: u32) -> Flags {
-    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let width = width.clamp(1, 64);
+    let mask = u64::MAX >> (64 - width);
     let a = a & mask;
     let b = b & mask;
     let (r, carry) = a.overflowing_add(b);
@@ -48,7 +49,8 @@ pub fn add_flags(a: u64, b: u64, width: u32) -> Flags {
 
 /// SUB flags: result = a - b at `width` bits (normative Intel SDM boolean formulas).
 pub fn sub_flags(a: u64, b: u64, width: u32) -> Flags {
-    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let width = width.clamp(1, 64);
+    let mask = u64::MAX >> (64 - width);
     let a = a & mask;
     let b = b & mask;
     let (r, borrow) = a.overflowing_sub(b);
@@ -67,7 +69,8 @@ pub fn sub_flags(a: u64, b: u64, width: u32) -> Flags {
 
 /// Logic ops (AND/OR/XOR/TEST): CF = OF = 0, AF cleared/undefined, SF/ZF/PF from result.
 pub fn logic_flags(r: u64, width: u32) -> Flags {
-    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let width = width.clamp(1, 64);
+    let mask = u64::MAX >> (64 - width);
     let r = r & mask;
     Flags {
         cf: false,
@@ -81,7 +84,8 @@ pub fn logic_flags(r: u64, width: u32) -> Flags {
 
 /// SHL flags: CF = last bit shifted out; OF defined for count == 1.
 pub fn shl_flags(a: u64, count: u32, width: u32) -> Flags {
-    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let width = width.clamp(1, 64);
+    let mask = u64::MAX >> (64 - width);
     let a = a & mask;
     let r = (a.wrapping_shl(count)) & mask;
     let cf = if count == 0 {
@@ -108,7 +112,8 @@ pub fn shl_flags(a: u64, count: u32, width: u32) -> Flags {
 
 /// SHR flags: CF = last bit shifted out; OF = original MSB for count == 1.
 pub fn shr_flags(a: u64, count: u32, width: u32) -> Flags {
-    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let width = width.clamp(1, 64);
+    let mask = u64::MAX >> (64 - width);
     let a = a & mask;
     let r = (a.wrapping_shr(count)) & mask;
     let cf = if count == 0 {

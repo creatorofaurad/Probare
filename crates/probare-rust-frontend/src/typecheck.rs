@@ -1240,18 +1240,49 @@ impl<'a> TypeChecker<'a> {
             E::Index { base, index } => {
                 let bt = self.infer_expr(base);
                 let it = self.infer_expr(index);
-                self.record_unify(&it, &Ty::Prim(PrimTy::Usize), e.span);
+                let resolved_it = self.resolve(&it);
+                let is_range = matches!(&resolved_it, Ty::Adt { def, .. } if *def == STD_RANGE_DEF);
+                if let Ty::Adt { def, args } = &resolved_it {
+                    if *def == STD_RANGE_DEF {
+                        if let Some(arg0) = args.first() {
+                            self.record_unify(arg0, &Ty::Prim(PrimTy::Usize), e.span);
+                        }
+                    }
+                } else {
+                    self.record_unify(&it, &Ty::Prim(PrimTy::Usize), e.span);
+                }
                 let resolved_bt = self.resolve(&bt);
-                match resolved_bt {
-                    Ty::Array { elem, .. } | Ty::Slice(elem) => *elem,
-                    Ty::Ref { inner, .. } => match self.resolve(&inner) {
-                        Ty::Array { elem, .. } | Ty::Slice(elem) => *elem,
-                        _ => self.fresh(),
-                    },
+                let inner_bt = match &resolved_bt {
+                    Ty::Ref { inner, .. } => self.resolve(inner),
+                    other => other.clone(),
+                };
+                match inner_bt {
+                    Ty::Array { elem, .. } | Ty::Slice(elem) => {
+                        if is_range {
+                            Ty::Slice(elem)
+                        } else {
+                            *elem
+                        }
+                    }
+                    Ty::Prim(PrimTy::Str) => Ty::Prim(PrimTy::Str),
+                    Ty::Adt { def, .. } if def == STD_STRING_DEF => Ty::Prim(PrimTy::Str),
+                    Ty::Adt { def, ref args } if def == STD_VEC_DEF => {
+                        let elem = args.first().cloned().unwrap_or_else(|| self.fresh());
+                        if is_range {
+                            Ty::Slice(Box::new(elem))
+                        } else {
+                            elem
+                        }
+                    }
+                    Ty::Adt { .. } => self.fresh(),
                     _ => {
                         let elem = self.fresh();
                         self.record_unify(&bt, &Ty::Slice(Box::new(elem.clone())), e.span);
-                        elem
+                        if is_range {
+                            Ty::Slice(Box::new(elem))
+                        } else {
+                            elem
+                        }
                     }
                 }
             }

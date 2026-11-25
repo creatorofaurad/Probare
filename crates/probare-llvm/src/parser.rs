@@ -1113,6 +1113,8 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         || callee.starts_with("llvm.masked.store")
         || callee.starts_with("llvm.fma.")
         || callee.starts_with("llvm.fmuladd.")
+        || callee.starts_with("llvm.fshl.i")
+        || callee.starts_with("llvm.fshr.i")
     {
         return Ok(Inst::Call {
             ret_ty,

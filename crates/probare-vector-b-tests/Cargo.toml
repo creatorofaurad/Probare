@@ -17,6 +17,7 @@ probare-isa = { path = "../probare-isa" }
 probare-codegen = { path = "../probare-codegen" }
 probare-refine = { path = "../probare-refine" }
 probare-kernel = { path = "../probare-kernel" }
+probare-llvm = { path = "../probare-llvm" }
 probare-evidence = { path = "../probare-evidence" }
 probare-verify = { path = "../probare-verify" }
 

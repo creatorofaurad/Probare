@@ -3148,6 +3148,9 @@ impl Parser {
                 span: start.to(self.span()),
             }));
         }
+        if self.at(&TokenKind::Pound) && *self.peek_at(1) != TokenKind::Not {
+            let _attrs = self.parse_attrs(false);
+        }
         if self.at_kw(Kw::Let) {
             self.bump();
             let pat = self.parse_pat()?;
@@ -3625,7 +3628,7 @@ impl Parser {
         loop {
             let start = e.span;
             match self.peek() {
-                TokenKind::LParen => {
+                TokenKind::LParen if !expr_is_block_like(&e.kind) => {
                     self.bump();
                     let mut args = Vec::new();
                     while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
@@ -3644,7 +3647,7 @@ impl Parser {
                         span: start.to(self.span()),
                     };
                 }
-                TokenKind::LBracket => {
+                TokenKind::LBracket if !expr_is_block_like(&e.kind) => {
                     self.bump();
                     let index = self.parse_expr(0)?;
                     self.expect(&TokenKind::RBracket)?;
@@ -3875,7 +3878,28 @@ impl Parser {
                 None
             };
             self.expect(&TokenKind::FatArrow)?;
-            let body = self.parse_expr(0)?;
+            let starts_block = matches!(
+                self.peek(),
+                TokenKind::LBrace
+                    | TokenKind::Kw(Kw::If | Kw::Match | Kw::Loop | Kw::While | Kw::For)
+                    | TokenKind::Lifetime(_)
+            ) || matches!(
+                (self.peek(), self.peek_at(1)),
+                (
+                    TokenKind::Kw(Kw::Unsafe | Kw::Async | Kw::Const),
+                    TokenKind::LBrace
+                )
+            );
+            let body = if starts_block {
+                let p = self.parse_prefix()?;
+                if matches!(self.peek(), TokenKind::Dot | TokenKind::Question) {
+                    self.parse_postfix(p)?
+                } else {
+                    p
+                }
+            } else {
+                self.parse_expr(0)?
+            };
             let block_like = expr_is_block_like(&body.kind);
             let span = astart.to(body.span);
             arms.push(MatchArm {

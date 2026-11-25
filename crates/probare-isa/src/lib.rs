@@ -88,7 +88,7 @@ pub fn eval_alu(op: AluOp, a: u64, b: u64, width: u32) -> u64 {
     } else if width == 0 {
         0
     } else {
-        (1u64 << width) - 1
+        u64::MAX >> (64 - width)
     };
     let a_m = a & mask;
     let b_m = b & mask;
@@ -130,6 +130,8 @@ pub fn eval_alu(op: AluOp, a: u64, b: u64, width: u32) -> u64 {
         AluOp::Sar => {
             if width >= 64 {
                 ((a_m as i64).wrapping_shr(b_m as u32)) as u64
+            } else if width == 0 {
+                0
             } else {
                 let shift = 64 - width;
                 let signed = ((a_m << shift) as i64) >> shift;
@@ -143,7 +145,11 @@ pub fn eval_alu(op: AluOp, a: u64, b: u64, width: u32) -> u64 {
                 0
             } else {
                 let c = (b_m as u32) % width;
-                ((a_m << c) | (a_m >> (width - c))) & mask
+                if c == 0 {
+                    a_m
+                } else {
+                    ((a_m << c) | (a_m >> (width - c))) & mask
+                }
             }
         }
         AluOp::Ror => {
@@ -153,7 +159,11 @@ pub fn eval_alu(op: AluOp, a: u64, b: u64, width: u32) -> u64 {
                 0
             } else {
                 let c = (b_m as u32) % width;
-                ((a_m >> c) | (a_m << (width - c))) & mask
+                if c == 0 {
+                    a_m
+                } else {
+                    ((a_m >> c) | (a_m << (width - c))) & mask
+                }
             }
         }
         AluOp::Min => a_m.min(b_m),

@@ -322,16 +322,20 @@ pub fn extract_text_section(elf: &[u8]) -> Option<&[u8]> {
     if elf.len() < 120 || &elf[0..4] != b"\x7fELF" {
         return None;
     }
-    let phoff = u64::from_le_bytes(elf[32..40].try_into().ok()?) as usize;
-    if phoff + 56 > elf.len() {
+    let phoff = usize::try_from(u64::from_le_bytes(elf[32..40].try_into().ok()?)).ok()?;
+    let ph_end = phoff.checked_add(56)?;
+    if ph_end > elf.len() {
         return None;
     }
-    let p_offset = u64::from_le_bytes(elf[phoff + 8..phoff + 16].try_into().ok()?) as usize;
-    let p_filesz = u64::from_le_bytes(elf[phoff + 32..phoff + 40].try_into().ok()?) as usize;
-    if p_offset + p_filesz > elf.len() {
+    let p_offset =
+        usize::try_from(u64::from_le_bytes(elf[phoff + 8..phoff + 16].try_into().ok()?)).ok()?;
+    let p_filesz =
+        usize::try_from(u64::from_le_bytes(elf[phoff + 32..phoff + 40].try_into().ok()?)).ok()?;
+    let text_end = p_offset.checked_add(p_filesz)?;
+    if text_end > elf.len() {
         return None;
     }
-    Some(&elf[p_offset..p_offset + p_filesz])
+    Some(&elf[p_offset..text_end])
 }
 
 /// Emits runnable System V AMD64 ABI GNU x86-64 assembly (`rdi, rsi, rdx, rcx -> rax`)

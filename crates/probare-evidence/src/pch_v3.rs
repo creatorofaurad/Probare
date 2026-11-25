@@ -127,9 +127,9 @@ pub fn verify_signed_header(
     bytes: &[u8],
     verifying_key_bytes: &[u8; 32],
 ) -> Result<PchV3Header, String> {
-    if bytes.len() < PCH_V3_HEADER_LEN {
+    if bytes.len() != PCH_V3_HEADER_LEN {
         return Err(format!(
-            "truncated .pch v3 header: {} < {PCH_V3_HEADER_LEN}",
+            "invalid .pch v3 header length: {} != {PCH_V3_HEADER_LEN}",
             bytes.len()
         ));
     }
@@ -140,7 +140,15 @@ pub fn verify_signed_header(
     let sig = Signature::from_bytes(&sig_arr);
     vk.verify(&bytes[..PCH_V3_SIGNED_LEN], &sig)
         .map_err(|e| format!("Ed25519 .pch v3 signature invalid: {e}"))?;
-    parse_header(bytes).ok_or_else(|| "failed to parse verified .pch v3 header".into())
+    let hdr = parse_header(bytes)
+        .ok_or_else(|| "failed to parse verified .pch v3 header".to_string())?;
+    if hdr.version != u32::from(PCH_VERSION_3) {
+        return Err(format!(
+            "invalid .pch v3 version field: {} != {PCH_VERSION_3}",
+            hdr.version
+        ));
+    }
+    Ok(hdr)
 }
 
 #[cfg(test)]

@@ -2329,6 +2329,40 @@ fn lower_body(
                         continue;
                     }
 
+                    // Bit-exact LLVM funnel-shift intrinsics (`@llvm.fshl.i*`, `@llvm.fshr.i*`),
+                    // emitted by rustc/clang for `rotate_left`/`rotate_right` (e.g. SHA-256).
+                    if (callee.starts_with("llvm.fshl.i") || callee.starts_with("llvm.fshr.i"))
+                        && args.len() == 3
+                    {
+                        if let Some(res) = result {
+                            let w = int_width(&args[0].1)?;
+                            let a = operand_to_term(&args[0].0, w, &ssa)?;
+                            let b = operand_to_term(&args[1].0, w, &ssa)?;
+                            let c = operand_to_term(&args[2].0, w, &ssa)?;
+                            let rem = Term::BVURem(
+                                Box::new(c),
+                                Box::new(Term::bv_lit(u128::from(w), w)),
+                            );
+                            let shift_wide = Term::ZeroExtend(w, Box::new(rem));
+                            let wide = Term::BVConcat(Box::new(a), Box::new(b));
+                            let out = if callee.starts_with("llvm.fshl.i") {
+                                Term::Extract(
+                                    2 * w - 1,
+                                    w,
+                                    Box::new(Term::BVShl(Box::new(wide), Box::new(shift_wide))),
+                                )
+                            } else {
+                                Term::Extract(
+                                    w - 1,
+                                    0,
+                                    Box::new(Term::BVLshr(Box::new(wide), Box::new(shift_wide))),
+                                )
+                            };
+                            ssa.insert(res.clone(), Val::Bv(out));
+                            continue;
+                        }
+                    }
+
                     // Pointer backing-size contract (`__probare_ptr_size(p, min_bytes)`).
                     if callee.ends_with("ptr_size") && args.len() >= 2 {
                         let pval = operand_to_ptrval(&args[0].0, &ssa, &mem.global_objs)?;

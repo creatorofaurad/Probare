@@ -18,8 +18,10 @@ fn canonicalize_clause(mut lits: Vec<i32>) -> Option<Clause> {
     lits.dedup();
     // Tautology check: contains both +v and -v.
     for &lit in &lits {
-        if lits.binary_search(&(-lit)).is_ok() {
-            return None;
+        if let Some(neg) = lit.checked_neg() {
+            if lits.binary_search(&neg).is_ok() {
+                return None;
+            }
         }
     }
     Some(lits)
@@ -39,6 +41,9 @@ pub fn parse_dimacs_cnf(cnf: &str) -> Result<Vec<Clause>, String> {
             let lit: i32 = tok
                 .parse()
                 .map_err(|_| format!("invalid DIMACS literal '{tok}'"))?;
+            if lit == i32::MIN {
+                return Err("invalid DIMACS literal i32::MIN (negation overflow)".into());
+            }
             if lit == 0 {
                 if let Some(c) = canonicalize_clause(std::mem::take(&mut current)) {
                     clauses.push(c);
@@ -58,13 +63,15 @@ pub fn parse_dimacs_cnf(cnf: &str) -> Result<Vec<Clause>, String> {
 /// negating every literal in `candidate` and running Boolean Constraint Propagation (BCP)
 /// must derive an empty-clause conflict.
 fn is_rup(db: &[Clause], candidate: &[i32]) -> bool {
-    let mut assign: BTreeMap<i32, bool> = BTreeMap::new();
+    let mut assign: BTreeMap<u32, bool> = BTreeMap::new();
     let mut trail: Vec<i32> = Vec::new();
 
     // Assume negation of every literal in `candidate`.
     for &lit in candidate {
-        let neg = -lit;
-        let var = neg.abs();
+        let Some(neg) = lit.checked_neg() else {
+            return false;
+        };
+        let var = neg.unsigned_abs();
         let val = neg > 0;
         if let Some(&existing) = assign.get(&var) {
             if existing != val {
@@ -85,7 +92,7 @@ fn is_rup(db: &[Clause], candidate: &[i32]) -> bool {
             let mut unassigned_count = 0usize;
 
             for &lit in clause {
-                let var = lit.abs();
+                let var = lit.unsigned_abs();
                 match assign.get(&var) {
                     Some(&val) => {
                         if val == (lit > 0) {
@@ -109,7 +116,7 @@ fn is_rup(db: &[Clause], candidate: &[i32]) -> bool {
             }
             if unassigned_count == 1 {
                 if let Some(unit) = unassigned_lit {
-                    let var = unit.abs();
+                    let var = unit.unsigned_abs();
                     let val = unit > 0;
                     if let Some(&existing) = assign.get(&var) {
                         if existing != val {
@@ -137,7 +144,9 @@ fn is_rat(db: &[Clause], candidate: &[i32]) -> bool {
     let Some(&pivot) = candidate.first() else {
         return is_rup(db, candidate);
     };
-    let neg_pivot = -pivot;
+    let Some(neg_pivot) = pivot.checked_neg() else {
+        return false;
+    };
     for clause in db {
         if clause.binary_search(&neg_pivot).is_ok() {
             // Form resolvent: candidate U (clause \ {-pivot}).
@@ -192,8 +201,8 @@ pub fn verify_drat_cnf(cnf_dimacs: &str, drat_proof: &str) -> CheckResult {
 
         for tok in iter {
             let lit: i32 = match tok.parse() {
-                Ok(v) => v,
-                Err(_) => {
+                Ok(v) if v != i32::MIN => v,
+                _ => {
                     return CheckResult::Invalid {
                         why: format!("DRAT line {}: invalid literal '{tok}'", line_idx + 1),
                     };
@@ -284,10 +293,19 @@ fn parse_alethe_clause(cl_inner: &str) -> Result<BTreeSet<String>, String> {
                 return Err("unbalanced parenthesis inside Alethe clause".into());
             }
             lits.insert(cl_inner[start..i].trim().to_string());
+        } else if bytes[i] == b')' {
+            return Err("unexpected closing parenthesis inside Alethe clause".into());
         } else {
             let start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' {
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'('
+                && bytes[i] != b')'
+            {
                 i += 1;
+            }
+            if i == start {
+                return Err("malformed token inside Alethe clause".into());
             }
             lits.insert(cl_inner[start..i].to_string());
         }
@@ -334,6 +352,26 @@ fn is_valid_binary_resolution(
     false
 }
 
+/// Checks that `line` is a single balanced top-level S-expression `(...)`.
+fn is_single_balanced_sexpr(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth < 0 || (depth == 0 && idx + 1 != bytes.len()) {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
 /// Mathematically verifies an Alethe propositional resolution proof certificate.
 ///
 /// Supported commands:
@@ -350,6 +388,11 @@ pub fn verify_alethe_resolution(cert: &str) -> CheckResult {
         let line = raw.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
+        }
+        if !is_single_balanced_sexpr(line) {
+            return CheckResult::Invalid {
+                why: format!("Alethe line {}: unbalanced or multi-command S-expression", line_idx + 1),
+            };
         }
         if let Some(rest) = line.strip_prefix("(assume ").and_then(|s| s.strip_suffix(')')) {
             let mut parts = rest.splitn(2, char::is_whitespace);

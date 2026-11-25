@@ -1144,7 +1144,14 @@ impl<'src> Lexer<'src> {
             && self.peek2() != Some(b'.')
             && !matches!(self.peek2(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'));
         let is_exp = base == 10 && matches!(self.peek(), Some(b'e' | b'E'));
-        if is_float_dot || is_exp {
+        let is_float_suffix = base == 10
+            && (self.src_str[self.pos..].starts_with("f32")
+                || self.src_str[self.pos..].starts_with("f64"))
+            && !matches!(
+                self.src_str.as_bytes().get(self.pos + 3),
+                Some(b) if b.is_ascii_alphanumeric() || *b == b'_'
+            );
+        if is_float_dot || is_exp || is_float_suffix {
             return self.lex_float_tail(start);
         }
         let suffix = self.lex_int_suffix(start);

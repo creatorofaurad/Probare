@@ -1785,6 +1785,38 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                             }
                         }
                     }
+                    if (callee.starts_with("llvm.fshl.i") || callee.starts_with("llvm.fshr.i"))
+                        && args.len() == 3
+                    {
+                        if let Some(res) = result {
+                            let w = int_width_opt(&args[0].1).unwrap_or(32);
+                            let a = operand_to_term_fuzz(&args[0].0, w, &func.name, &mut ssa, &mut mem);
+                            let b = operand_to_term_fuzz(&args[1].0, w, &func.name, &mut ssa, &mut mem);
+                            let c = operand_to_term_fuzz(&args[2].0, w, &func.name, &mut ssa, &mut mem);
+                            let rem = Term::BVURem(
+                                Box::new(c),
+                                Box::new(Term::bv_lit(u128::from(w), w)),
+                            );
+                            let shift_wide = Term::ZeroExtend(w, Box::new(rem));
+                            let wide = Term::BVConcat(Box::new(a), Box::new(b));
+                            let out = if callee.starts_with("llvm.fshl.i") {
+                                Term::Extract(
+                                    2 * w - 1,
+                                    w,
+                                    Box::new(Term::BVShl(Box::new(wide), Box::new(shift_wide))),
+                                )
+                            } else {
+                                Term::Extract(
+                                    w - 1,
+                                    0,
+                                    Box::new(Term::BVLshr(Box::new(wide), Box::new(shift_wide))),
+                                )
+                            };
+                            let bound = mem.bind_bv_def(res, out, w);
+                            ssa.insert(res.clone(), Val::Bv(bound, w));
+                            continue;
+                        }
+                    }
                     if callee == "llvm.trap" || callee == "llvm.ubsantrap" {
                         let dbg_key = format!("call:{callee}");
                         let dbg_id = func.inst_dbg.get(&(bname.clone(), dbg_key)).copied();
