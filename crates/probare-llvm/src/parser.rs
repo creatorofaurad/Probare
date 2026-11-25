@@ -110,12 +110,16 @@ fn tokenize(line: &str) -> Vec<String> {
             }
             out.push(s);
         } else {
-            // Generic identifier / keyword.
+            // Generic identifier / keyword (always advance >= 1 char to guarantee termination).
             let mut s = String::new();
             while i < n
                 && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], '.' | '_' | '$' | '-'))
             {
                 s.push(bytes[i]);
+                i += 1;
+            }
+            if s.is_empty() {
+                s.push(c);
                 i += 1;
             }
             out.push(s);
