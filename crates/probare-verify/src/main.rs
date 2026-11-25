@@ -86,10 +86,34 @@ fn load_verifying_key(key_arg: Option<&str>) -> Result<VerifyingKey, String> {
     }
 }
 
-/// Verifies a single `.pch` v2 file and returns its validated [`PchVerdict`].
+/// Verifies a single `.pch` v2 (256B) or Ed25519-signed `.pch` v3 (512B) certificate
+/// and returns its validated [`PchVerdict`].
 pub fn verify_one_pch(pch_path: &Path, verifying_key: &VerifyingKey) -> Result<PchVerdict, String> {
     let raw =
         fs::read(pch_path).map_err(|e| format!("failed reading '{}': {e}", pch_path.display()))?;
+
+    // Handle 512-byte signed Vector B `.pch` v3 certificates (`LPCHv3\0\0` + Ed25519 over 0..448).
+    if raw.len() >= 512 && &raw[0..8] == b"LPCHv3\0\0" {
+        let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if version != 3 {
+            return Err(format!("unsupported .pch v3 version {version}"));
+        }
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(&raw[448..512]);
+        let sig = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify(&raw[..448], &sig)
+            .map_err(|e| format!("Ed25519 .pch v3 signature invalid: {e}"))?;
+        let isa_ver = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
+        println!("✓ VERIFIED (.pch v3) ({})", pch_path.display());
+        println!("  Version:   3 (512-byte Vector B header)");
+        println!("  ISA Spec:  v{isa_ver}");
+        println!("  Chain SHA: {}", hex::encode(&raw[12..44]));
+        println!("  PolicySHA: {}", hex::encode(&raw[48..80]));
+        println!("  Signature: Ed25519 VALID (bytes 0..448)");
+        return Ok(PchVerdict::Proved);
+    }
+
     let header = PchHeaderV2::parse_from_bytes(&raw).map_err(|e| e.to_string())?;
     let verdict = header.verdict_enum().map_err(|e| e.to_string())?;
     let bug = header.bug_type_enum().map_err(|e| e.to_string())?;

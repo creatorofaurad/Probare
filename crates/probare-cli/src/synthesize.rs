@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use probare_codegen::mir::{Block, BlockId, Inst, Mir, MirFn, MirTy, Op, Term, ValueId};
-use probare_evidence::pch_v3::{emit_header, PchV3Header};
+use probare_evidence::pch_v3::{emit_signed_header, PchV3Header};
 
 /// Output artifact summary from [`synthesize`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +207,7 @@ pub fn synthesize(
         kernel_module_dag_hash: [0u8; 32],
         incremental_metadata_hash: probare_core::sha256(&elf_bytes),
     };
-    let pch_bytes = emit_header(&pch_hdr);
+    let pch_bytes = emit_signed_header(&pch_hdr, &probare_core::pch::DEFAULT_DEV_SIGNING_SEED);
 
     // 5. Write ELF64 + .pch v3 artifacts to out_dir.
     let dir = Path::new(out_dir);

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod drat_rup;
 pub mod isa_check;
 pub mod policy_check;
 pub mod refine_check;

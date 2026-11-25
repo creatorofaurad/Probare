@@ -1,6 +1,13 @@
 //! Proof-Carrying Hardware (`.pch`) v3 512-byte header emission, parsing, and v2 -> v3 upgrade.
 
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use probare_core::pch::{PchHeaderV3, PCH_VERSION_3};
+
+/// Byte offset of the 64-byte Ed25519 signature inside a 512-byte `.pch` v3 header (`448..512`).
+pub const PCH_V3_SIGNATURE_OFFSET: usize = 448;
+
+/// Byte length of the Ed25519-signed prefix covering all `.pch` v3 fields (`0..448`).
+pub const PCH_V3_SIGNED_LEN: usize = 448;
 
 /// Canonical 512-byte `.pch` v3 header fields for Vector B evidence sealing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +109,38 @@ pub fn to_core_v3(h: &PchV3Header) -> PchHeaderV3 {
         isa_semantics_version: h.isa_semantics_version,
         ..PchHeaderV3::default()
     }
+}
+
+/// Emits a 512-byte `.pch` v3 header cryptographically sealed with an Ed25519 signature
+/// over all header fields (`bytes[0..448]`) written into `bytes[448..512]`.
+pub fn emit_signed_header(h: &PchV3Header, signing_seed: &[u8; 32]) -> Vec<u8> {
+    let mut b = emit_header(h);
+    let sk = SigningKey::from_bytes(signing_seed);
+    let sig = sk.sign(&b[..PCH_V3_SIGNED_LEN]).to_bytes();
+    b[PCH_V3_SIGNATURE_OFFSET..PCH_V3_HEADER_LEN].copy_from_slice(&sig);
+    b
+}
+
+/// Verifies the Ed25519 signature over `bytes[0..448]` of a 512-byte signed `.pch` v3 header
+/// and returns the authenticated [`PchV3Header`].
+pub fn verify_signed_header(
+    bytes: &[u8],
+    verifying_key_bytes: &[u8; 32],
+) -> Result<PchV3Header, String> {
+    if bytes.len() < PCH_V3_HEADER_LEN {
+        return Err(format!(
+            "truncated .pch v3 header: {} < {PCH_V3_HEADER_LEN}",
+            bytes.len()
+        ));
+    }
+    let vk = VerifyingKey::from_bytes(verifying_key_bytes)
+        .map_err(|e| format!("invalid Ed25519 verifying key: {e}"))?;
+    let mut sig_arr = [0u8; 64];
+    sig_arr.copy_from_slice(&bytes[PCH_V3_SIGNATURE_OFFSET..PCH_V3_HEADER_LEN]);
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(&bytes[..PCH_V3_SIGNED_LEN], &sig)
+        .map_err(|e| format!("Ed25519 .pch v3 signature invalid: {e}"))?;
+    parse_header(bytes).ok_or_else(|| "failed to parse verified .pch v3 header".into())
 }
 
 #[cfg(test)]
