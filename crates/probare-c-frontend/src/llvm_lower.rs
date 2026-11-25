@@ -1230,20 +1230,9 @@ impl FnLowerer<'_> {
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), LowerError> {
         if self.cur_terminated() {
-            // Allow labels/cases/defaults to start a fresh reachable block even after a terminator.
+            // Allow labels/cases/defaults or compounds containing them to start fresh reachable blocks.
             match stmt {
-                Stmt::Label { .. } | Stmt::Case { .. } | Stmt::Default { .. } => {}
-                Stmt::Compound { items, .. } => {
-                    for it in items {
-                        if let BlockItem::Stmt(
-                            s @ (Stmt::Label { .. } | Stmt::Case { .. } | Stmt::Default { .. }),
-                        ) = it
-                        {
-                            self.lower_stmt(s)?;
-                        }
-                    }
-                    return Ok(());
-                }
+                Stmt::Label { .. } | Stmt::Case { .. } | Stmt::Default { .. } | Stmt::Compound { .. } => {}
                 _ => return Ok(()),
             }
         }
