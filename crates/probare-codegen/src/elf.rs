@@ -333,3 +333,120 @@ pub fn extract_text_section(elf: &[u8]) -> Option<&[u8]> {
     }
     Some(&elf[p_offset..p_offset + p_filesz])
 }
+
+/// Emits runnable System V AMD64 ABI GNU x86-64 assembly (`rdi, rsi, rdx, rcx -> rax`)
+/// for a single-block MIR function so it can be assembled with `as`/`gcc` and executed
+/// natively on physical x86-64 hardware against `gcc -O2`.
+pub fn emit_sysv_x86_64_asm(f: &crate::mir::MirFn) -> Option<String> {
+    use crate::mir::{Op, Term, ValueId};
+    if f.blocks.len() != 1 || f.params.len() > 4 {
+        return None;
+    }
+    let abi_regs = ["%rdi", "%rsi", "%rdx", "%rcx"];
+    let mut asm = format!(
+        ".text\n.globl {name}\n.type {name}, @function\n{name}:\n",
+        name = f.name
+    );
+    // Assign each SSA ValueId a dedicated 8-byte stack slot relative to %rsp (red-zone safe up to 128B or sub rsp).
+    let mut slot: std::collections::HashMap<ValueId, i32> = std::collections::HashMap::new();
+    let mut next_slot = 0i32;
+    for (pid, _) in &f.params {
+        next_slot += 8;
+        slot.insert(*pid, -next_slot);
+    }
+    for inst in &f.blocks[0].insts {
+        next_slot += 8;
+        slot.insert(inst.dest, -next_slot);
+    }
+    let frame_size = ((next_slot + 15) / 16) * 16;
+    asm.push_str("  pushq %rbp\n  movq %rsp, %rbp\n");
+    if frame_size > 0 {
+        asm.push_str(&format!("  subq ${frame_size}, %rsp\n"));
+    }
+    for (idx, (pid, _)) in f.params.iter().enumerate() {
+        let off = slot[pid];
+        asm.push_str(&format!("  movq {}, {off}(%rbp)\n", abi_regs[idx]));
+    }
+    for inst in &f.blocks[0].insts {
+        let dst_off = slot[&inst.dest];
+        match &inst.op {
+            Op::Const { value } => {
+                let v = *value as i64;
+                asm.push_str(&format!("  movabsq ${v}, %rax\n  movq %rax, {dst_off}(%rbp)\n"));
+            }
+            Op::Copy(v) => {
+                let s = slot.get(v)?;
+                asm.push_str(&format!("  movq {s}(%rbp), %rax\n  movq %rax, {dst_off}(%rbp)\n"));
+            }
+            Op::Add(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  addq {sb}(%rbp), %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Sub(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  subq {sb}(%rbp), %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Mul(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  imulq {sb}(%rbp), %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::And(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  andq {sb}(%rbp), %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Or(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  orq {sb}(%rbp), %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Xor(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  xorq {sb}(%rbp), %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Shl(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  movq {sb}(%rbp), %rcx\n  shlq %cl, %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Shr(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  movq {sb}(%rbp), %rcx\n  shrq %cl, %rax\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Div(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  xorq %rdx, %rdx\n  divq {sb}(%rbp)\n  movq %rax, {dst_off}(%rbp)\n"
+                ));
+            }
+            Op::Rem(a, b) => {
+                let (sa, sb) = (slot.get(a)?, slot.get(b)?);
+                asm.push_str(&format!(
+                    "  movq {sa}(%rbp), %rax\n  xorq %rdx, %rdx\n  divq {sb}(%rbp)\n  movq %rdx, {dst_off}(%rbp)\n"
+                ));
+            }
+            _ => return None,
+        }
+    }
+    if let Term::Ret(Some(rv)) = f.blocks[0].term {
+        let off = slot.get(&rv)?;
+        asm.push_str(&format!("  movq {off}(%rbp), %rax\n"));
+    } else {
+        asm.push_str("  xorq %rax, %rax\n");
+    }
+    asm.push_str("  leave\n  ret\n.section .note.GNU-stack,\"\",@progbits\n");
+    Some(asm)
+}

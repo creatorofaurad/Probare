@@ -224,6 +224,134 @@ pub fn encode_smt(f: &MirFn) -> String {
     s
 }
 
+/// Encodes a single-block MIR function into bit-exact `QF_ABV` SMT-LIB2 declarations and
+/// assertions under `prefix`, binding parameters to `param_syms` and threading memory from
+/// `mem_init`. Returns `Some((smt_assertions, ret_expr, final_mem_sym))` when every op in
+/// the function is bit-exact in `QF_ABV`.
+pub fn encode_smt_bitexact(
+    f: &MirFn,
+    module_fns: &[MirFn],
+    prefix: &str,
+    param_syms: &[String],
+) -> Option<(String, String, String)> {
+    encode_smt_bitexact_with_mem(f, module_fns, prefix, param_syms, "mem_init")
+}
+
+fn encode_smt_bitexact_with_mem(
+    f: &MirFn,
+    module_fns: &[MirFn],
+    prefix: &str,
+    param_syms: &[String],
+    init_mem: &str,
+) -> Option<(String, String, String)> {
+    if f.blocks.len() != 1 {
+        return None;
+    }
+    let mut s = String::new();
+    let mut widths: HashMap<ValueId, u32> = HashMap::new();
+    for ((pid, pty), psym) in f.params.iter().zip(param_syms.iter()) {
+        let w = pty.bits().max(1);
+        widths.insert(*pid, w);
+        s.push_str(&format!(
+            "(define-fun {prefix}_v{} () (_ BitVec {w}) {psym})\n",
+            pid.0
+        ));
+    }
+
+    let mut cur_mem = init_mem.to_string();
+    let mut mem_step = 0usize;
+    let b = &f.blocks[0];
+
+    for (idx, inst) in b.insts.iter().enumerate() {
+        let w = inst.ty.bits().max(1);
+        widths.insert(inst.dest, w);
+        let d = inst.dest.0;
+        let sym = |v: ValueId| format!("{prefix}_v{}", v.0);
+        let expr = match &inst.op {
+            Op::Const { value } => {
+                let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                let v = (*value as u64) & mask;
+                format!("(_ bv{v} {w})")
+            }
+            Op::Copy(v) => sym(*v),
+            Op::Add(a, rhs) => format!("(bvadd {} {})", sym(*a), sym(*rhs)),
+            Op::Sub(a, rhs) => format!("(bvsub {} {})", sym(*a), sym(*rhs)),
+            Op::Mul(a, rhs) => format!("(bvmul {} {})", sym(*a), sym(*rhs)),
+            Op::Div(a, rhs) => format!("(bvudiv {} {})", sym(*a), sym(*rhs)),
+            Op::Rem(a, rhs) => format!("(bvurem {} {})", sym(*a), sym(*rhs)),
+            Op::And(a, rhs) => format!("(bvand {} {})", sym(*a), sym(*rhs)),
+            Op::Or(a, rhs) => format!("(bvor {} {})", sym(*a), sym(*rhs)),
+            Op::Xor(a, rhs) => format!("(bvxor {} {})", sym(*a), sym(*rhs)),
+            Op::Shl(a, rhs) => format!("(bvshl {} {})", sym(*a), sym(*rhs)),
+            Op::Shr(a, rhs) => format!("(bvlshr {} {})", sym(*a), sym(*rhs)),
+            Op::GEP { base, offset } => format!("(bvadd {} {})", sym(*base), sym(*offset)),
+            Op::Load { addr } => format!("(select {cur_mem} {})", sym(*addr)),
+            Op::Store { addr, val } => {
+                mem_step += 1;
+                let next_mem = format!("{prefix}_mem_{mem_step}");
+                s.push_str(&format!(
+                    "(define-fun {next_mem} () (Array (_ BitVec 64) (_ BitVec 64)) (store {cur_mem} {} {}))\n",
+                    sym(*addr),
+                    sym(*val)
+                ));
+                cur_mem = next_mem;
+                sym(*val)
+            }
+            Op::Select { c, t, f } => {
+                let cw = widths.get(c).copied().unwrap_or(w);
+                format!(
+                    "(ite (distinct {} (_ bv0 {cw})) {} {})",
+                    sym(*c),
+                    sym(*t),
+                    sym(*f)
+                )
+            }
+            Op::Cmp { pred, a, b } => {
+                let cmp = match pred.as_str() {
+                    "eq" => format!("(= {} {})", sym(*a), sym(*b)),
+                    "ne" => format!("(distinct {} {})", sym(*a), sym(*b)),
+                    "slt" | "lt" => format!("(bvslt {} {})", sym(*a), sym(*b)),
+                    "sle" | "le" => format!("(bvsle {} {})", sym(*a), sym(*b)),
+                    "sgt" | "gt" => format!("(bvsgt {} {})", sym(*a), sym(*b)),
+                    "sge" | "ge" => format!("(bvsge {} {})", sym(*a), sym(*b)),
+                    "ult" => format!("(bvult {} {})", sym(*a), sym(*b)),
+                    _ => return None,
+                };
+                format!("(ite {cmp} (_ bv1 {w}) (_ bv0 {w}))")
+            }
+            Op::Call { name, args } => {
+                let callee = module_fns.iter().find(|cf| cf.name == *name)?;
+                if callee.name == f.name || callee.params.len() != args.len() {
+                    return None;
+                }
+                let call_args: Vec<String> = args.iter().map(|a| sym(*a)).collect();
+                let sub_prefix = format!("{prefix}_call{idx}");
+                let (sub_smt, sub_ret, sub_mem) = encode_smt_bitexact_with_mem(
+                    callee,
+                    module_fns,
+                    &sub_prefix,
+                    &call_args,
+                    &cur_mem,
+                )?;
+                s.push_str(&sub_smt);
+                cur_mem = sub_mem;
+                sub_ret
+            }
+            _ => return None,
+        };
+        s.push_str(&format!(
+            "(define-fun {prefix}_v{d} () (_ BitVec {w}) {expr})\n"
+        ));
+    }
+
+    let ret_expr = match b.term {
+        Term::Ret(Some(v)) => format!("{prefix}_v{}", v.0),
+        Term::Ret(None) => "(_ bv0 64)".to_string(),
+        _ => return None,
+    };
+    Some((s, ret_expr, cur_mem))
+}
+
 /// Use-def map: SSA value -> defining operation.
 pub fn use_def(f: &MirFn) -> HashMap<ValueId, Op> {
     let mut m = HashMap::new();

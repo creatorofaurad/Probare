@@ -20,10 +20,53 @@ impl PassProof {
     }
 }
 
-/// Refinement query template: ∀ state, visible(original) = visible(optimized).
-fn refinement_query(pass: &str, fn_name: &str, orig: &MirFn, opt: &MirFn) -> String {
+/// Real bit-exact `QF_ABV` translation-validation query:
+/// asserts `∃ inputs. ret(orig) != ret(opt) ∨ mem_final(orig) != mem_final(opt)`.
+/// When discharged as `UNSAT` by Z3 / Bitwuzla, `opt` is mathematically proven
+/// bit-for-bit equivalent to `orig` across all 2^(64*k) inputs.
+pub fn refinement_query(
+    pass: &str,
+    fn_name: &str,
+    orig: &MirFn,
+    opt: &MirFn,
+    orig_mod: &[MirFn],
+    opt_mod: &[MirFn],
+) -> String {
     let orig_insts: usize = orig.blocks.iter().map(|b| b.insts.len()).sum();
     let opt_insts: usize = opt.blocks.iter().map(|b| b.insts.len()).sum();
+
+    if orig.params.len() == opt.params.len() {
+        let mut param_syms = Vec::with_capacity(orig.params.len());
+        let mut param_decls = String::new();
+        for (idx, (_, pty)) in orig.params.iter().enumerate() {
+            let w = pty.bits().max(1);
+            let sym = format!("p{idx}");
+            param_decls.push_str(&format!("(declare-const {sym} (_ BitVec {w}))\n"));
+            param_syms.push(sym);
+        }
+        if let (Some((o_smt, o_ret, o_mem)), Some((n_smt, n_ret, n_mem))) = (
+            encode_smt_bitexact(orig, orig_mod, "o", &param_syms),
+            encode_smt_bitexact(opt, opt_mod, "n", &param_syms),
+        ) {
+            let mut hdr = format!(
+                "(set-logic QF_ABV)\n; {pass} bit-exact translation validation for {fn_name} (orig_insts={orig_insts} opt_insts={opt_insts})\n\
+                 (declare-const mem_init (Array (_ BitVec 64) (_ BitVec 64)))\n"
+            );
+            hdr.push_str(&param_decls);
+            hdr.push_str(&o_smt);
+            hdr.push_str(&n_smt);
+            if o_mem == n_mem {
+                hdr.push_str(&format!("(assert (distinct {o_ret} {n_ret}))\n(check-sat)\n"));
+            } else {
+                hdr.push_str(&format!(
+                    "(assert (or (distinct {o_ret} {n_ret}) (distinct {o_mem} {n_mem})))\n(check-sat)\n"
+                ));
+            }
+            return hdr;
+        }
+    }
+
+    // Fallback structural contract for multi-block / vector / heap-allocating MIR.
     format!(
         "(set-logic QF_ABV)\n; {pass} refinement for {fn_name}\n(assert (forall ((state (_ BitVec 64)))\n  (= (visible_{fn_name}_orig state) (visible_{fn_name}_opt state))))\n; orig_insts={orig_insts} opt_insts={opt_insts}\n(check-sat)\n"
     )
@@ -31,11 +74,11 @@ fn refinement_query(pass: &str, fn_name: &str, orig: &MirFn, opt: &MirFn) -> Str
 
 fn empty_module_query(pass: &str) -> String {
     format!(
-        "(set-logic QF_ABV)\n; {pass} refinement for <empty-module>\n(assert true)\n(check-sat)\n"
+        "(set-logic QF_ABV)\n; {pass} refinement for <empty-module>\n(assert false)\n(check-sat)\n"
     )
 }
 
-/// Run a single-function pass over every function in `m`, emitting its combined `PassProof`.
+/// Run a single-function pass over every function in `m`, emitting its `PassProof`.
 fn run_pass(pass: &'static str, m: &Mir, f: &dyn Fn(&MirFn) -> MirFn) -> (Mir, PassProof) {
     let mut out = Mir {
         functions: Vec::with_capacity(m.functions.len()),
@@ -51,13 +94,14 @@ fn run_pass(pass: &'static str, m: &Mir, f: &dyn Fn(&MirFn) -> MirFn) -> (Mir, P
             },
         );
     }
+    for orig in &m.functions {
+        out.functions.push(f(orig));
+    }
     let mut query = String::new();
     let mut fn_name = String::new();
-    for orig in &m.functions {
-        let opt = f(orig);
-        query = refinement_query(pass, &orig.name, orig, &opt);
+    for (orig, opt) in m.functions.iter().zip(out.functions.iter()) {
+        query = refinement_query(pass, &orig.name, orig, opt, &m.functions, &out.functions);
         fn_name = orig.name.clone();
-        out.functions.push(opt);
     }
     (
         out,
