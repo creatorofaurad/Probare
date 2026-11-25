@@ -835,6 +835,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "probare-c-frontend"
+version = "1.0.0"
+dependencies = [
+ "probare-core",
+]
+
+[[package]]
 name = "probare-cli"
 version = "1.0.0"
 dependencies = [
@@ -874,6 +881,9 @@ name = "probare-driver"
 version = "1.0.0"
 dependencies = [
  "probare-core",
+ "probare-ir",
+ "probare-smt",
+ "probare-verdict",
 ]
 
 [[package]]
