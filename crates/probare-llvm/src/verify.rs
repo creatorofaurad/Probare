@@ -505,6 +505,33 @@ fn verify_lowered(
     }
 }
 
+/// Counts extra CFG merge fan-in edges (`sum(max(0, in_degree - 1))`), i.e. acyclic
+/// diamond complexity, so functions with exponential path fanout route to linear-space
+/// $\Theta(|V|+|E|)$ Tseitin lowering before hitting CWE-770 OOM.
+pub(crate) fn count_cfg_merge_blocks(func: &crate::ir::Function) -> usize {
+    let mut indeg: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(func.blocks.len());
+    for b in &func.blocks {
+        if let Some(last) = b.insts.last() {
+            match last {
+                crate::ir::Inst::BrCond {
+                    true_label,
+                    false_label,
+                    ..
+                } => {
+                    *indeg.entry(true_label.as_str()).or_insert(0) += 1;
+                    *indeg.entry(false_label.as_str()).or_insert(0) += 1;
+                }
+                crate::ir::Inst::BrUncond { dest } => {
+                    *indeg.entry(dest.as_str()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    indeg.values().map(|&d| d.saturating_sub(1)).sum()
+}
+
 /// Default unwind bound (playbook T7, D8).
 pub const DEFAULT_UNWIND_BOUND: u64 = 8;
 
@@ -680,7 +707,9 @@ pub fn verify_module_with_options(
             }
         };
 
-        if unrolled.blocks.len() >= crate::summary::SUMMARY_BLOCK_THRESHOLD {
+        if unrolled.blocks.len() >= crate::summary::SUMMARY_BLOCK_THRESHOLD
+            || count_cfg_merge_blocks(&unrolled) >= 4
+        {
             let mut fr = match crate::block_lower::lower_function_blocks(&unrolled, &module) {
                 Ok(bcfg) => {
                     let tdefs: Vec<probare_ir::Formula> = bcfg
@@ -690,11 +719,33 @@ pub fn verify_module_with_options(
                         .collect();
                     let mut obs = Vec::new();
                     for lb in bcfg.blocks {
+                        let blk_name = lb.name;
+                        let blk_has_unwind = lb.has_unwind;
+                        let blk_exit_pc = lb.exit_pc;
                         for mut ob in lb.obligations {
                             let mut full_hyps = tdefs.clone();
                             full_hyps.extend(ob.hypotheses);
                             ob.hypotheses = full_hyps;
                             obs.push(ob);
+                        }
+                        if blk_has_unwind {
+                            let mut full_hyps = tdefs.clone();
+                            if blk_exit_pc != probare_ir::Formula::True {
+                                full_hyps.push(blk_exit_pc);
+                            }
+                            obs.push(Obligation {
+                                label: crate::labels::obligation_label(
+                                    &func.name,
+                                    &blk_name,
+                                    "unwind",
+                                    "Unwind",
+                                ),
+                                kind: "Unwind".to_string(),
+                                hypotheses: full_hyps,
+                                goal: probare_ir::Formula::False,
+                                dbg_id: None,
+                                source_line: None,
+                            });
                         }
                     }
                     let lf = LoweredFunction {

@@ -56,6 +56,16 @@ pub enum TseitinDef {
         /// Defining bit-vector term (referencing only earlier variables).
         rhs: Term,
     },
+    /// General-sort (e.g. `Array(BV64, BV8)`) term equality `var == rhs` preventing
+    /// $\Theta(2^D)$ `Term::Ite` memory-array tree blowup across CFG diamonds.
+    TermDef {
+        /// Tseitin term variable name.
+        var: String,
+        /// Sort of `var`.
+        sort: Sort,
+        /// Defining term (referencing only earlier Tseitin variables).
+        rhs: Term,
+    },
 }
 
 impl TseitinDef {
@@ -67,6 +77,9 @@ impl TseitinDef {
             }
             TseitinDef::BvDef { var, width, rhs } => {
                 Formula::eq(Term::var(var.clone(), Sort::BitVec(*width)), rhs.clone())
+            }
+            TseitinDef::TermDef { var, sort, rhs } => {
+                Formula::eq(Term::var(var.clone(), sort.clone()), rhs.clone())
             }
         }
     }
@@ -260,6 +273,26 @@ impl FuzzMemCtx {
         self.tseitin_formulas.push(def.to_formula());
         self.tseitin_defs.push(def);
         Term::var(var, Sort::BitVec(width))
+    }
+
+    fn bind_term_def(&mut self, prefix: &str, rhs: Term, sort: Sort) -> Term {
+        if matches!(
+            rhs,
+            Term::Var(_, _) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) | Term::BoolLit(_)
+        ) {
+            return rhs;
+        }
+        let id = self.next_tseitin_id;
+        self.next_tseitin_id += 1;
+        let var = format!("__tterm.{}.{id}", Self::sanitize_ident(prefix));
+        let def = TseitinDef::TermDef {
+            var: var.clone(),
+            sort: sort.clone(),
+            rhs,
+        };
+        self.tseitin_formulas.push(def.to_formula());
+        self.tseitin_defs.push(def);
+        Term::var(var, sort)
     }
 
     fn snapshot_hypotheses(&self, active_pc: &Formula) -> Vec<Formula> {
@@ -1057,7 +1090,20 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                     .unwrap_or_else(|| mem.initial_mem.clone());
                 alloc_joined = Some(match alloc_joined {
                     None => pred_m.alloc_state.clone(),
-                    Some(rest) => AllocatorState::join(&ec, &pred_m.alloc_state, &rest),
+                    Some(rest) if pred_m.alloc_state == rest => rest,
+                    Some(rest) => {
+                        let mut j = AllocatorState::join(&ec, &pred_m.alloc_state, &rest);
+                        j.top_addr =
+                            mem.bind_bv_def(&format!("alloc_top_{block_index}"), j.top_addr, 64);
+                        j.top_size =
+                            mem.bind_bv_def(&format!("alloc_tsz_{block_index}"), j.top_size, 32);
+                        j.freelist_head = mem.bind_bv_def(
+                            &format!("alloc_flh_{block_index}"),
+                            j.freelist_head,
+                            64,
+                        );
+                        j
+                    }
                 });
                 mem_term = Some(match mem_term {
                     None => pred_m.mem,
@@ -1065,7 +1111,16 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                         if pred_m.mem == rest {
                             rest
                         } else {
-                            Term::Ite(Box::new(ec.clone()), Box::new(pred_m.mem), Box::new(rest))
+                            let ite = Term::Ite(
+                                Box::new(ec.clone()),
+                                Box::new(pred_m.mem),
+                                Box::new(rest),
+                            );
+                            mem.bind_term_def(
+                                &format!("mem_join_{block_index}"),
+                                ite,
+                                Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+                            )
                         }
                     }
                 });
@@ -1075,10 +1130,15 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                         if pred_m.written == rest {
                             rest
                         } else {
-                            Term::Ite(
+                            let ite = Term::Ite(
                                 Box::new(ec.clone()),
                                 Box::new(pred_m.written),
                                 Box::new(rest),
+                            );
+                            mem.bind_term_def(
+                                &format!("wr_join_{block_index}"),
+                                ite,
+                                Sort::array(Sort::BitVec(64), Sort::BitVec(1)),
                             )
                         }
                     }
@@ -2089,6 +2149,16 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
         }
 
         if has_local_allocas || !tracked_objs.is_empty() {
+            cur_mem.mem = mem.bind_term_def(
+                &format!("mem_exit_{block_index}"),
+                cur_mem.mem,
+                Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+            );
+            cur_mem.written = mem.bind_term_def(
+                &format!("wr_exit_{block_index}"),
+                cur_mem.written,
+                Sort::array(Sort::BitVec(64), Sort::BitVec(1)),
+            );
             block_mem.insert(bname.clone(), cur_mem.clone());
         }
         let exit_pc = mem.snapshot_pc_formula(&active_pc);
@@ -2277,6 +2347,42 @@ declare void @ext_sink(i16)
         assert!(
             nodes < 2_500,
             "Tseitin linear-space bound violated: got {nodes} AST nodes on 32 diamonds"
+        );
+    }
+
+    /// Anti-OOM regression invariant: 24 sequential CFG diamonds storing to local `alloca`
+    /// variables MUST stay strictly linear under Tseitin memory-array binding (preventing
+    /// the 2^24 `Term::Ite` memory blowup on Clang -O0 kernel functions).
+    #[test]
+    fn test_24_diamond_alloca_cfg_linear_ast_bound() {
+        let mut ir = String::from(
+            "define i32 @deep_alloca_diamonds(i32 %x) {\nentry:\n  %acc = alloca i32, align 4\n  store i32 %x, ptr %acc, align 4\n  br label %d0\n",
+        );
+        for i in 0..24 {
+            let next_d = if i + 1 < 24 {
+                format!("d{}", i + 1)
+            } else {
+                "exit".to_string()
+            };
+            ir.push_str(&format!(
+                "d{i}:\n  %v{i} = load i32, ptr %acc, align 4\n  %c{i} = icmp eq i32 %v{i}, {i}\n  br i1 %c{i}, label %t{i}, label %f{i}\n\
+                 t{i}:\n  %tv{i} = add i32 %v{i}, 1\n  store i32 %tv{i}, ptr %acc, align 4\n  br label %j{i}\n\
+                 f{i}:\n  %fv{i} = xor i32 %v{i}, 3\n  store i32 %fv{i}, ptr %acc, align 4\n  br label %j{i}\n\
+                 j{i}:\n  br label %{next_d}\n"
+            ));
+        }
+        ir.push_str("exit:\n  %r = load i32, ptr %acc, align 4\n  ret i32 %r\n}\n");
+
+        let module = parse_module_lenient(&ir).unwrap();
+        let cfg = lower_function_blocks(&module.functions[0], &module).unwrap();
+        let total_nodes: usize = cfg
+            .tseitin_defs
+            .iter()
+            .map(|d| count_formula_nodes(&d.to_formula()))
+            .sum();
+        assert!(
+            total_nodes < 12_000,
+            "Tseitin alloca linear-space bound violated: got {total_nodes} AST nodes on 24 alloca diamonds"
         );
     }
 }

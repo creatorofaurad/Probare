@@ -432,7 +432,8 @@ pub fn compute_summaries(module: &Module) -> HashMap<String, FunctionSummary> {
         }
         let modifies: Vec<String> = mod_set.into_iter().collect();
 
-        let is_small = func.blocks.len() < SUMMARY_BLOCK_THRESHOLD;
+        let is_small = func.blocks.len() < SUMMARY_BLOCK_THRESHOLD
+            && crate::verify::count_cfg_merge_blocks(func) < 4;
         let is_exact_flag = if mutant!("M322", true, false) {
             true
         } else {

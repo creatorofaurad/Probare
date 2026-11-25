@@ -218,6 +218,7 @@ fn bytes_to_model(input: &[u8], cfg: &LoweredCfg) -> Model {
                     );
                 }
             }
+            TseitinDef::TermDef { .. } => {}
         }
     }
 
