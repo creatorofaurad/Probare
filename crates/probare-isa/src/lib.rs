@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod riscv;
+pub mod x86;
 
 pub use probare_core::{ArchState, IsaSemantics};
 
