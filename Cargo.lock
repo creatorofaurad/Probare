@@ -1113,6 +1113,7 @@ dependencies = [
  "flate2",
  "hex",
  "probare-core",
+ "probare-evidence",
  "sha2",
  "tar",
 ]

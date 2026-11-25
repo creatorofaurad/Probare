@@ -21,6 +21,13 @@ hex = "0.4"
 sha2 = "0.10"
 tar = "0.4"
 
+[dev-dependencies]
+probare-evidence = { path = "../probare-evidence" }
+
+[lib]
+name = "probare_verify"
+path = "src/lib.rs"
+
 [[bin]]
 name = "probare-verify"
 path = "src/main.rs"

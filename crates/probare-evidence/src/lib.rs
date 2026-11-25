@@ -4,6 +4,7 @@
 
 pub mod canonical_json;
 pub mod pch_bundle;
+pub mod pch_v3;
 pub mod sha256;
 pub mod signer;
 
