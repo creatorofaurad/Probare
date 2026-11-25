@@ -7,6 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+/// 5-solver Pantheon consensus engine (32-row decision table).
+pub mod pantheon;
+
+pub use pantheon::{
+    aggregate_pantheon, combine_pantheon, combine_pantheon_with_trace,
+    replay_outcomes_from_options, PantheonDecision, PantheonDecisionRow, PANTHEON_DECISION_ROWS,
+};
+
 use probare_core::mutant;
 
 /// What one solver said about the negated verification condition.

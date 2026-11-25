@@ -128,3 +128,75 @@ pub fn parse_answer(
         _ => SolverAnswer::Malformed,
     }
 }
+
+/// Parsed outcome of a Craig interpolation solver invocation (OpenSMT or MathSAT5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InterpolationAnswer {
+    /// The partitioned formula is UNSAT and the solver emitted an interpolant S-expression.
+    UnsatWithInterpolant(String),
+    /// The partitioned formula is UNSAT, but no interpolant S-expression followed.
+    UnsatNoInterpolant,
+    /// The partitioned formula is SAT (no Craig interpolant exists).
+    Sat,
+    /// Solver returned `unknown`.
+    Unknown,
+    /// Solver timed out.
+    Timeout,
+    /// Solver crashed or exited non-zero.
+    Crash,
+    /// Solver returned an `(error ...)` or unrecognized output.
+    Malformed,
+}
+
+/// Parses stdout/exit status from a Craig interpolation query (`OpenSMT` or `MathSAT5`).
+///
+/// Expects `unsat` on the first non-comment line followed by an S-expression interpolant
+/// (e.g. OpenSMT's `((<= 6 x))` or MathSAT5's `(<= 6 x)`).
+pub fn parse_interpolation_answer(
+    stdout: &str,
+    _stderr: &str,
+    exit_code: Option<i32>,
+    is_timeout: bool,
+) -> InterpolationAnswer {
+    if is_timeout {
+        return InterpolationAnswer::Timeout;
+    }
+    if exit_code != Some(0) {
+        return InterpolationAnswer::Crash;
+    }
+
+    let cleaned_lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(';'))
+        .collect();
+
+    if cleaned_lines.is_empty() {
+        return InterpolationAnswer::Malformed;
+    }
+
+    if cleaned_lines.iter().any(|l| l.starts_with("(error")) {
+        return InterpolationAnswer::Malformed;
+    }
+
+    let first_word = cleaned_lines[0].split_whitespace().next().unwrap_or("");
+    match first_word {
+        "unsat" => {
+            if cleaned_lines.len() == 1 {
+                InterpolationAnswer::UnsatNoInterpolant
+            } else {
+                let interp = cleaned_lines[1..].join("\n");
+                let trimmed = interp.trim();
+                if trimmed.is_empty() {
+                    InterpolationAnswer::UnsatNoInterpolant
+                } else {
+                    InterpolationAnswer::UnsatWithInterpolant(trimmed.to_string())
+                }
+            }
+        }
+        "sat" => InterpolationAnswer::Sat,
+        "unknown" => InterpolationAnswer::Unknown,
+        "timeout" => InterpolationAnswer::Timeout,
+        _ => InterpolationAnswer::Malformed,
+    }
+}

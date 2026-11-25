@@ -16,6 +16,11 @@ workspace = true
 [dependencies]
 probare-core = { path = "../probare-core" }
 
+[dev-dependencies]
+probare-ir = { path = "../probare-ir" }
+probare-smt = { path = "../probare-smt" }
+probare-verdict = { path = "../probare-verdict" }
+
 [features]
 default = []
 mutation = ["probare-core/mutation"]

@@ -257,7 +257,7 @@ fn collect_term_vars(term: &Term, vars: &mut BTreeMap<String, Sort>) {
 }
 
 /// Recursively collects free variable names and sorts from a Formula.
-fn collect_formula_vars(formula: &Formula, vars: &mut BTreeMap<String, Sort>) {
+pub(crate) fn collect_formula_vars(formula: &Formula, vars: &mut BTreeMap<String, Sort>) {
     match formula {
         Formula::True | Formula::False => {}
         Formula::Var(name) => {

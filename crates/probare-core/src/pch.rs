@@ -26,6 +26,9 @@ pub const PCH_MAGIC: [u8; 4] = *b"LPCH";
 /// Specification Version `2` (1-byte header field).
 pub const PCH_VERSION_2: u8 = 2;
 
+/// Specification Version `3` (1-byte header field, 512-byte extended header).
+pub const PCH_VERSION_3: u8 = 3;
+
 /// Default deterministic development Ed25519 32-byte private seed (matches `test_key.pub`).
 pub const DEFAULT_DEV_SIGNING_SEED: [u8; 32] = [
     0x42, 0x13, 0x37, 0x00, 0x5a, 0x69, 0x67, 0x5f, 0x50, 0x72, 0x6f, 0x62, 0x61, 0x72, 0x65, 0x5f,
@@ -115,6 +118,22 @@ pub enum PchBugType {
     DataRace = 12,
     /// Heap or slab allocator metadata corruption.
     HeapCorruption = 13,
+    /// Kernel page table entry/walk corruption (P5D/P4D/PUD/PMD/PTE).
+    PageTableCorruption = 14,
+    /// Kernel SLUB/SLAB freelist or object metadata corruption.
+    SlabCorruption = 15,
+    /// Kernel RCU grace period stall violation.
+    RcuStall = 16,
+    /// Non-shared IRQ handler reentrancy violation.
+    IrqReentry = 17,
+    /// Kernel `preempt_count()` underflow below zero.
+    PreemptCountUnderflow = 18,
+    /// Per-CPU variable accessed from wrong CPU or without preemption/IRQ protection.
+    PerCpuAccessViolation = 19,
+    /// Lock ordering inversion cycle (potential kernel deadlock).
+    LockOrderViolation = 20,
+    /// DMA buffer accessed without required `dma_sync_single_for_*` barrier.
+    DmaConsistencyViolation = 21,
 }
 
 impl PchBugType {
@@ -135,6 +154,14 @@ impl PchBugType {
             Self::RefcountUnderflow => "REFCOUNT_UNDERFLOW",
             Self::DataRace => "DATA_RACE",
             Self::HeapCorruption => "HEAP_CORRUPTION",
+            Self::PageTableCorruption => "PAGE_TABLE_CORRUPTION",
+            Self::SlabCorruption => "SLAB_CORRUPTION",
+            Self::RcuStall => "RCU_STALL",
+            Self::IrqReentry => "IRQ_REENTRY",
+            Self::PreemptCountUnderflow => "PREEMPT_COUNT_UNDERFLOW",
+            Self::PerCpuAccessViolation => "PER_CPU_ACCESS_VIOLATION",
+            Self::LockOrderViolation => "LOCK_ORDER_VIOLATION",
+            Self::DmaConsistencyViolation => "DMA_CONSISTENCY_VIOLATION",
         }
     }
 
@@ -143,6 +170,34 @@ impl PchBugType {
         let up = label.trim().to_ascii_uppercase();
         if up.is_empty() || up == "NONE" {
             return Self::None;
+        }
+        if up.contains("PAGE_TABLE") || up.contains("PAGETABLE") || up.contains("PAGE-TABLE") {
+            return Self::PageTableCorruption;
+        }
+        if up.contains("SLAB_CORRUPT") || up.contains("SLABCORRUPT") || up.contains("SLAB-CORRUPT")
+        {
+            return Self::SlabCorruption;
+        }
+        if up.contains("RCU_STALL") || up.contains("RCUSTALL") || up.contains("RCU-STALL") {
+            return Self::RcuStall;
+        }
+        if up.contains("IRQ_REENTRY") || up.contains("IRQREENTRY") || up.contains("IRQ-REENTRY") {
+            return Self::IrqReentry;
+        }
+        if up.contains("PREEMPT") && up.contains("UNDERFLOW") {
+            return Self::PreemptCountUnderflow;
+        }
+        if up.contains("PER_CPU") || up.contains("PERCPU") || up.contains("PER-CPU") {
+            return Self::PerCpuAccessViolation;
+        }
+        if up.contains("LOCK_ORDER") || up.contains("LOCKORDER") || up.contains("DEADLOCK") {
+            return Self::LockOrderViolation;
+        }
+        if up.contains("DMA_CONSISTENCY")
+            || up.contains("DMACONSISTENCY")
+            || up.contains("DMA-CONSISTENCY")
+        {
+            return Self::DmaConsistencyViolation;
         }
         if up.contains("REFCOUNTUNDERFLOW")
             || up.contains("REFCOUNT_UNDERFLOW")
@@ -228,6 +283,14 @@ impl PchBugType {
             11 => Ok(Self::RefcountUnderflow),
             12 => Ok(Self::DataRace),
             13 => Ok(Self::HeapCorruption),
+            14 => Ok(Self::PageTableCorruption),
+            15 => Ok(Self::SlabCorruption),
+            16 => Ok(Self::RcuStall),
+            17 => Ok(Self::IrqReentry),
+            18 => Ok(Self::PreemptCountUnderflow),
+            19 => Ok(Self::PerCpuAccessViolation),
+            20 => Ok(Self::LockOrderViolation),
+            21 => Ok(Self::DmaConsistencyViolation),
             other => Err(PchError::InvalidBugType(other)),
         }
     }
@@ -335,6 +398,10 @@ pub enum PchError {
     SignatureVerificationFailed,
     /// Input stream shorter than mandatory 256-byte header.
     PayloadTooShort,
+    /// Input stream shorter than mandatory 512-byte `.pch` v3 header.
+    PayloadTooShortV3,
+    /// Non-zero reserved bytes in the `.pch` v3 extension tail (`[456..512]`).
+    NonZeroV3Reserved,
     /// Malformed Ed25519 PEM or hex key string.
     InvalidKeyMaterial,
 }
@@ -352,6 +419,10 @@ impl fmt::Display for PchError {
                 write!(f, "Ed25519 signature verification failed")
             }
             Self::PayloadTooShort => write!(f, "stream shorter than 256-byte PCH v2 header"),
+            Self::PayloadTooShortV3 => write!(f, "stream shorter than 512-byte PCH v3 header"),
+            Self::NonZeroV3Reserved => {
+                write!(f, "non-zero reserved bytes in PCH v3 extension tail")
+            }
             Self::InvalidKeyMaterial => write!(f, "invalid Ed25519 PEM or 64-char hex key"),
         }
     }
@@ -646,6 +717,296 @@ pub mod offsets {
     pub const TOTAL_SIZE: usize = 256;
 }
 
+/// Canonical byte offsets for `.pch` v3 512-byte header extension (`256..512`).
+///
+/// Bytes `0..256` preserve the exact [`offsets`] layout of `.pch` v2 (with `version = 3`
+/// and Ed25519 signature over `bytes[0..192]`). Bytes `256..512` append Vector B
+/// refinement chain, ISA semantics, policy, kernel module DAG, incremental verification,
+/// and 5-solver Pantheon metadata:
+/// - `[256..288]` (32 B): `refinement_chain_sha256`
+/// - `[288..320]` (32 B): `isa_semantics_sha256`
+/// - `[320..352]` (32 B): `policy_toml_sha256`
+/// - `[352..384]` (32 B): `kernel_module_graph_sha256`
+/// - `[384..392]` (8 B) : `last_verified_commit` (`u64` LE)
+/// - `[392..396]` (4 B) : `functions_verified` (`u32` LE)
+/// - `[396..400]` (4 B) : `functions_total` (`u32` LE)
+/// - `[400..404]` (4 B) : `isa_semantics_version` (`u32` LE)
+/// - `[404..408]` (4 B) : `pantheon_solver_mask` (`u32` LE)
+/// - `[408..424]` (16 B): `solver3` (Bitwuzla ASCII slot)
+/// - `[424..440]` (16 B): `solver4` (OpenSMT / MathSAT5 interpolator ASCII slot)
+/// - `[440..456]` (16 B): `solver5` (Yices 2 ASCII slot)
+/// - `[456..512]` (56 B): `v3_reserved` (all zeros)
+pub mod offsets_v3 {
+    /// Start of v3 extension block (`256`).
+    pub const V3_START: usize = 256;
+    /// SHA-256 of composed refinement proof chain (`256..288`).
+    pub const REFINEMENT_CHAIN_SHA256: usize = 256;
+    /// SHA-256 of formal ISA semantics specification (`288..320`).
+    pub const ISA_SEMANTICS_SHA256: usize = 288;
+    /// SHA-256 of policy TOML (`320..352`).
+    pub const POLICY_TOML_SHA256: usize = 320;
+    /// SHA-256 of kernel module dependency DAG (`352..384`).
+    pub const KERNEL_MODULE_GRAPH_SHA256: usize = 352;
+    /// Incremental verification last verified commit (`u64` LE, `384..392`).
+    pub const LAST_VERIFIED_COMMIT: usize = 384;
+    /// Number of verified functions (`u32` LE, `392..396`).
+    pub const FUNCTIONS_VERIFIED: usize = 392;
+    /// Total number of target functions (`u32` LE, `396..400`).
+    pub const FUNCTIONS_TOTAL: usize = 396;
+    /// Formal ISA semantics specification version (`u32` LE, `400..404`).
+    pub const ISA_SEMANTICS_VERSION: usize = 400;
+    /// Bitmask recording Pantheon solver participation (`u32` LE, `404..408`).
+    pub const PANTHEON_SOLVER_MASK: usize = 404;
+    /// 16-byte null-padded solver 3 ASCII identifier (`408..424`).
+    pub const SOLVER3: usize = 408;
+    /// 16-byte null-padded solver 4 ASCII identifier (`424..440`).
+    pub const SOLVER4: usize = 424;
+    /// 16-byte null-padded solver 5 ASCII identifier (`440..456`).
+    pub const SOLVER5: usize = 440;
+    /// 56-byte zeroed v3 reserved tail (`456..512`).
+    pub const V3_RESERVED: usize = 456;
+    /// Total `.pch` v3 header size in bytes (`512`).
+    pub const TOTAL_SIZE: usize = 512;
+}
+
+/// The Exact 512-Byte Canonical `.pch` v3 Proof-Carrying Hardware Header.
+///
+/// Backward-compatible with [`PchHeaderV2`] across bytes `0..256` (preserving the
+/// exact Ed25519 signature span `0..192` and signature slot `192..256`), while
+/// adding Vector B refinement chain, ISA semantics, policy, kernel DAG, incremental
+/// verification, and 5-solver Pantheon slots in bytes `256..512`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PchHeaderV3 {
+    /// Leading 256-byte prefix (with `version = 3`).
+    pub v2_prefix: PchHeaderV2,
+    /// SHA-256 of the composed refinement proof chain (`[256..288]`).
+    pub refinement_chain_sha256: [u8; 32],
+    /// SHA-256 of the formal ISA semantics specification (`[288..320]`).
+    pub isa_semantics_sha256: [u8; 32],
+    /// SHA-256 of the policy TOML file (`[320..352]`).
+    pub policy_toml_sha256: [u8; 32],
+    /// SHA-256 of the kernel module dependency DAG (`[352..384]`).
+    pub kernel_module_graph_sha256: [u8; 32],
+    /// Incremental verification commit tag/hash prefix (`u64` LE, `[384..392]`).
+    pub last_verified_commit: u64,
+    /// Number of verified functions (`u32` LE, `[392..396]`).
+    pub functions_verified: u32,
+    /// Total target functions (`u32` LE, `[396..400]`).
+    pub functions_total: u32,
+    /// Formal ISA semantics specification version (`u32` LE, `[400..404]`).
+    pub isa_semantics_version: u32,
+    /// Bitmask of participating Pantheon solvers (`0b11111` for full 5-solver, `[404..408]`).
+    pub pantheon_solver_mask: u32,
+    /// Third Pantheon solver ASCII slot (`[408..424]`, e.g. `"bitwuzla-0.9.1"`).
+    pub solver3: [u8; 16],
+    /// Fourth Pantheon solver ASCII slot (`[424..440]`, e.g. `"opensmt-interp"` or `"mathsat-5.6.8"`).
+    pub solver4: [u8; 16],
+    /// Fifth Pantheon solver ASCII slot (`[440..456]`, e.g. `"yices-2.7.0"`).
+    pub solver5: [u8; 16],
+    /// Strictly zeroed v3 extension padding (`[456..512]`).
+    pub v3_reserved: [u8; 56],
+}
+
+impl Default for PchHeaderV3 {
+    fn default() -> Self {
+        let v2_prefix = PchHeaderV2 {
+            version: PCH_VERSION_3,
+            ..PchHeaderV2::default()
+        };
+        Self {
+            v2_prefix,
+            refinement_chain_sha256: [0u8; 32],
+            isa_semantics_sha256: [0u8; 32],
+            policy_toml_sha256: [0u8; 32],
+            kernel_module_graph_sha256: [0u8; 32],
+            last_verified_commit: 0,
+            functions_verified: 0,
+            functions_total: 0,
+            isa_semantics_version: 1,
+            pantheon_solver_mask: 0b1_1111,
+            solver3: encode_solver_slot("bitwuzla-0.9.1"),
+            solver4: encode_solver_slot("opensmt-interp"),
+            solver5: encode_solver_slot("yices-2.7.0"),
+            v3_reserved: [0u8; 56],
+        }
+    }
+}
+
+impl PchHeaderV3 {
+    /// Exact byte length of the serialized `.pch` v3 header (`512`).
+    pub const SIZE: usize = 512;
+    /// Byte length of the Ed25519-signed prefix (`0..192`, identical to v2).
+    pub const SIGNED_LEN: usize = PchHeaderV2::SIGNED_LEN;
+    /// Byte length of the v2-compatible prefix (`0..256`).
+    pub const V2_PREFIX_LEN: usize = PchHeaderV2::SIZE;
+
+    /// Upgrades a [`PchHeaderV2`] into a [`PchHeaderV3`] by bumping `version` to `3`
+    /// and zero-initializing v3 hash fields with default Pantheon slots.
+    pub fn from_v2(mut v2: PchHeaderV2) -> Self {
+        v2.version = PCH_VERSION_3;
+        Self {
+            v2_prefix: v2,
+            ..Self::default()
+        }
+    }
+
+    /// Parses a raw byte slice (`>= 512` bytes) into a validated [`PchHeaderV3`].
+    pub fn parse_from_bytes(bytes: &[u8]) -> Result<Self, PchError> {
+        if bytes.len() < Self::SIZE {
+            return Err(PchError::PayloadTooShortV3);
+        }
+
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&bytes[offsets::MAGIC..offsets::VERSION]);
+        if magic != PCH_MAGIC {
+            return Err(PchError::InvalidMagic(magic));
+        }
+
+        let version = bytes[offsets::VERSION];
+        if version != PCH_VERSION_3 {
+            return Err(PchError::UnsupportedVersion(version));
+        }
+
+        // Reuse strict v2 field validation over a patched version=2 copy of bytes[0..256].
+        let mut v2_copy = [0u8; PchHeaderV2::SIZE];
+        v2_copy.copy_from_slice(&bytes[..PchHeaderV2::SIZE]);
+        v2_copy[offsets::VERSION] = PCH_VERSION_2;
+        let mut v2_prefix = PchHeaderV2::parse_from_bytes(&v2_copy)?;
+        v2_prefix.version = PCH_VERSION_3;
+
+        let mut refinement_chain_sha256 = [0u8; 32];
+        refinement_chain_sha256.copy_from_slice(
+            &bytes[offsets_v3::REFINEMENT_CHAIN_SHA256..offsets_v3::ISA_SEMANTICS_SHA256],
+        );
+
+        let mut isa_semantics_sha256 = [0u8; 32];
+        isa_semantics_sha256.copy_from_slice(
+            &bytes[offsets_v3::ISA_SEMANTICS_SHA256..offsets_v3::POLICY_TOML_SHA256],
+        );
+
+        let mut policy_toml_sha256 = [0u8; 32];
+        policy_toml_sha256.copy_from_slice(
+            &bytes[offsets_v3::POLICY_TOML_SHA256..offsets_v3::KERNEL_MODULE_GRAPH_SHA256],
+        );
+
+        let mut kernel_module_graph_sha256 = [0u8; 32];
+        kernel_module_graph_sha256.copy_from_slice(
+            &bytes[offsets_v3::KERNEL_MODULE_GRAPH_SHA256..offsets_v3::LAST_VERIFIED_COMMIT],
+        );
+
+        let mut commit_bytes = [0u8; 8];
+        commit_bytes.copy_from_slice(
+            &bytes[offsets_v3::LAST_VERIFIED_COMMIT..offsets_v3::FUNCTIONS_VERIFIED],
+        );
+        let last_verified_commit = u64::from_le_bytes(commit_bytes);
+
+        let functions_verified = u32::from_le_bytes([
+            bytes[offsets_v3::FUNCTIONS_VERIFIED],
+            bytes[offsets_v3::FUNCTIONS_VERIFIED + 1],
+            bytes[offsets_v3::FUNCTIONS_VERIFIED + 2],
+            bytes[offsets_v3::FUNCTIONS_VERIFIED + 3],
+        ]);
+        let functions_total = u32::from_le_bytes([
+            bytes[offsets_v3::FUNCTIONS_TOTAL],
+            bytes[offsets_v3::FUNCTIONS_TOTAL + 1],
+            bytes[offsets_v3::FUNCTIONS_TOTAL + 2],
+            bytes[offsets_v3::FUNCTIONS_TOTAL + 3],
+        ]);
+        let isa_semantics_version = u32::from_le_bytes([
+            bytes[offsets_v3::ISA_SEMANTICS_VERSION],
+            bytes[offsets_v3::ISA_SEMANTICS_VERSION + 1],
+            bytes[offsets_v3::ISA_SEMANTICS_VERSION + 2],
+            bytes[offsets_v3::ISA_SEMANTICS_VERSION + 3],
+        ]);
+        let pantheon_solver_mask = u32::from_le_bytes([
+            bytes[offsets_v3::PANTHEON_SOLVER_MASK],
+            bytes[offsets_v3::PANTHEON_SOLVER_MASK + 1],
+            bytes[offsets_v3::PANTHEON_SOLVER_MASK + 2],
+            bytes[offsets_v3::PANTHEON_SOLVER_MASK + 3],
+        ]);
+
+        let mut solver3 = [0u8; 16];
+        solver3.copy_from_slice(&bytes[offsets_v3::SOLVER3..offsets_v3::SOLVER4]);
+
+        let mut solver4 = [0u8; 16];
+        solver4.copy_from_slice(&bytes[offsets_v3::SOLVER4..offsets_v3::SOLVER5]);
+
+        let mut solver5 = [0u8; 16];
+        solver5.copy_from_slice(&bytes[offsets_v3::SOLVER5..offsets_v3::V3_RESERVED]);
+
+        let mut v3_reserved = [0u8; 56];
+        v3_reserved.copy_from_slice(&bytes[offsets_v3::V3_RESERVED..offsets_v3::TOTAL_SIZE]);
+        if v3_reserved.iter().any(|&b| b != 0) {
+            return Err(PchError::NonZeroV3Reserved);
+        }
+
+        Ok(Self {
+            v2_prefix,
+            refinement_chain_sha256,
+            isa_semantics_sha256,
+            policy_toml_sha256,
+            kernel_module_graph_sha256,
+            last_verified_commit,
+            functions_verified,
+            functions_total,
+            isa_semantics_version,
+            pantheon_solver_mask,
+            solver3,
+            solver4,
+            solver5,
+            v3_reserved,
+        })
+    }
+
+    /// Serializes [`PchHeaderV3`] into an exact 512-byte little-endian array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut buf = [0u8; Self::SIZE];
+        let mut prefix = self.v2_prefix;
+        prefix.version = PCH_VERSION_3;
+        buf[..PchHeaderV2::SIZE].copy_from_slice(&prefix.to_bytes());
+        buf[offsets_v3::REFINEMENT_CHAIN_SHA256..offsets_v3::ISA_SEMANTICS_SHA256]
+            .copy_from_slice(&self.refinement_chain_sha256);
+        buf[offsets_v3::ISA_SEMANTICS_SHA256..offsets_v3::POLICY_TOML_SHA256]
+            .copy_from_slice(&self.isa_semantics_sha256);
+        buf[offsets_v3::POLICY_TOML_SHA256..offsets_v3::KERNEL_MODULE_GRAPH_SHA256]
+            .copy_from_slice(&self.policy_toml_sha256);
+        buf[offsets_v3::KERNEL_MODULE_GRAPH_SHA256..offsets_v3::LAST_VERIFIED_COMMIT]
+            .copy_from_slice(&self.kernel_module_graph_sha256);
+        buf[offsets_v3::LAST_VERIFIED_COMMIT..offsets_v3::FUNCTIONS_VERIFIED]
+            .copy_from_slice(&self.last_verified_commit.to_le_bytes());
+        buf[offsets_v3::FUNCTIONS_VERIFIED..offsets_v3::FUNCTIONS_TOTAL]
+            .copy_from_slice(&self.functions_verified.to_le_bytes());
+        buf[offsets_v3::FUNCTIONS_TOTAL..offsets_v3::ISA_SEMANTICS_VERSION]
+            .copy_from_slice(&self.functions_total.to_le_bytes());
+        buf[offsets_v3::ISA_SEMANTICS_VERSION..offsets_v3::PANTHEON_SOLVER_MASK]
+            .copy_from_slice(&self.isa_semantics_version.to_le_bytes());
+        buf[offsets_v3::PANTHEON_SOLVER_MASK..offsets_v3::SOLVER3]
+            .copy_from_slice(&self.pantheon_solver_mask.to_le_bytes());
+        buf[offsets_v3::SOLVER3..offsets_v3::SOLVER4].copy_from_slice(&self.solver3);
+        buf[offsets_v3::SOLVER4..offsets_v3::SOLVER5].copy_from_slice(&self.solver4);
+        buf[offsets_v3::SOLVER5..offsets_v3::V3_RESERVED].copy_from_slice(&self.solver5);
+        buf[offsets_v3::V3_RESERVED..offsets_v3::TOTAL_SIZE].copy_from_slice(&self.v3_reserved);
+        buf
+    }
+
+    /// Returns all 5 decoded Pantheon solver slot identifiers in canonical order.
+    pub fn solver_slots(&self) -> [String; 5] {
+        [
+            self.v2_prefix.solver1_str(),
+            self.v2_prefix.solver2_str(),
+            decode_solver_slot(&self.solver3),
+            decode_solver_slot(&self.solver4),
+            decode_solver_slot(&self.solver5),
+        ]
+    }
+
+    /// Computes the deterministic SHA-256 digest of the v3 extension region (`bytes[256..512]`).
+    pub fn extension_sha256(&self) -> [u8; 32] {
+        let raw = self.to_bytes();
+        crate::sha256::sha256(&raw[Self::V2_PREFIX_LEN..Self::SIZE])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +1051,92 @@ mod tests {
             -----END PUBLIC KEY-----\n";
         let parsed = parse_ed25519_key_text(spki_pem);
         assert!(matches!(parsed, Ok(ParsedEd25519Key::PublicKey(_))));
+    }
+
+    #[test]
+    fn test_pch_v3_512_byte_layout_and_roundtrip() {
+        assert_eq!(PchHeaderV3::SIZE, 512);
+        assert_eq!(PchHeaderV3::SIGNED_LEN, 192);
+        assert_eq!(offsets_v3::TOTAL_SIZE, 512);
+
+        let h = PchHeaderV3 {
+            v2_prefix: PchHeaderV2 {
+                version: PCH_VERSION_3,
+                verdict: PchVerdict::Refuted as u8,
+                bug_type: PchBugType::PageTableCorruption.to_field_bytes(),
+                line: 128,
+                k_bound: 32,
+                ..PchHeaderV2::default()
+            },
+            refinement_chain_sha256: [0x11; 32],
+            isa_semantics_sha256: [0x22; 32],
+            policy_toml_sha256: [0x33; 32],
+            kernel_module_graph_sha256: [0x44; 32],
+            last_verified_commit: 0xdead_beef_cafe_babe,
+            functions_verified: 98_412,
+            functions_total: 100_000,
+            isa_semantics_version: 7,
+            pantheon_solver_mask: 0b1_1111,
+            ..PchHeaderV3::default()
+        };
+
+        let bytes = h.to_bytes();
+        assert_eq!(bytes[offsets::VERSION], PCH_VERSION_3);
+        let parsed = match PchHeaderV3::parse_from_bytes(&bytes) {
+            Ok(p) => p,
+            Err(e) => panic!("v3 roundtrip parse failed: {e}"),
+        };
+        assert_eq!(parsed, h);
+        assert_eq!(
+            parsed.v2_prefix.bug_type_enum(),
+            Ok(PchBugType::PageTableCorruption)
+        );
+        assert_eq!(
+            parsed.solver_slots(),
+            [
+                "z3-5.1.0".to_string(),
+                "cvc5-1.4.2".to_string(),
+                "bitwuzla-0.9.1".to_string(),
+                "opensmt-interp".to_string(),
+                "yices-2.7.0".to_string(),
+            ]
+        );
+
+        let mut corrupted = bytes;
+        corrupted[offsets_v3::V3_RESERVED + 5] = 0x01;
+        assert_eq!(
+            PchHeaderV3::parse_from_bytes(&corrupted),
+            Err(PchError::NonZeroV3Reserved)
+        );
+    }
+
+    #[test]
+    fn test_kernel_bug_type_classification() {
+        assert_eq!(
+            PchBugType::classify("PageTableCorruption"),
+            PchBugType::PageTableCorruption
+        );
+        assert_eq!(
+            PchBugType::classify("no-slab-corruption"),
+            PchBugType::SlabCorruption
+        );
+        assert_eq!(PchBugType::classify("RCU-stall"), PchBugType::RcuStall);
+        assert_eq!(PchBugType::classify("IRQ-reentry"), PchBugType::IrqReentry);
+        assert_eq!(
+            PchBugType::classify("PreemptCountUnderflow"),
+            PchBugType::PreemptCountUnderflow
+        );
+        assert_eq!(
+            PchBugType::classify("PerCpuAccessViolation"),
+            PchBugType::PerCpuAccessViolation
+        );
+        assert_eq!(
+            PchBugType::classify("LockOrderViolation"),
+            PchBugType::LockOrderViolation
+        );
+        assert_eq!(
+            PchBugType::classify("DMAConsistencyViolation"),
+            PchBugType::DmaConsistencyViolation
+        );
     }
 }
