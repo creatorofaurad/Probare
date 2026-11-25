@@ -1,0 +1,24 @@
+[package]
+name = "probare-vector-b-tests"
+version = "1.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }
+probare-c-frontend = { path = "../probare-c-frontend" }
+probare-rust-frontend = { path = "../probare-rust-frontend" }
+probare-sv-frontend = { path = "../probare-sv-frontend" }
+probare-autoform = { path = "../probare-autoform" }
+probare-houdini = { path = "../probare-houdini" }
+probare-pdr = { path = "../probare-pdr" }
+probare-isa = { path = "../probare-isa" }
+probare-codegen = { path = "../probare-codegen" }
+probare-refine = { path = "../probare-refine" }
+probare-kernel = { path = "../probare-kernel" }
+probare-evidence = { path = "../probare-evidence" }
+probare-verify = { path = "../probare-verify" }
+
+[lints.rust]
+unsafe_code = "forbid"

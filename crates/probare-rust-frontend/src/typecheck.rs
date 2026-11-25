@@ -474,6 +474,70 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Instantiates polymorphic `Ty::Param` type parameters with fresh inference variables.
+    fn instantiate_params(&mut self, ty: &Ty, subst: &mut HashMap<String, Ty>) -> Ty {
+        match ty {
+            Ty::Param { name } => {
+                if let Some(t) = subst.get(name) {
+                    t.clone()
+                } else {
+                    let v = self.fresh();
+                    subst.insert(name.clone(), v.clone());
+                    v
+                }
+            }
+            Ty::Fn { params, ret } => Ty::Fn {
+                params: params
+                    .iter()
+                    .map(|p| self.instantiate_params(p, subst))
+                    .collect(),
+                ret: Box::new(self.instantiate_params(ret, subst)),
+            },
+            Ty::Closure { env, params, ret } => Ty::Closure {
+                env: env
+                    .iter()
+                    .map(|e| self.instantiate_params(e, subst))
+                    .collect(),
+                params: params
+                    .iter()
+                    .map(|p| self.instantiate_params(p, subst))
+                    .collect(),
+                ret: Box::new(self.instantiate_params(ret, subst)),
+            },
+            Ty::Tuple(ts) => Ty::Tuple(
+                ts.iter()
+                    .map(|t| self.instantiate_params(t, subst))
+                    .collect(),
+            ),
+            Ty::Ref {
+                region,
+                is_mut,
+                inner,
+            } => Ty::Ref {
+                region: region.clone(),
+                is_mut: *is_mut,
+                inner: Box::new(self.instantiate_params(inner, subst)),
+            },
+            Ty::RawPtr { is_mut, inner } => Ty::RawPtr {
+                is_mut: *is_mut,
+                inner: Box::new(self.instantiate_params(inner, subst)),
+            },
+            Ty::Slice(inner) => Ty::Slice(Box::new(self.instantiate_params(inner, subst))),
+            Ty::Array { elem, len } => Ty::Array {
+                elem: Box::new(self.instantiate_params(elem, subst)),
+                len: *len,
+            },
+            Ty::Adt { def, args } => Ty::Adt {
+                def: *def,
+                args: args
+                    .iter()
+                    .map(|a| self.instantiate_params(a, subst))
+                    .collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
     /// Occurs check: `var` must not appear inside `ty` (prevents infinite types).
     fn occurs(&mut self, var: TyVar, ty: &Ty) -> bool {
         let ty = self.resolve(ty);
@@ -1076,7 +1140,9 @@ impl<'a> TypeChecker<'a> {
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a)).collect();
                 let ret = self.fresh();
                 let resolved_ft = self.resolve(&ft);
-                match &resolved_ft {
+                let mut param_subst = HashMap::new();
+                let inst_ft = self.instantiate_params(&resolved_ft, &mut param_subst);
+                match &inst_ft {
                     Ty::Fn { params, .. } | Ty::Closure { params, .. }
                         if params.len() != arg_tys.len() =>
                     {
@@ -1089,7 +1155,7 @@ impl<'a> TypeChecker<'a> {
                     _ => {}
                 }
                 self.record_unify(
-                    &ft,
+                    &inst_ft,
                     &Ty::Fn {
                         params: arg_tys,
                         ret: Box::new(ret.clone()),
