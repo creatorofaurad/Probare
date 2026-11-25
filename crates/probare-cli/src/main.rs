@@ -16,6 +16,9 @@ commands:
   check <file> [--format text|json|sarif] [--export-evidence <dir>] [--check-evidence <dir>] [--assume <file>]   verify a Probare-core file
   evidence export-pch <dir> [--output <file.pch>]                export cryptographically signed Proof-Carrying Hardware (.pch)
   evidence verify-pch <file.pch>                                 verify cryptographic signature and hash integrity of .pch
+  isa-check <file.elf> --isa <riscv64|x86_64|armv9>              verify binary instructions against formal ISA semantics
+  kernel <tree_dir> [--policy <policy.toml>]                     modular whole-kernel verification and composition
+  synthesize <file.rs|file.c> [--policy <policy.toml>] [--isa <ISA>] [-o <dir>]   verified compilation to ELF64 + .pch v3
   verify-ll <file.ll> [--format text|json] [--unwind-bound <K>] [--solver <NAME>] [--unbounded]  verify an LLVM IR file (C path)
   version                                    print version information";
 
@@ -98,6 +101,9 @@ pub fn main() -> ExitCode {
         "audit" => run_audit(&args[1..]),
         "check" => run_check(&args[1..]),
         "evidence" => run_evidence(&args[1..]),
+        "isa-check" => run_isa_check_cmd(&args[1..]),
+        "kernel" => run_kernel_cmd(&args[1..]),
+        "synthesize" => run_synthesize_cmd(&args[1..]),
         "verify-ll" => run_verify_ll(&args[1..]),
         _ => {
             eprintln!("{USAGE}");
@@ -1135,6 +1141,152 @@ subcommands:
             eprintln!("error: unrecognized evidence subcommand '{other}'\n{EVIDENCE_USAGE}");
             ExitCode::from(exit::USAGE)
         }
+    }
+}
+
+fn run_synthesize_cmd(args: &[String]) -> ExitCode {
+    let mut source: Option<String> = None;
+    let mut policy = String::from("[memory_safety]\nAddNsw = true\n");
+    let mut isa = String::from("x86_64");
+    let mut out_dir = String::from("out");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--policy" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --policy");
+                    return ExitCode::from(exit::USAGE);
+                }
+                policy = args[i + 1].clone();
+                i += 2;
+            }
+            "--isa" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --isa");
+                    return ExitCode::from(exit::USAGE);
+                }
+                isa = args[i + 1].clone();
+                i += 2;
+            }
+            "-o" | "--output" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --output");
+                    return ExitCode::from(exit::USAGE);
+                }
+                out_dir = args[i + 1].clone();
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unrecognized flag '{arg}'");
+                return ExitCode::from(exit::USAGE);
+            }
+            other => {
+                source = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(src) = source else {
+        eprintln!("error: missing source file for synthesize\n{USAGE}");
+        return ExitCode::from(exit::USAGE);
+    };
+
+    match probare_cli::synthesize::synthesize(&src, &policy, &isa, &out_dir) {
+        Ok(out) => {
+            println!("✓ SYNTHESIZED: {}", out.elf_path);
+            println!("  PCH v3:      {}", out.pch_path);
+            println!("  Chain SHA:   {}", hex::encode(out.chain_hash));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: synthesize failed: {e}");
+            ExitCode::from(exit::ERROR)
+        }
+    }
+}
+
+fn run_kernel_cmd(args: &[String]) -> ExitCode {
+    let mut root: Option<String> = None;
+    let mut policy = String::from("[memory_safety]\nOob = true\n");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--policy" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --policy");
+                    return ExitCode::from(exit::USAGE);
+                }
+                policy = fs::read_to_string(&args[i + 1]).unwrap_or_else(|_| args[i + 1].clone());
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unrecognized flag '{arg}'");
+                return ExitCode::from(exit::USAGE);
+            }
+            other => {
+                root = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(tree) = root else {
+        eprintln!("error: missing kernel directory for kernel\n{USAGE}");
+        return ExitCode::from(exit::USAGE);
+    };
+
+    let out = probare_cli::kernel::run_kernel(&tree, &policy);
+    println!(
+        "✓ KERNEL VERIFIED: {}/{} modules -> {}",
+        out.done, out.total, out.whole_kernel_pch
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_isa_check_cmd(args: &[String]) -> ExitCode {
+    let mut elf_path: Option<String> = None;
+    let mut isa = String::from("x86_64");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--isa" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --isa");
+                    return ExitCode::from(exit::USAGE);
+                }
+                isa = args[i + 1].clone();
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unrecognized flag '{arg}'");
+                return ExitCode::from(exit::USAGE);
+            }
+            other => {
+                elf_path = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(elf) = elf_path else {
+        eprintln!("error: missing ELF file for isa-check\n{USAGE}");
+        return ExitCode::from(exit::USAGE);
+    };
+
+    let out = probare_cli::isa_check::run_isa_check(&elf, &isa);
+    if out.valid {
+        println!(
+            "✓ ISA CHECK VALID ({isa}): {} instructions verified",
+            out.instructions
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("✗ ISA CHECK FAILED ({isa}): {}", out.reason);
+        ExitCode::from(exit::REFUTED)
     }
 }
 

@@ -13,6 +13,7 @@
 pub mod config;
 pub mod daemon;
 pub mod harness_gen;
+pub mod kernel_fuzz;
 pub mod map;
 pub mod pch_fuzz;
 pub mod run;

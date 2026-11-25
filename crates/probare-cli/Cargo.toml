@@ -28,6 +28,13 @@ probare-evidence = { path = "../probare-evidence" }
 probare-assume = { path = "../probare-assume" }
 probare-llvm = { path = "../probare-llvm" }
 probare-solver = { path = "../probare-solver" }
+probare-c-frontend = { path = "../probare-c-frontend" }
+probare-rust-frontend = { path = "../probare-rust-frontend" }
+probare-codegen = { path = "../probare-codegen" }
+probare-refine = { path = "../probare-refine" }
+probare-kernel = { path = "../probare-kernel" }
+probare-isa = { path = "../probare-isa" }
+probare-verify = { path = "../probare-verify" }
 indicatif = "0.17"
 console = "0.15"
 comfy-table = "=7.1.0"

@@ -1,8 +1,11 @@
 //! Probare pipeline and CLI library.
 
+pub mod isa_check;
+pub mod kernel;
 pub mod pch;
 pub mod pipeline;
 pub mod repro;
+pub mod synthesize;
 
 pub use pipeline::{
     driver_to_verdict_answer, model_value_to_interp_value, report_to_data, verify_function,
