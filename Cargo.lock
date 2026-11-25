@@ -971,6 +971,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "probare-isa"
+version = "1.1.0"
+dependencies = [
+ "probare-core",
+ "probare-ir",
+]
+
+[[package]]
 name = "probare-llvm"
 version = "1.0.0"
 dependencies = [
