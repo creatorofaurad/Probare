@@ -1,0 +1,20 @@
+[package]
+name = "probare-pdr"
+version = "1.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+description = "Property Directed Reachability (IC3/PDR), polynomial invariants, termination ranking, and CHC"
+
+[package.metadata.forge]
+trust = "untrusted"
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }
+probare-houdini = { path = "../probare-houdini" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

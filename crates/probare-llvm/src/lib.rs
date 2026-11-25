@@ -7,6 +7,7 @@
 pub mod accelerate;
 pub mod block_lower;
 pub mod cegar;
+pub mod cegar_interp;
 pub mod concurrency;
 pub mod debuginfo;
 pub mod error;
@@ -31,6 +32,7 @@ pub use accelerate::{
 };
 pub use block_lower::{lower_function_blocks, LoweredBlock, LoweredCfg, TseitinDef};
 pub use cegar::verify_with_cegar;
+pub use cegar_interp::{cegar_interp, CegarOutcome};
 pub use concurrency::{SyncKind, ThreadInfo, DEFAULT_CTX_BOUND};
 pub use error::{LlvmError, LlvmResult};
 pub use evex_lowering::{lower_and_validate_evex, VectorizedLoopEmission};
