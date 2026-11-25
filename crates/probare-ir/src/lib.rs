@@ -24,6 +24,7 @@ pub use c_path::*;
 pub use eval::{eval_formula, eval_safety_predicate, eval_term, EvalError, ModelValue};
 pub use formula::Formula;
 pub use kernel::KernelObligationKind;
+pub use memory::{generate_strict_aliasing_assertion, MemoryState, ObligationKind};
 pub use predicates::*;
 pub use sort::Sort;
 pub use taint::{safe_taint_sink, TaintSource, TaintState};
