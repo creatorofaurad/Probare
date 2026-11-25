@@ -4,13 +4,13 @@
 
 ---
 
-## 1. Per-Pass Refinement Condition (`refinement.rs`)
+## 1. Per-Pass Bit-Exact SSA Translation Validation (`probare-codegen::optimize`, `probare-refine`)
 
-An optimized representation `R` refines an original representation `L` iff for every architectural input state:
+For single-block SSA MIR functions (including explicit `Load`/`Store` memory arrays and pure callee inlining), `probare_codegen::optimize::refinement_query` emits a **bit-exact `QF_ABV` `(define-fun)` SMT-LIB2 translation-validation query** asserting the existence of a counterexample input where either return value or final memory array differs:
 
-$$\forall \text{state}.\; \text{Pre}_L(\text{state}) \implies \bigl(\text{Pre}_R(\text{state}) \land (\text{Post}_R(\text{state}) \implies \text{Post}_L(\text{state}))\bigr)$$
+$$\exists \vec{p},\; \text{mem}_0.\; \text{ret}_{\text{orig}}(\vec{p}, \text{mem}_0) \neq \text{ret}_{\text{opt}}(\vec{p}, \text{mem}_0) \;\lor\; \text{mem}_{\text{orig}}(\vec{p}, \text{mem}_0) \neq \text{mem}_{\text{opt}}(\vec{p}, \text{mem}_0)$$
 
-`refine_pass(pass, orig, opt)` emits this exact `QF_ABV` universally quantified obligation and binds `hash = probare_core::sha256(query.as_bytes())`. Codegen `PassProof` objects convert seamlessly via `from_pass_proof`.
+When discharged as **`UNSAT` by BOTH live Z3 and live Bitwuzla** (`diligence_codegen_live`), `opt` is mathematically proven bit-for-bit equivalent to `orig` across all $2^{64k}$ inputs; an intentionally injected 1-op bug is caught as **`SAT`** by both solvers. Multi-block/vector fallback queries emit structural `QF_ABV` obligations committed with `probare_core::sha256`.
 
 ---
 
@@ -27,18 +27,18 @@ $$H_0 = 0^{256}, \qquad H_{i+1} = \text{SHA256}(H_i \parallel \text{SHA256}(\tex
 
 ---
 
-## 3. Proof Certificate Formats (`certificate.rs`)
+## 3. Sound Proof Certificate Checkers (`probare-verify::drat_rup`, `probare-refine::certificate`)
 
-`probare-refine` supports three standard machine-checkable proof certificate formats:
+Inside the air-gapped **`628 KB`** `probare-verify` TCB (`#![forbid(unsafe_code)]`, zero solver dependencies), mathematical proof soundness — not merely syntax — is checked offline:
 
-| Format | Target Solvers | Structural Validation |
+| Format | Target Solvers | Offline TCB Verification (`probare-verify`) |
 |---|---|---|
-| **DRAT** | SAT / bit-blasted BV backends | Every non-comment line terminates with `0`; ends with deletion/empty clause |
-| **Alethe** | cvc5 / SMT-LIB2 proof production | Balanced S-expressions, explicit `(assume ...)`, `(step ... :rule ...)`, final empty `(cl)` |
-| **LSP** | Leibniz Proof Protocol / JSON audit trails | Valid JSON envelope with `"protocol":"LSP"` and `"steps":[...]` |
+| **DRAT** | SAT / bit-blasted BV backends | **Full Reverse Unit Propagation (RUP) + Resolution Asymmetric Tautology (RAT)** checker (`verify_drat_cnf`): BCP unit propagation, clause additions/deletions, mandatory empty-clause (`0`) derivation; rejects forged clauses on SAT CNFs and `i32::MIN` negation-overflow attacks |
+| **Alethe** | cvc5 / SMT-LIB2 propositional proofs | **Exact binary propositional resolution verifier** (`verify_alethe_resolution`): checks complementary pivot pairs `(p, (not p))`, exact resolvent literal unions, balanced single-command S-expressions, and final `(cl)` derivation; rejects forged `:rule resolution` jumps |
+| **LSP** | Leibniz Proof Protocol / JSON audit trails | Structural JSON envelope validation (`"protocol":"LSP"`, `"steps":[...]`) |
 
 ---
 
-## 4. Offline TCB Checking (`probare-verify::refine_check`)
+## 4. Offline TCB Checking & Signed `.pch` v3 (`probare-verify`)
 
-The standalone air-gapped verifier `probare-verify` independently re-checks refinement chains via `check_chain(steps, expected_logic, chain_hash)` and validates certificates via `check_certificate(format, cert)`. It depends only on `probare-core::sha256`, never invoking untrusted pipeline crates.
+The standalone air-gapped verifier `probare-verify` (`628 KB < 2 MB`) independently verifies Ed25519-signed 512-byte `.pch` v3 headers (`bytes[0..448]` signed into `bytes[448..512]`, enforcing exact length `512` and `version == 3`), SHA-256 refinement chains (`check_chain`), RUP/RAT DRAT and Alethe resolution proofs (`drat_rup`), ISA bounds/CFGs (`isa_check`), and policy obligation accounting (`policy_check`).
