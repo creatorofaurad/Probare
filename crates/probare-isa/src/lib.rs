@@ -2,8 +2,11 @@
 //! `SemanticsRow` const tables; adding an instruction = adding a row.
 #![forbid(unsafe_code)]
 
+pub mod arm;
 pub mod riscv;
 pub mod x86;
+#[cfg(test)]
+mod tests;
 
 pub use probare_core::{ArchState, IsaSemantics};
 
