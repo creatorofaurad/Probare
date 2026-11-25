@@ -1,0 +1,11 @@
+[package]
+name = "probare-refine"
+version = "1.1.0"
+edition = "2021"
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-codegen = { path = "../probare-codegen" }
+
+[lints.rust]
+unsafe_code = "forbid"

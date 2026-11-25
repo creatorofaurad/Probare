@@ -881,6 +881,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "probare-codegen"
+version = "1.1.0"
+dependencies = [
+ "probare-core",
+ "probare-ir",
+ "probare-isa",
+]
+
+[[package]]
 name = "probare-core"
 version = "1.0.0"
 
@@ -999,6 +1008,14 @@ dependencies = [
  "probare-core",
  "probare-houdini",
  "probare-ir",
+]
+
+[[package]]
+name = "probare-refine"
+version = "1.1.0"
+dependencies = [
+ "probare-codegen",
+ "probare-core",
 ]
 
 [[package]]
