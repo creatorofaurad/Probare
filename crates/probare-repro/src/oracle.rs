@@ -196,10 +196,17 @@ pub fn crash_matches_target(stderr: &str, target_fn: &str, target_file: &Path) -
     false
 }
 
-/// Compiles `repro_c_path` with `clang -O0 -g -fsanitize=address,undefined -fno-sanitize-recover=all`
-/// (plus `-fsanitize=unsigned-integer-overflow` for unsigned wrap), runs it with a hard timeout,
-/// and validates the stack-matched sanitizer crash.
-pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> ReproVerdict {
+/// Compiles `repro_c_path` with `clang -O0 -g -fsanitize=address,undefined -fno-sanitize-recover=all`,
+/// executes under `timeout`, and enforces the stack-match invariant against any of `targets`
+/// (`(func_name, source_file)` pairs) for multi-step composed regression traces.
+pub fn validate_c_reproducer_multi_target(
+    repro_c_path: &Path,
+    targets: &[(String, PathBuf)],
+    enable_unsigned_overflow: bool,
+    include_dirs: &[PathBuf],
+    defines: &[String],
+    exec_timeout: Duration,
+) -> ReproVerdict {
     if !repro_c_path.is_file() {
         return ReproVerdict::SpuriousOrUnmodeledEnv {
             reason: format!("reproducer source '{}' does not exist", repro_c_path.display()),
@@ -217,13 +224,13 @@ pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> Repr
         "-fsanitize=address,undefined",
         "-fno-sanitize-recover=all",
     ]);
-    if config.obligation_kind.is_unsigned_overflow() {
+    if enable_unsigned_overflow {
         clang.arg("-fsanitize=unsigned-integer-overflow");
     }
-    for inc in &config.include_dirs {
+    for inc in include_dirs {
         clang.arg(format!("-I{}", inc.display()));
     }
-    for def in &config.defines {
+    for def in defines {
         clang.arg(format!("-D{def}"));
     }
     clang.arg(repro_c_path);
@@ -253,7 +260,6 @@ pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> Repr
         };
     }
 
-    // Execute compiled binary with hard timeout and bounded pipe draining.
     let mut cmd = Command::new(&bin_path);
     cmd.env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:symbolize=1")
         .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
@@ -293,7 +299,7 @@ pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> Repr
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if start.elapsed() >= config.exec_timeout {
+                if start.elapsed() >= exec_timeout {
                     timed_out = true;
                     let _ = child.kill();
                     let _ = child.wait();
@@ -321,7 +327,7 @@ pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> Repr
         return ReproVerdict::SpuriousOrUnmodeledEnv {
             reason: format!(
                 "reproducer exceeded hard {} ms execution timeout",
-                config.exec_timeout.as_millis()
+                exec_timeout.as_millis()
             ),
             stderr,
         };
@@ -345,13 +351,14 @@ pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> Repr
         };
     };
 
-    if !crash_matches_target(&stderr, &config.target_fn, &config.target_file) {
+    let matched = targets
+        .iter()
+        .any(|(fn_name, src_file)| crash_matches_target(&stderr, fn_name, src_file));
+    if !matched {
         return ReproVerdict::SpuriousOrUnmodeledEnv {
             reason: format!(
-                "sanitizer crash ({}) stack trace did not reference target function '{}' or file '{}'",
-                sanitizer_kind.as_str(),
-                config.target_fn,
-                config.target_file.display()
+                "sanitizer crash ({}) stack trace did not match any target function in composed trace",
+                sanitizer_kind.as_str()
             ),
             stderr,
         };
@@ -362,4 +369,18 @@ pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> Repr
         crash_log: stderr,
         sanitizer_kind,
     }
+}
+
+/// Compiles `repro_c_path` with `clang -O0 -g -fsanitize=address,undefined -fno-sanitize-recover=all`
+/// (plus `-fsanitize=unsigned-integer-overflow` for unsigned wrap), runs it with a hard timeout,
+/// and validates the stack-matched sanitizer crash.
+pub fn validate_c_reproducer(repro_c_path: &Path, config: &OracleConfig) -> ReproVerdict {
+    validate_c_reproducer_multi_target(
+        repro_c_path,
+        &[(config.target_fn.clone(), config.target_file.clone())],
+        config.obligation_kind.is_unsigned_overflow(),
+        &config.include_dirs,
+        &config.defines,
+        config.exec_timeout,
+    )
 }

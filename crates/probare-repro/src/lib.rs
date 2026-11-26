@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod composed;
 pub mod emit_c;
 pub mod emit_rs;
 pub mod heap_synth;
@@ -22,6 +23,11 @@ use probare_ir::{AllocatorState, Formula, MemoryState};
 use probare_solver::NormalizedModel;
 use probare_verdict::Outcome;
 
+pub use composed::{
+    concrete_val_to_c_expr, emit_kunit_test_c, emit_test_repro_c, emit_test_repro_rs,
+    render_composed_c_test, synthesize_and_validate_composed, ComposedArgWiring,
+    ComposedReproArtifacts, ComposedStepTarget, ComposedTargetSpec, DefectPromotion,
+};
 pub use emit_c::{emit_c_reproducer, render_c_reproducer, CTargetSpec, EmittedCRepro};
 pub use emit_rs::{
     emit_rust_reproducer, render_rust_reproducer, EmittedRustRepro, RustEmitMode, RustTargetSpec,
@@ -38,8 +44,9 @@ pub use model_extract::{
     ConcreteModel, ConcreteVal, ObligationKind, ParamSpec, ParamType, ReproError, SymbolicObject,
 };
 pub use oracle::{
-    crash_matches_target, detect_sanitizer_crash, validate_c_reproducer, OracleConfig,
-    ReproVerdict, SanitizerKind, DEFAULT_EXEC_TIMEOUT,
+    crash_matches_target, detect_sanitizer_crash, validate_c_reproducer,
+    validate_c_reproducer_multi_target, OracleConfig, ReproVerdict, SanitizerKind,
+    DEFAULT_EXEC_TIMEOUT,
 };
 
 /// End-to-end reproducer synthesis and live validation request for a single `SAT` obligation.

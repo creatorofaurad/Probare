@@ -14,6 +14,7 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
+probare-compose = { path = "../probare-compose" }
 probare-core = { path = "../probare-core" }
 probare-ir = { path = "../probare-ir" }
 probare-smt = { path = "../probare-smt" }
