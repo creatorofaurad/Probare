@@ -6,6 +6,11 @@ publish = false
 
 [dependencies]
 probare-core = { path = "../probare-core" }
+probare-driver = { path = "../probare-driver" }
+probare-smt = { path = "../probare-smt" }
+probare-solver = { path = "../probare-solver" }
+probare-verdict = { path = "../probare-verdict" }
+probare-fuzz = { path = "../probare-fuzz" }
 probare-ir = { path = "../probare-ir" }
 probare-c-frontend = { path = "../probare-c-frontend" }
 probare-rust-frontend = { path = "../probare-rust-frontend" }
