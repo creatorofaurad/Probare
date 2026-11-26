@@ -1030,6 +1030,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "probare-logic"
+version = "1.0.0"
+dependencies = [
+ "probare-core",
+ "probare-driver",
+ "probare-houdini",
+ "probare-ir",
+ "probare-llvm",
+ "probare-smt",
+ "probare-solver",
+]
+
+[[package]]
+name = "probare-math"
+version = "1.0.0"
+dependencies = [
+ "probare-core",
+ "probare-driver",
+ "probare-ir",
+ "probare-llvm",
+ "probare-smt",
+]
+
+[[package]]
 name = "probare-pdr"
 version = "1.1.0"
 dependencies = [

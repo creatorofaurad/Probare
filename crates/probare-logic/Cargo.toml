@@ -1,0 +1,23 @@
+[package]
+name = "probare-logic"
+description = "Logical invariant engines: cross-caller Houdini invariant mining and Spacer CHC state-machine verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-driver = { path = "../probare-driver" }
+probare-houdini = { path = "../probare-houdini" }
+probare-ir = { path = "../probare-ir" }
+probare-llvm = { path = "../probare-llvm" }
+probare-smt = { path = "../probare-smt" }
+probare-solver = { path = "../probare-solver" }
