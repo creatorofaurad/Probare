@@ -167,12 +167,44 @@ fn bytes_to_model(input: &[u8], cfg: &LoweredCfg) -> Model {
         };
         if matches!(param.sort, Sort::Bool) {
             model.insert(param.name.clone(), ModelValue::Bool((uval & 1) != 0));
+        } else if let Sort::Array(_, ref val_sort) = param.sort {
+            let elem_w = match val_sort.as_ref() {
+                Sort::BitVec(w) => *w,
+                _ => 8,
+            };
+            model.insert(
+                param.name.clone(),
+                ModelValue::MapArray {
+                    default: Box::new(ModelValue::BitVec {
+                        width: elem_w,
+                        value: 0,
+                    }),
+                    stores: std::collections::BTreeMap::new(),
+                },
+            );
         } else {
             model.insert(
                 param.name.clone(),
                 ModelValue::BitVec {
                     width,
                     value: (uval & mask) as i128,
+                },
+            );
+        }
+    }
+
+    // Seed initial symbolic memory arrays (`global.mem.0` and `global.written.0`)
+    // referenced by `TseitinDef::TermDef` array chains in `block_lower.rs`.
+    for (arr_name, elem_w) in [("global.mem.0", 8u32), ("global.written.0", 1u32)] {
+        if !model.bindings.contains_key(arr_name) {
+            model.insert(
+                arr_name.to_string(),
+                ModelValue::MapArray {
+                    default: Box::new(ModelValue::BitVec {
+                        width: elem_w,
+                        value: 0,
+                    }),
+                    stores: std::collections::BTreeMap::new(),
                 },
             );
         }
@@ -194,6 +226,14 @@ fn bytes_to_model(input: &[u8], cfg: &LoweredCfg) -> Model {
                     k.clone(),
                     IrModelValue::BitVec((*value as u128) & mask, *width),
                 );
+            }
+            ModelValue::MapArray { default, stores } => {
+                let def_u = default.as_i128().unwrap_or(0) as u128;
+                let mut map = HashMap::new();
+                for (&idx, val) in stores {
+                    map.insert(idx, val.as_i128().unwrap_or(0) as u128);
+                }
+                env.insert(k.clone(), IrModelValue::Array(map, def_u));
             }
             _ => {}
         }
@@ -218,7 +258,54 @@ fn bytes_to_model(input: &[u8], cfg: &LoweredCfg) -> Model {
                     );
                 }
             }
-            TseitinDef::TermDef { .. } => {}
+            TseitinDef::TermDef { var, sort, rhs } => {
+                if let Ok(val) = eval_term(rhs, &env) {
+                    match &val {
+                        IrModelValue::BitVec(bits, w) => {
+                            model.insert(
+                                var.clone(),
+                                ModelValue::BitVec {
+                                    width: *w,
+                                    value: *bits as i128,
+                                },
+                            );
+                        }
+                        IrModelValue::Bool(b) => {
+                            model.insert(var.clone(), ModelValue::Bool(*b));
+                        }
+                        IrModelValue::Array(map, def_u) => {
+                            let elem_w = match sort {
+                                Sort::Array(_, vs) => match vs.as_ref() {
+                                    Sort::BitVec(w) => *w,
+                                    _ => 8,
+                                },
+                                _ => 8,
+                            };
+                            let mut stores = std::collections::BTreeMap::new();
+                            for (&idx, &v_u) in map {
+                                stores.insert(
+                                    idx,
+                                    ModelValue::BitVec {
+                                        width: elem_w,
+                                        value: v_u as i128,
+                                    },
+                                );
+                            }
+                            model.insert(
+                                var.clone(),
+                                ModelValue::MapArray {
+                                    default: Box::new(ModelValue::BitVec {
+                                        width: elem_w,
+                                        value: *def_u as i128,
+                                    }),
+                                    stores,
+                                },
+                            );
+                        }
+                    }
+                    env.insert(var.clone(), val);
+                }
+            }
         }
     }
 
