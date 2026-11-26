@@ -3498,8 +3498,10 @@ impl Parser {
                     }
                     _ => None,
                 };
-                let value = if starts_expr(self.peek()) {
-                    Some(Box::new(self.parse_expr_no_struct()?))
+                let value = if starts_expr(self.peek())
+                    && !(self.no_struct_literal && self.peek() == &TokenKind::LBrace)
+                {
+                    Some(Box::new(self.parse_expr(0)?))
                 } else {
                     None
                 };
