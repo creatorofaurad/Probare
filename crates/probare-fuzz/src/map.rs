@@ -361,10 +361,13 @@ fn attach_symbolic_input_array(
         }
     }
 
-    let body = if let Some(pos) = raw_smt.find("(check-sat)") {
-        format!("{}{decls}{}", &raw_smt[..pos], &raw_smt[pos..])
+    // Injecting `(declare-const input (Array ...))` requires array theory support;
+    // upgrade pure bit-vector logic (`QF_BV`) to `QF_AUFBV` so Z3 accepts `Array` sorts.
+    let upgraded_smt = raw_smt.replace("(set-logic QF_BV)", "(set-logic QF_AUFBV)");
+    let body = if let Some(pos) = upgraded_smt.find("(check-sat)") {
+        format!("{}{decls}{}", &upgraded_smt[..pos], &upgraded_smt[pos..])
     } else {
-        format!("{raw_smt}\n{decls}(check-sat)\n(get-model)\n")
+        format!("{upgraded_smt}\n{decls}(check-sat)\n(get-model)\n")
     };
     format!("(set-option :produce-models true)\n{body}")
 }
@@ -651,4 +654,47 @@ fn build_map_sync(
     }
 
     Ok(probare_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seeds::extract_input_array_bytes;
+
+    #[test]
+    fn test_attach_symbolic_input_array_upgrades_qf_bv_to_qf_aufbv() {
+        let raw_smt = "(set-logic QF_BV)\n\
+            (declare-fun f.magic () (_ BitVec 32))\n\
+            (assert (= f.magic (_ bv1229996849 32)))\n\
+            (check-sat)\n\
+            (get-model)\n";
+        let params = vec![ParamSpec {
+            name: "f.magic".to_string(),
+            bit_width: 32,
+        }];
+        let attached = attach_symbolic_input_array(raw_smt, &params, &[]);
+        assert!(
+            attached.contains("(set-logic QF_AUFBV)"),
+            "must upgrade QF_BV to QF_AUFBV when injecting Array input:\n{attached}"
+        );
+        assert!(
+            !attached.contains("(set-logic QF_BV)"),
+            "stale QF_BV logic must not remain:\n{attached}"
+        );
+        assert!(attached.contains("(declare-const input (Array (_ BitVec 8) (_ BitVec 8)))"));
+
+        // Verify `extract_input_array_bytes` also parses Z3 `(_ as-array k!0)` models cleanly.
+        let z3_as_array = "sat\n(\n\
+            (define-fun k!0 ((x!0 (_ BitVec 8))) (_ BitVec 8)\n\
+              (ite (= x!0 #x00) #x31\n\
+              (ite (= x!0 #x01) #x43\n\
+              (ite (= x!0 #x02) #x50\n\
+              (ite (= x!0 #x03) #x49 #x00)))))\n\
+            (define-fun input () (Array (_ BitVec 8) (_ BitVec 8)) (_ as-array k!0))\n\
+        )\n";
+        let Some(bytes) = extract_input_array_bytes(z3_as_array) else {
+            panic!("must extract as-array bytes");
+        };
+        assert_eq!(&bytes[0..4], &[0x31, 0x43, 0x50, 0x49]);
+    }
 }

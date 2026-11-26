@@ -11,7 +11,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use probare_solver::{parse_model as parse_sexpr_model, run_solver, SolverOutcome};
+use probare_solver::{
+    parse_model as parse_sexpr_model, parse_normalized_model, run_solver, NormalizedValue,
+    SolverOutcome,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::map::{ParamSpec, ProbareMap, VerdictStatus};
@@ -90,6 +93,33 @@ pub fn parse_smt_u128(lit: &str) -> Option<u128> {
 pub fn extract_input_array_bytes(raw_model: &str) -> Option<Vec<u8>> {
     if !raw_model.contains("input") {
         return None;
+    }
+
+    // Fast, exact S-expression parser supporting `(store ...)`, `(let ...)`, `(lambda ...)`,
+    // and Z3 `(_ as-array k!N)` + `(define-fun k!N ...)` models.
+    if let Ok(norm) = parse_normalized_model(raw_model) {
+        if let Some(NormalizedValue::Array { default, stores }) = norm.bindings.get("input") {
+            let default_byte: u8 = match default.as_ref() {
+                NormalizedValue::BitVec { value, .. } => (*value & 0xFF) as u8,
+                _ => 0,
+            };
+            let max_idx = stores
+                .keys()
+                .copied()
+                .filter(|&k| k < 4096)
+                .max()
+                .unwrap_or(0) as usize;
+            let len = (max_idx + 1).max(MIN_SEED_BYTES);
+            let mut out = vec![default_byte; len];
+            for (&idx, val) in stores {
+                if idx < out.len() as u128 {
+                    if let NormalizedValue::BitVec { value, .. } = val {
+                        out[idx as usize] = (*value & 0xFF) as u8;
+                    }
+                }
+            }
+            return Some(out);
+        }
     }
 
     let mut sparse: BTreeMap<usize, u8> = BTreeMap::new();
