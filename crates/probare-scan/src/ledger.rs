@@ -211,17 +211,49 @@ impl Ledger {
             }
         }
         let mut completed = BTreeMap::new();
+        let mut needs_repair = false;
         if path.is_file() {
             let file = File::open(path)?;
-            let reader = BufReader::new(file);
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else {
+            let mut reader = BufReader::new(file);
+            let mut raw_line = String::new();
+            loop {
+                raw_line.clear();
+                let n = reader.read_line(&mut raw_line)?;
+                if n == 0 {
                     break;
-                };
-                if let Some(entry) = LedgerEntry::from_json_line(&line) {
+                }
+                let ends_with_nl = raw_line.ends_with('\n');
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    if !ends_with_nl {
+                        needs_repair = true;
+                    }
+                    continue;
+                }
+                if let Some(entry) = LedgerEntry::from_json_line(trimmed) {
                     completed.insert(entry.file_path.clone(), entry);
+                    if !ends_with_nl {
+                        needs_repair = true;
+                    }
+                } else {
+                    needs_repair = true;
                 }
             }
+        }
+        // Crash-recovery compaction: if a torn trailing write (SIGKILL / power loss) left an
+        // unterminated or corrupt line, atomically rewrite the valid ledger entries so subsequent
+        // `append()` calls never concatenate onto a corrupt tail line.
+        if needs_repair {
+            let tmp_path = path.with_extension("jsonl.repair");
+            {
+                let mut w = BufWriter::new(File::create(&tmp_path)?);
+                for entry in completed.values() {
+                    writeln!(w, "{}", entry.to_json_line())?;
+                }
+                w.flush()?;
+                w.get_ref().sync_data()?;
+            }
+            fs::rename(&tmp_path, path)?;
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -545,12 +577,37 @@ mod tests {
         raw.push_str("{\"file_path\":\"broken_truncated");
         let _ = fs::write(&ledger_path, raw);
 
-        // Re-opening recovers cleanly and caches unchanged file a.c.
-        let reopened = match Ledger::open(&ledger_path) {
+        // Re-opening recovers cleanly, compacts away the torn tail, caches unchanged file a.c,
+        // and allows subsequent appends without corrupting the next JSONL record!
+        let mut reopened = match Ledger::open(&ledger_path) {
             Ok(l) => l,
             Err(e) => panic!("reopen failed: {e}"),
         };
         assert!(reopened.is_cached(&src_a.to_string_lossy(), &sha_a));
+        assert!(reopened.get("broken_truncated").is_none());
+
+        let src_b = dir.join("b.c");
+        let _ = fs::write(&src_b, "int b(void) { return 2; }\n");
+        let sha_b = hash_file_sha256(&src_b, "generic-make").unwrap_or_default();
+        assert!(reopened
+            .append(LedgerEntry {
+                file_path: src_b.to_string_lossy().into_owned(),
+                sha256: sha_b.clone(),
+                lang: "c".to_string(),
+                status: FileStatus::Proved,
+                obligations_checked: 2,
+                findings_count: 0,
+                detail: "ok".to_string(),
+            })
+            .is_ok());
+        let reopened_after_append = match Ledger::open(&ledger_path) {
+            Ok(l) => l,
+            Err(e) => panic!("reopen after append failed: {e}"),
+        };
+        assert_eq!(reopened_after_append.entries().len(), 2);
+        assert!(reopened_after_append.is_cached(&src_a.to_string_lossy(), &sha_a));
+        assert!(reopened_after_append.is_cached(&src_b.to_string_lossy(), &sha_b));
+        assert!(reopened_after_append.get("broken_truncated").is_none());
 
         let descs: Vec<FileDescriptor> = (0..20)
             .map(|i| {

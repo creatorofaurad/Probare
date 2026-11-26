@@ -456,7 +456,7 @@ pub fn normalize_flags_for_llvm(args: &[String], profile: FlagProfile) -> Vec<St
         "-S".to_string(),
         "-emit-llvm".to_string(),
         "-O0".to_string(),
-        "-g".to_string(),
+        "-gline-tables-only".to_string(),
         "-Xclang".to_string(),
         "-disable-O0-optnone".to_string(),
         "-Wno-everything".to_string(),
@@ -476,6 +476,7 @@ pub fn normalize_flags_for_llvm(args: &[String], profile: FlagProfile) -> Vec<St
         }
     });
 
+    let mut darwin_target_emitted = false;
     let mut i = start_idx;
     while i < args.len() {
         let arg = &args[i];
@@ -488,8 +489,26 @@ pub fn normalize_flags_for_llvm(args: &[String], profile: FlagProfile) -> Vec<St
             i += 2;
             continue;
         }
+        if profile == FlagProfile::DarwinClang && arg == "-arch" {
+            if i + 1 < args.len() && !darwin_target_emitted {
+                let target_triple = match args[i + 1].to_ascii_lowercase().as_str() {
+                    "arm64e" | "arm64" | "arm64_32" | "aarch64" => {
+                        Some("--target=aarch64-apple-darwin")
+                    }
+                    "x86_64" | "x86_64h" => Some("--target=x86_64-apple-darwin"),
+                    "armv7" | "armv7s" | "armv7k" => Some("--target=armv7-apple-darwin"),
+                    _ => None,
+                };
+                if let Some(triple) = target_triple {
+                    out.push(triple.to_string());
+                    darwin_target_emitted = true;
+                }
+            }
+            i += 2;
+            continue;
+        }
         if profile == FlagProfile::DarwinClang
-            && matches!(arg.as_str(), "-arch" | "-iframework" | "-F" | "-isysroot")
+            && matches!(arg.as_str(), "-iframework" | "-F" | "-isysroot")
         {
             i += 2;
             continue;
@@ -682,7 +701,14 @@ pub fn ingest_c_or_ll(
         }
     }
 
-    let mut cmd = Command::new("clang");
+    let is_cpp = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cpp" | "cc" | "cxx"));
+    let compiler_bin = if is_cpp { "clang++" } else { "clang" };
+
+    let raw_ll_path = out_ll_path.with_extension("raw.ll");
+    let mut cmd = Command::new(compiler_bin);
     if let Some(entry) = cdb_entry {
         if !entry.directory.as_os_str().is_empty() && entry.directory.is_dir() {
             cmd.current_dir(&entry.directory);
@@ -691,17 +717,47 @@ pub fn ingest_c_or_ll(
     cmd.args(&norm_flags);
     cmd.arg(source_path);
     cmd.arg("-o");
-    cmd.arg(out_ll_path);
+    cmd.arg(&raw_ll_path);
 
     let out = run_guarded_command(&mut cmd, limits)?;
     match out.termination {
-        GuardedTermination::Completed(Some(0)) if out_ll_path.is_file() => {
-            Ok(IngestOutcome::LlvmIrReady {
-                ll_path: out_ll_path.to_path_buf(),
-                direct: false,
-            })
+        GuardedTermination::Completed(Some(0)) if raw_ll_path.is_file() => {
+            // Promote stack locals to SSA via `opt -passes=mem2reg -S` and immediately delete raw IR.
+            let mut opt_cmd = Command::new("opt");
+            opt_cmd
+                .args(["-passes=mem2reg", "-S"])
+                .arg(&raw_ll_path)
+                .arg("-o")
+                .arg(out_ll_path);
+            let opt_res = run_guarded_command(&mut opt_cmd, limits);
+            match opt_res {
+                Ok(opt_out)
+                    if matches!(opt_out.termination, GuardedTermination::Completed(Some(0)))
+                        && out_ll_path.is_file() =>
+                {
+                    let _ = fs::remove_file(&raw_ll_path);
+                    Ok(IngestOutcome::LlvmIrReady {
+                        ll_path: out_ll_path.to_path_buf(),
+                        direct: false,
+                    })
+                }
+                _ => {
+                    // Fallback: move raw_ll to out_ll_path if `opt` is unavailable or fails,
+                    // ensuring zero orphaned `.raw.ll` files remain on disk.
+                    if fs::rename(&raw_ll_path, out_ll_path).is_err() {
+                        let _ = fs::copy(&raw_ll_path, out_ll_path);
+                        let _ = fs::remove_file(&raw_ll_path);
+                    }
+                    Ok(IngestOutcome::LlvmIrReady {
+                        ll_path: out_ll_path.to_path_buf(),
+                        direct: false,
+                    })
+                }
+            }
         }
         GuardedTermination::Completed(_) => {
+            let _ = fs::remove_file(&raw_ll_path);
+            let _ = fs::remove_file(out_ll_path);
             if let Some(hdr) = detect_missing_header(&out.stderr) {
                 Ok(IngestOutcome::SkippedMissingHeaders {
                     header: hdr,
@@ -711,9 +767,13 @@ pub fn ingest_c_or_ll(
                 Ok(IngestOutcome::CompileError { stderr: out.stderr })
             }
         }
-        other => Ok(IngestOutcome::CompileError {
-            stderr: format!("clang aborted ({other:?}): {}", out.stderr),
-        }),
+        other => {
+            let _ = fs::remove_file(&raw_ll_path);
+            let _ = fs::remove_file(out_ll_path);
+            Ok(IngestOutcome::CompileError {
+                stderr: format!("{compiler_bin} aborted ({other:?}): {}", out.stderr),
+            })
+        }
     }
 }
 
@@ -759,8 +819,19 @@ mod tests {
         let dflags = normalize_flags_for_llvm(&entries[1].arguments, FlagProfile::DarwinClang);
         assert!(dflags.contains(&"-I./inc dir".to_string()));
         assert!(dflags.contains(&"-DFOO=1".to_string()));
+        assert!(dflags.contains(&"--target=aarch64-apple-darwin".to_string()));
+        assert!(dflags.contains(&"-gline-tables-only".to_string()));
         assert!(!dflags.iter().any(|f| f == "-arch" || f == "arm64"));
         assert!(!dflags.iter().any(|f| f.contains("mmacosx-version-min")));
+
+        let arm64e_args: Vec<String> = ["clang", "-arch", "arm64e", "-c", "ipc.c"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let arm64e_flags = normalize_flags_for_llvm(&arm64e_args, FlagProfile::DarwinClang);
+        assert!(arm64e_flags.contains(&"--target=aarch64-apple-darwin".to_string()));
+        assert!(arm64e_flags.contains(&"-gline-tables-only".to_string()));
+        assert!(!arm64e_flags.iter().any(|f| f == "-arch" || f == "arm64e"));
 
         // Verify live missing-header classification.
         let missing_c = dir.join("missing.c");

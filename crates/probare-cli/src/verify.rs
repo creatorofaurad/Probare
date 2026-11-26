@@ -94,7 +94,7 @@ pub fn run_verify_pipeline(opts: &VerifyCliOptions) -> Result<VerifyRunSummary, 
             if let Ok(src) = fs::read_to_string(&desc.path) {
                 let p_str = desc.path.to_string_lossy();
                 match desc.lang {
-                    Lang::C | Lang::Header => cg_builder.ingest_c_source(&p_str, &src),
+                    Lang::C | Lang::Cpp | Lang::Header => cg_builder.ingest_c_source(&p_str, &src),
                     Lang::Rust => cg_builder.ingest_rust_source(&p_str, &src),
                     Lang::LlvmIr => cg_builder.ingest_llvm_source_streaming(&p_str, &src),
                 }
@@ -525,7 +525,7 @@ fn verify_single_file_in_worker(
                 ),
             }
         }
-        "c" | "llvm-ir" => {
+        "c" | "cpp" | "llvm-ir" => {
             let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             let cdb_entry = cdb_index.get(&canon);
             let out_ll = tmp_ll_dir.join(format!("{}.ll", &sha256[..sha256.len().min(16)]));
@@ -533,6 +533,7 @@ fn verify_single_file_in_worker(
             let ingest = match ingest_c_or_ll(path, cdb_entry, profile, &out_ll, limits) {
                 Ok(v) => v,
                 Err(e) => {
+                    let _ = fs::remove_file(&out_ll);
                     return (
                         LedgerEntry {
                             file_path: path_str,

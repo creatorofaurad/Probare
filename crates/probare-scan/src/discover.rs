@@ -17,7 +17,9 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub enum Lang {
     /// C translation unit (`.c`).
     C,
-    /// C/C++ header file (`.h`).
+    /// C++ translation unit (`.cpp`, `.cc`, `.cxx`).
+    Cpp,
+    /// C/C++ header file (`.h`, `.hpp`).
     Header,
     /// Rust source file (`.rs`).
     Rust,
@@ -30,7 +32,8 @@ impl Lang {
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
             "c" => Some(Self::C),
-            "h" => Some(Self::Header),
+            "cpp" | "cc" | "cxx" => Some(Self::Cpp),
+            "h" | "hpp" => Some(Self::Header),
             "rs" => Some(Self::Rust),
             "ll" => Some(Self::LlvmIr),
             _ => None,
@@ -41,6 +44,7 @@ impl Lang {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::C => "c",
+            Self::Cpp => "cpp",
             Self::Header => "h",
             Self::Rust => "rust",
             Self::LlvmIr => "llvm-ir",
@@ -105,7 +109,7 @@ impl Default for DiscoverConfig {
 pub fn compute_priority_score(path: &Path, lang: Lang, size_bytes: u64) -> u32 {
     let mut score: u32 = match lang {
         Lang::LlvmIr => 400,
-        Lang::C => 350,
+        Lang::C | Lang::Cpp => 350,
         Lang::Rust => 300,
         Lang::Header => 100,
     };
@@ -270,6 +274,7 @@ mod tests {
         let _ = fs::create_dir_all(dir.join("crypto"));
         let _ = fs::create_dir_all(dir.join("target"));
         let _ = fs::write(dir.join("crypto/aes.c"), "int aes(int x) { return x; }\n");
+        let _ = fs::write(dir.join("libkern_obj.cpp"), "int obj_init(void) { return 1; }\n");
         let _ = fs::write(dir.join("util.rs"), "pub fn util() {}\n");
         let _ = fs::write(dir.join("mod.ll"), "define i32 @f() { ret i32 0 }\n");
         let _ = fs::write(dir.join("target/ignored.rs"), "fn ignored() {}\n");
@@ -280,7 +285,8 @@ mod tests {
             Err(e) => panic!("discover_files failed: {e}"),
         };
 
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.len(), 4);
+        assert!(found.iter().any(|d| d.lang == Lang::Cpp));
         assert!(found
             .iter()
             .all(|d| !d.path.to_string_lossy().contains("/target/")));

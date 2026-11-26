@@ -183,6 +183,7 @@ pub fn classify_symbol_tags(name: &str, is_public_api: bool) -> BTreeSet<Boundar
         "memcpy"
             | "memmove"
             | "memset"
+            | "bcopy"
             | "strcpy"
             | "strncpy"
             | "strcat"
@@ -190,6 +191,9 @@ pub fn classify_symbol_tags(name: &str, is_public_api: bool) -> BTreeSet<Boundar
             | "snprintf"
             | "sscanf"
             | "gets"
+            | "copyin"
+            | "copyout"
+            | "copyinstr"
             | "copy_from_user"
             | "copy_to_user"
             | "__copy_from_user"
@@ -200,6 +204,8 @@ pub fn classify_symbol_tags(name: &str, is_public_api: bool) -> BTreeSet<Boundar
             | "transmute"
     ) || lower.contains("copy_from_user")
         || lower.contains("copy_to_user")
+        || lower.starts_with("copyin")
+        || lower.starts_with("copyout")
         || lower.contains("llvm.memcpy")
         || lower.contains("llvm.memmove")
     {
@@ -215,12 +221,23 @@ pub fn classify_symbol_tags(name: &str, is_public_api: bool) -> BTreeSet<Boundar
             | "kmalloc"
             | "kzalloc"
             | "kfree"
+            | "kalloc"
+            | "kalloc_data"
+            | "kalloc_type"
+            | "kfree_data"
+            | "kfree_type"
+            | "zalloc"
+            | "zfree"
             | "vmalloc"
             | "vfree"
             | "kmem_cache_alloc"
             | "kmem_cache_free"
             | "dealloc"
-    ) {
+    ) || lower.starts_with("kalloc_")
+        || lower.starts_with("kfree_")
+        || lower.starts_with("zalloc_")
+        || lower.starts_with("zfree_")
+    {
         tags.insert(BoundaryTag::AllocSink);
         tags.insert(BoundaryTag::TrustBoundarySink);
     }
@@ -375,24 +392,36 @@ impl CallGraphBuilder {
         }
     }
 
-    /// Lightweight deterministic scanner extracting functions and direct calls from C source.
+    /// Lightweight deterministic scanner extracting functions and direct calls from C/C++ source.
+    ///
+    /// Handles single-line and multi-line K&R / BSD / XNU function definitions (where the return
+    /// type, parameter list, and opening `{` span multiple lines) and strips block comments.
     pub fn ingest_c_source(&mut self, file_path: &str, source: &str) {
         let mut current_fn: Option<(String, bool, BTreeSet<String>)> = None;
+        let mut pending_fn: Option<(String, bool)> = None;
+        let mut prev_line_static = false;
+        let mut in_block_comment = false;
         let mut brace_depth: i32 = 0;
 
         for raw_line in source.lines() {
-            let line = strip_line_comment(raw_line).trim();
+            let cleaned = strip_c_comments(raw_line, &mut in_block_comment);
+            let line = cleaned.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
 
             if brace_depth == 0 {
-                if let Some((fname, is_pub)) = detect_c_fn_header(line) {
+                if let Some((fname, is_pub_hdr)) = detect_c_fn_header(line) {
+                    let is_pub = is_pub_hdr && !prev_line_static;
+                    prev_line_static = false;
                     if line.contains('{') {
+                        pending_fn = None;
                         let delta = count_braces(line);
                         brace_depth += delta;
                         let mut calls = BTreeSet::new();
-                        collect_call_idents(line, &fname, &mut calls);
+                        if let Some(brace_pos) = line.find('{') {
+                            collect_call_idents(&line[brace_pos + 1..], &fname, &mut calls);
+                        }
                         if brace_depth <= 0 {
                             self.add_function(&fname, file_path, is_pub, calls);
                             brace_depth = 0;
@@ -400,7 +429,44 @@ impl CallGraphBuilder {
                             current_fn = Some((fname, is_pub, calls));
                         }
                         continue;
+                    } else if !line.ends_with(';') {
+                        pending_fn = Some((fname, is_pub));
+                        continue;
+                    } else {
+                        pending_fn = None;
+                        continue;
                     }
+                } else if pending_fn.is_some() {
+                    if line.contains('{') {
+                        if let Some((fname, is_pub)) = pending_fn.take() {
+                            let delta = count_braces(line);
+                            brace_depth += delta;
+                            let mut calls = BTreeSet::new();
+                            if let Some(brace_pos) = line.find('{') {
+                                collect_call_idents(&line[brace_pos + 1..], &fname, &mut calls);
+                            }
+                            if brace_depth <= 0 {
+                                self.add_function(&fname, file_path, is_pub, calls);
+                                brace_depth = 0;
+                            } else {
+                                current_fn = Some((fname, is_pub, calls));
+                            }
+                            prev_line_static = false;
+                            continue;
+                        }
+                    } else if line.ends_with(';') {
+                        pending_fn = None;
+                        prev_line_static = false;
+                        continue;
+                    } else {
+                        // Still inside multi-line parameter list of `pending_fn`.
+                        continue;
+                    }
+                } else if line.ends_with(';') || line.contains('{') || line.contains('}') {
+                    prev_line_static = false;
+                } else if line.split_whitespace().any(|t| t == "static") {
+                    prev_line_static = true;
+                    continue;
                 }
             } else if let Some((ref fname, _, ref mut calls)) = current_fn {
                 collect_call_idents(line, fname, calls);
@@ -409,6 +475,8 @@ impl CallGraphBuilder {
             brace_depth += count_braces(line);
             if brace_depth <= 0 {
                 brace_depth = 0;
+                pending_fn = None;
+                prev_line_static = false;
                 if let Some((fname, is_pub, calls)) = current_fn.take() {
                     self.add_function(&fname, file_path, is_pub, calls);
                 }
@@ -772,6 +840,54 @@ fn strip_line_comment(line: &str) -> &str {
     line.split("//").next().unwrap_or(line)
 }
 
+fn strip_c_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        if ch == '"' {
+            in_str = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn count_braces(line: &str) -> i32 {
     let mut delta = 0i32;
     let mut in_str = false;
@@ -813,7 +929,9 @@ fn detect_c_fn_header(line: &str) -> Option<(String, bool)> {
         return None;
     }
     let is_static = prefix.split_whitespace().any(|tok| tok == "static");
-    let raw_name = prefix.split_whitespace().last()?.trim_start_matches('*');
+    let raw_tok = prefix.split_whitespace().last()?.trim_start_matches('*');
+    // Support C++ qualified methods like `OSObject::release(...)` by keeping the valid identifier tail.
+    let raw_name = raw_tok.rsplit("::").next().unwrap_or(raw_tok);
     if is_valid_ident(raw_name) && !is_keyword(raw_name) {
         Some((raw_name.to_string(), !is_static))
     } else {
@@ -948,6 +1066,50 @@ static int dead_internal(int x) {
             Some(r) if r.tier == PriorityTier::Critical && r.reaches_sink && r.entry_distance == 0
         ));
         assert!(matches!(dead_row, Some(r) if r.tier == PriorityTier::Low));
+
+        // Regression test: multi-line XNU/BSD C function definitions + block comments + Darwin sinks.
+        let xnu_c = r#"
+/*
+ * Multi-line comment with fake_fn() { }
+ */
+static void
+xnu_copy_helper(
+    void *dst,
+    const void *src,
+    size_t len)
+{
+    copyin(src, dst, len);
+}
+
+kern_return_t
+mach_msg_ioctl_entry(
+    void *dst,
+    const void *src,
+    size_t len)
+{
+    xnu_copy_helper(dst, src, len);
+    return 0;
+}
+"#;
+        let mut xnu_builder = CallGraphBuilder::new();
+        xnu_builder.ingest_c_source("osfmk/ipc/ipc_kmsg.c", xnu_c);
+        let xnu_dir = dir.join("xnu_cg");
+        let xnu_cg = match xnu_builder.write_to_disk(&xnu_dir) {
+            Ok(g) => g,
+            Err(e) => panic!("xnu write_to_disk failed: {e}"),
+        };
+        assert!(xnu_cg.entry_points().contains(&"mach_msg_ioctl_entry".to_string()));
+        assert!(!xnu_cg.entry_points().contains(&"xnu_copy_helper".to_string()));
+        assert!(xnu_cg.trust_sinks().contains(&"copyin".to_string()));
+        let xnu_ranked = match xnu_cg.prioritize_entry_reachable() {
+            Ok(r) => r,
+            Err(e) => panic!("xnu prioritize failed: {e}"),
+        };
+        assert!(xnu_ranked.iter().any(|r| {
+            r.symbol == "mach_msg_ioctl_entry"
+                && r.tier == PriorityTier::Critical
+                && r.reached_sinks.contains("copyin")
+        }));
 
         let _ = fs::remove_dir_all(&dir);
     }
