@@ -6,6 +6,7 @@ pub mod pch;
 pub mod pipeline;
 pub mod repro;
 pub mod synthesize;
+pub mod verify;
 
 pub use pipeline::{
     driver_to_verdict_answer, model_value_to_interp_value, report_to_data, verify_function,

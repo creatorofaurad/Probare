@@ -1,6 +1,6 @@
 [package]
 name = "probare-report"
-description = "Versioned JSON and SARIF output"
+description = "Deterministic audit report compiler: SARIF 2.1.0, Markdown, plain-text, git dedup, and .pch v3 proof bundling"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,5 +14,8 @@ trust = "untrusted"
 workspace = true
 
 [dependencies]
+probare-compose = { path = "../probare-compose" }
 probare-core = { path = "../probare-core" }
+probare-evidence = { path = "../probare-evidence" }
+probare-repro = { path = "../probare-repro" }
 probare-verdict = { path = "../probare-verdict" }

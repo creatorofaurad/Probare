@@ -863,18 +863,23 @@ dependencies = [
  "probare-assume",
  "probare-c-frontend",
  "probare-codegen",
+ "probare-compose",
  "probare-core",
  "probare-driver",
  "probare-evidence",
+ "probare-graph",
  "probare-interp",
  "probare-ir",
  "probare-isa",
  "probare-kernel",
  "probare-llvm",
+ "probare-logic",
+ "probare-math",
  "probare-refine",
  "probare-report",
  "probare-repro",
  "probare-rust-frontend",
+ "probare-scan",
  "probare-sema",
  "probare-smt",
  "probare-solver",
@@ -940,7 +945,6 @@ dependencies = [
  "flate2",
  "hex",
  "probare-core",
- "probare-report",
  "probare-verdict",
  "tar",
 ]
@@ -1084,7 +1088,10 @@ dependencies = [
 name = "probare-report"
 version = "1.0.0"
 dependencies = [
+ "probare-compose",
  "probare-core",
+ "probare-evidence",
+ "probare-repro",
  "probare-verdict",
 ]
 

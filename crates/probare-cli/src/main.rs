@@ -19,6 +19,7 @@ commands:
   isa-check <file.elf> --isa <riscv64|x86_64|armv9>              verify binary instructions against formal ISA semantics
   kernel <tree_dir> [--policy <policy.toml>]                     modular whole-kernel verification and composition
   synthesize <file.rs|file.c> [--policy <policy.toml>] [--isa <ISA>] [-o <dir>]   verified compilation to ELF64 + .pch v3
+  verify <repo_or_dir> [--profile <kbuild|generic-make|darwin-clang>] [--max-ram-mb <MB>] [--report-format <sarif|markdown|text>] [--output <dir>] [--resume]
   verify-ll <file.ll> [--format text|json] [--unwind-bound <K>] [--solver <NAME>] [--unbounded]  verify an LLVM IR file (C path)
   version                                    print version information";
 
@@ -104,6 +105,8 @@ pub fn main() -> ExitCode {
         "isa-check" => run_isa_check_cmd(&args[1..]),
         "kernel" => run_kernel_cmd(&args[1..]),
         "synthesize" => run_synthesize_cmd(&args[1..]),
+        "verify" => run_verify_cmd(&args[1..]),
+        "_verify-worker" => run_verify_worker_cmd(&args[1..]),
         "verify-ll" => run_verify_ll(&args[1..]),
         _ => {
             eprintln!("{USAGE}");
@@ -1300,6 +1303,244 @@ fn run_isa_check_cmd(args: &[String]) -> ExitCode {
     } else {
         eprintln!("✗ ISA CHECK FAILED ({isa}): {}", out.reason);
         ExitCode::from(exit::REFUTED)
+    }
+}
+
+fn run_verify_cmd(args: &[String]) -> ExitCode {
+    let mut target: Option<std::path::PathBuf> = None;
+    let mut profile = probare_scan::FlagProfile::GenericMake;
+    let mut max_ram_mb: u64 = probare_scan::DEFAULT_MAX_RAM_MB;
+    let mut report_format = probare_report::ReportFormat::Sarif;
+    let mut output_dir: Option<std::path::PathBuf> = None;
+    let mut resume = false;
+    let mut fetch_dedup = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --profile");
+                    return ExitCode::from(exit::USAGE);
+                }
+                match probare_scan::FlagProfile::from_cli_str(&args[i + 1]) {
+                    Ok(p) => profile = p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with("--profile=") => {
+                match probare_scan::FlagProfile::from_cli_str(&arg["--profile=".len()..]) {
+                    Ok(p) => profile = p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 1;
+            }
+            "--max-ram-mb" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --max-ram-mb");
+                    return ExitCode::from(exit::USAGE);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) if v >= 128 => max_ram_mb = v,
+                    _ => {
+                        eprintln!("error: --max-ram-mb must be an integer >= 128");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with("--max-ram-mb=") => {
+                match arg["--max-ram-mb=".len()..].parse::<u64>() {
+                    Ok(v) if v >= 128 => max_ram_mb = v,
+                    _ => {
+                        eprintln!("error: --max-ram-mb must be an integer >= 128");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 1;
+            }
+            "--report-format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --report-format");
+                    return ExitCode::from(exit::USAGE);
+                }
+                match probare_report::ReportFormat::from_cli_str(&args[i + 1]) {
+                    Ok(f) => report_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with("--report-format=") => {
+                match probare_report::ReportFormat::from_cli_str(&arg["--report-format=".len()..]) {
+                    Ok(f) => report_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(exit::USAGE);
+                    }
+                }
+                i += 1;
+            }
+            "--output" | "-o" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for --output");
+                    return ExitCode::from(exit::USAGE);
+                }
+                output_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if arg.starts_with("--output=") => {
+                output_dir = Some(std::path::PathBuf::from(&arg["--output=".len()..]));
+                i += 1;
+            }
+            "--resume" => {
+                resume = true;
+                i += 1;
+            }
+            "--fetch-dedup" => {
+                fetch_dedup = true;
+                i += 1;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unrecognized flag '{arg}'");
+                return ExitCode::from(exit::USAGE);
+            }
+            path => {
+                if target.is_some() {
+                    eprintln!("error: multiple targets provided to verify");
+                    return ExitCode::from(exit::USAGE);
+                }
+                target = Some(std::path::PathBuf::from(path));
+                i += 1;
+            }
+        }
+    }
+
+    let Some(target_path) = target else {
+        eprintln!("error: missing <repo_or_dir> argument for verify\n{USAGE}");
+        return ExitCode::from(exit::USAGE);
+    };
+
+    let out_dir = output_dir.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("probare_verify_out_{}", std::process::id()))
+    });
+
+    let opts = probare_cli::verify::VerifyCliOptions {
+        target: target_path,
+        profile,
+        max_ram_mb,
+        report_format,
+        output_dir: out_dir,
+        resume,
+        fetch_dedup,
+    };
+
+    match probare_cli::verify::run_verify_pipeline(&opts) {
+        Ok(summary) => {
+            println!("✓ probare verify completed (deterministic / LLM-free)");
+            println!("  Discovered : {} files", summary.files_discovered);
+            println!("  Cached     : {} files (--resume)", summary.files_resumed_cached);
+            println!(
+                "  Processed  : {} files across {} recycled worker(s)",
+                summary.files_processed_now, summary.worker_batches_run
+            );
+            println!(
+                "  Skipped    : {} skipped(missing_headers)",
+                summary.files_skipped_missing_headers
+            );
+            println!(
+                "  Peak RSS   : {} MiB (limit {} MiB)",
+                summary.peak_worker_rss_kb.div_ceil(1024),
+                max_ram_mb
+            );
+            println!("  Findings   : {}", summary.findings_count);
+            println!(
+                "  Report     : {}",
+                summary.audit_bundle.primary_report_path.display()
+            );
+            println!(
+                "  PCH v3     : {}",
+                summary.audit_bundle.pch_v3_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: probare verify failed: {e}");
+            ExitCode::from(exit::ERROR)
+        }
+    }
+}
+
+fn run_verify_worker_cmd(args: &[String]) -> ExitCode {
+    let mut batch: Option<std::path::PathBuf> = None;
+    let mut result: Option<std::path::PathBuf> = None;
+    let mut profile = probare_scan::FlagProfile::GenericMake;
+    let mut max_ram_mb: u64 = probare_scan::DEFAULT_MAX_RAM_MB;
+    let mut output_dir: Option<std::path::PathBuf> = None;
+    let mut cdb_path: Option<std::path::PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--batch" if i + 1 < args.len() => {
+                batch = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--result" if i + 1 < args.len() => {
+                result = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                if let Ok(p) = probare_scan::FlagProfile::from_cli_str(&args[i + 1]) {
+                    profile = p;
+                }
+                i += 2;
+            }
+            "--max-ram-mb" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    max_ram_mb = v;
+                }
+                i += 2;
+            }
+            "--output" if i + 1 < args.len() => {
+                output_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--cdb" if i + 1 < args.len() => {
+                cdb_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let (Some(batch_p), Some(result_p), Some(out_p)) = (batch, result, output_dir) else {
+        eprintln!("error: _verify-worker requires --batch, --result, and --output");
+        return ExitCode::from(exit::USAGE);
+    };
+
+    match probare_cli::verify::run_verify_worker(
+        &batch_p,
+        &result_p,
+        profile,
+        max_ram_mb,
+        &out_p,
+        cdb_path.as_deref(),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: _verify-worker failed: {e}");
+            ExitCode::from(exit::ERROR)
+        }
     }
 }
 

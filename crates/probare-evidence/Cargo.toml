@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 probare-core = { path = "../probare-core" }
-probare-report = { path = "../probare-report" }
 probare-verdict = { path = "../probare-verdict" }
 ed25519-dalek = { version = "2.0", features = ["rand_core"] }
 flate2 = "1.0"

@@ -1,14 +1,32 @@
-//! Machine-readable output: JSON and SARIF (spec section 6).
+//! Machine-readable and human-readable deterministic audit report compiler (`probare-report`).
 //!
-//! The JSON schema is a public, versioned contract. Changing a field's
-//! meaning requires a new schema version, never an in-place edit.
+//! - [`json`] & [`sarif`]: Backward-compatible versioned schema v1 JSON & SARIF 2.1.0 emitters.
+//! - [`dedup`]: Intra-run deterministic deduplication and optional `git fetch` upstream resolution checks.
+//! - [`render`]: Pure template-and-AST report compiler generating structured SARIF 2.1.0, Markdown,
+//!   and plain-text audit packets bundled with Ed25519-signed `.pch` v3 proof certificates.
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero external dependencies, deterministic `BTreeMap`/`BTreeSet`.
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+/// Upstream git and intra-run deterministic finding deduplication.
+pub mod dedup;
 /// JSON emitter implementation.
 pub mod json;
+/// Pure template-and-AST Markdown, plain-text, SARIF 2.1.0, and `.pch` v3 bundle compiler.
+pub mod render;
 /// SARIF 2.1.0 emitter implementation.
 pub mod sarif;
 
+pub use dedup::{
+    check_upstream_dedup, deduplicate_findings, resolve_git_head_sha, DedupConfig, DedupStatus,
+};
 pub use json::{emit_json, escape_json};
+pub use render::{
+    emit_audit_bundle, render_markdown, render_sarif, render_text, seal_audit_packet_pch_v3,
+    AuditFinding, AuditPacket, EmittedAuditBundle, ReportFormat,
+};
 pub use sarif::emit_sarif;
 
 /// Version of the JSON report schema.
