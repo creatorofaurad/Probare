@@ -4,7 +4,7 @@
 //! Strictly deterministic, 100% LLM-free, enforces `--max-ram-mb` via `/proc/<pid>/status`
 //! `VmRSS` monitoring + `z3 -memory:<MB>` + process-group `SIGKILL` + 16-file worker recycling.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -16,12 +16,12 @@ use probare_report::{
     check_upstream_dedup, deduplicate_findings, emit_audit_bundle, resolve_git_head_sha,
     AuditFinding, AuditPacket, DedupConfig, DedupStatus, EmittedAuditBundle, ReportFormat,
 };
-use probare_scan::cdb::index_compile_commands;
+use probare_scan::cdb::index_compile_commands_for_files;
 use probare_scan::{
-    discover_files, hash_file_sha256, ingest_c_or_ll, plan_worker_batches, run_guarded_command,
-    should_recycle_worker, DiscoverConfig, FileDescriptor, FileStatus, FlagProfile,
-    GuardedTermination, IngestOutcome, Lang, Ledger, LedgerEntry, RssLimits, StreamFinding,
-    StreamingFindingsWriter,
+    current_process_rss_mb, discover_files, hash_file_sha256, ingest_c_or_ll, plan_worker_batches,
+    run_guarded_command, should_recycle_worker, DiscoverConfig, FileDescriptor, FileStatus,
+    FlagProfile, GuardedTermination, IngestOutcome, Lang, Ledger, LedgerEntry, RssLimits,
+    StreamFinding, StreamingFindingsWriter,
 };
 
 /// Unified CLI options for `probare verify`.
@@ -82,21 +82,21 @@ pub fn run_verify_pipeline(opts: &VerifyCliOptions) -> Result<VerifyRunSummary, 
     let mut descriptors = discover_files(&opts.target, &discover_cfg)
         .map_err(|e| format!("discovery failed: {e}"))?;
 
-    // 2. Build disk-backed call graph tagging entry points and trust-boundary sinks, then drop builder.
+    // 2. Build disk-backed call graph under strict coordinator RSS cap (zero full LLVM ASTs in RAM), then drop builder.
     let callgraph_dir = opts.output_dir.join("callgraph");
+    let cg_rss_cap_mb = (limits.max_ram_mb / 3).max(64);
     {
         let mut cg_builder = CallGraphBuilder::new();
         for desc in &descriptors {
+            if current_process_rss_mb() >= cg_rss_cap_mb {
+                break;
+            }
             if let Ok(src) = fs::read_to_string(&desc.path) {
                 let p_str = desc.path.to_string_lossy();
                 match desc.lang {
                     Lang::C | Lang::Header => cg_builder.ingest_c_source(&p_str, &src),
                     Lang::Rust => cg_builder.ingest_rust_source(&p_str, &src),
-                    Lang::LlvmIr => {
-                        if let Ok(m) = probare_llvm::parser::parse_module(&src) {
-                            cg_builder.ingest_llvm_module(&p_str, &m);
-                        }
-                    }
+                    Lang::LlvmIr => cg_builder.ingest_llvm_source_streaming(&p_str, &src),
                 }
             }
         }
@@ -129,26 +129,54 @@ pub fn run_verify_pipeline(opts: &VerifyCliOptions) -> Result<VerifyRunSummary, 
     fs::create_dir_all(&batches_dir)
         .map_err(|e| format!("failed creating '{}': {e}", batches_dir.display()))?;
 
-    let mut findings_writer = StreamingFindingsWriter::new(&opts.output_dir)
+    let mut findings_writer = StreamingFindingsWriter::open_with_resume(&opts.output_dir, opts.resume)
         .map_err(|e| format!("findings writer init failed: {e}"))?;
 
     let self_exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate current probare binary: {e}"))?;
 
-    // Track pending queue so any early RSS-recycled worker cleanly reschedules remaining files.
-    let mut pending_batches: Vec<Vec<FileDescriptor>> = initial_batches;
-    let mut batch_idx = 0usize;
+    // Track pending queue in a VecDeque so completed batches are freed immediately.
+    let mut pending_batches: VecDeque<Vec<FileDescriptor>> = VecDeque::from(initial_batches);
     let mut files_processed_now = 0usize;
     let mut worker_batches_run = 0usize;
     let mut peak_worker_rss_kb = 0u64;
     let mut all_findings: Vec<AuditFinding> = Vec::new();
     let mut finding_seq = 1usize;
 
+    // On `--resume`, restore prior findings for still-cached files so SARIF/MD/Text/.pch v3 are byte-identical.
+    if opts.resume {
+        for sf in findings_writer.findings().iter().cloned() {
+            if ledger.get(&sf.file_path).is_some() {
+                all_findings.push(AuditFinding {
+                    id: format!("PRB-{finding_seq:04}"),
+                    file_path: sf.file_path,
+                    line: sf.line,
+                    commit_sha: commit_sha.clone(),
+                    function_name: sf.function_name,
+                    obligation_label: sf.rule_id,
+                    obligation_kind: sf.obligation_kind,
+                    severity: if sf.confirmed {
+                        "critical".to_string()
+                    } else {
+                        "high".to_string()
+                    },
+                    confirmed_defect: sf.confirmed,
+                    root_cause: sf.message,
+                    composed_trace: None,
+                    regression_test_path: None,
+                    regression_test_source: None,
+                    sanitizer_log: None,
+                    pch_v3_path: None,
+                    pch_v3_sha256: None,
+                });
+                finding_seq += 1;
+            }
+        }
+    }
+
     let cdb_path = opts.target.join("compile_commands.json");
 
-    while batch_idx < pending_batches.len() {
-        let batch = pending_batches[batch_idx].clone();
-        batch_idx += 1;
+    while let Some(batch) = pending_batches.pop_front() {
         if batch.is_empty() {
             continue;
         }
@@ -249,11 +277,11 @@ pub fn run_verify_pipeline(opts: &VerifyCliOptions) -> Result<VerifyRunSummary, 
         if !uncompleted.is_empty() {
             match guarded.termination {
                 GuardedTermination::RssExceeded { .. } if !completed_in_batch.is_empty() => {
-                    pending_batches.push(uncompleted);
+                    pending_batches.push_front(uncompleted);
                 }
                 GuardedTermination::Completed(Some(0)) if !completed_in_batch.is_empty() => {
                     // Worker voluntarily recycled early on per-worker RSS threshold!
-                    pending_batches.push(uncompleted);
+                    pending_batches.push_front(uncompleted);
                 }
                 other => {
                     // Record remaining files cleanly as timeout/error so run makes forward progress with 0 panics.
@@ -347,14 +375,30 @@ pub fn run_verify_worker(
 ) -> Result<(), String> {
     let limits = RssLimits::from_max_ram_mb(max_ram_mb);
     let profile_salt = format!("{}:{}", profile.as_str(), probare_core::VECTOR_B_SPEC_VERSION);
+
+    // Pre-read only this worker's <=16 batch paths so CDB streaming uses O(16) RAM even on 500 MB CDBs!
+    let mf = File::open(batch_manifest)
+        .map_err(|e| format!("open batch manifest '{}': {e}", batch_manifest.display()))?;
+    let mut batch_items: Vec<(String, PathBuf)> = Vec::new();
+    let mut wanted_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for line_res in BufReader::new(mf).lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        if let Some((lang_str, path_str)) = line.split_once('\t') {
+            let p = PathBuf::from(path_str);
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            wanted_paths.insert(p.clone());
+            wanted_paths.insert(canon);
+            batch_items.push((lang_str.to_string(), p));
+        }
+    }
+
     let cdb_index = match cdb_path {
-        Some(p) if p.is_file() => index_compile_commands(p).unwrap_or_default(),
+        Some(p) if p.is_file() => index_compile_commands_for_files(p, &wanted_paths).unwrap_or_default(),
         _ => BTreeMap::new(),
     };
 
-    let mf = File::open(batch_manifest)
-        .map_err(|e| format!("open batch manifest '{}': {e}", batch_manifest.display()))?;
-    let reader = BufReader::new(mf);
     let mut out_w = BufWriter::new(
         File::create(result_path)
             .map_err(|e| format!("create worker result '{}': {e}", result_path.display()))?,
@@ -364,28 +408,17 @@ pub fn run_verify_worker(
     let _ = fs::create_dir_all(&tmp_ll_dir);
 
     let self_pid = std::process::id();
-    let mut processed = 0usize;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
+    for (processed, (lang_str, path)) in batch_items.into_iter().enumerate() {
         if processed > 0 && should_recycle_worker(processed, self_pid, &limits).is_some() {
             break;
         }
 
-        let Some((lang_str, path_str)) = line.split_once('\t') else {
-            continue;
-        };
-        let path = PathBuf::from(path_str);
         let sha = hash_file_sha256(&path, &profile_salt).unwrap_or_default();
 
         let (entry, findings) = verify_single_file_in_worker(
             &path,
-            lang_str,
+            &lang_str,
             &sha,
             profile,
             &limits,
@@ -411,7 +444,6 @@ pub fn run_verify_worker(
             .map_err(|e| format!("write finding line: {e}"))?;
         }
         out_w.flush().map_err(|e| format!("flush worker output: {e}"))?;
-        processed += 1;
     }
 
     Ok(())

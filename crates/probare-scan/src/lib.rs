@@ -14,8 +14,9 @@ pub mod rss_guard;
 use std::fmt;
 
 pub use cdb::{
-    detect_missing_header, ingest_c_or_ll, normalize_flags_for_llvm, parse_compile_commands,
-    split_shell_command, stream_compile_commands, CompileCommand, FlagProfile, IngestOutcome,
+    detect_missing_header, index_compile_commands, index_compile_commands_for_files,
+    ingest_c_or_ll, normalize_flags_for_llvm, parse_compile_commands, split_shell_command,
+    stream_compile_commands, CompileCommand, FlagProfile, IngestOutcome,
 };
 pub use discover::{
     compute_priority_score, discover_files, DiscoverConfig, FileDescriptor, Lang,

@@ -20,6 +20,13 @@ probare-kernel = { path = "../probare-kernel" }
 probare-llvm = { path = "../probare-llvm" }
 probare-evidence = { path = "../probare-evidence" }
 probare-verify = { path = "../probare-verify" }
+probare-scan = { path = "../probare-scan" }
+probare-graph = { path = "../probare-graph" }
+probare-math = { path = "../probare-math" }
+probare-logic = { path = "../probare-logic" }
+probare-compose = { path = "../probare-compose" }
+probare-repro = { path = "../probare-repro" }
+probare-report = { path = "../probare-report" }
 
 [lints.rust]
 unsafe_code = "forbid"

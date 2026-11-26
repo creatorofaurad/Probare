@@ -374,4 +374,65 @@ mod tests {
             Some(RecycleReason::BatchLimitReached(WORKER_RECYCLE_BATCH))
         );
     }
+
+    #[test]
+    fn test_rss_guard_kills_memory_hungry_subprocess_before_oom() {
+        let dir = std::env::temp_dir().join(format!("probare_rss_oom_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        // Compile a tiny native C binary that allocates and touches 128 MiB incrementally.
+        let c_src = dir.join("rss_hog.c");
+        let bin = dir.join("rss_hog.bin");
+        let _ = fs::write(
+            &c_src,
+            r#"#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(void) {
+    for (int i = 0; i < 32; i++) {
+        size_t chunk = 4U * 1024U * 1024U;
+        char *p = (char *)malloc(chunk);
+        if (!p) return 1;
+        memset(p, (i & 0x7f) + 1, chunk);
+        usleep(25000);
+    }
+    return 0;
+}
+"#,
+        );
+        let cc = Command::new("clang")
+            .args(["-O0"])
+            .arg(&c_src)
+            .arg("-o")
+            .arg(&bin)
+            .status();
+        assert!(matches!(cc, Ok(s) if s.success()), "clang failed compiling rss_hog.c");
+
+        let tight_limits = RssLimits {
+            max_ram_mb: 1024,
+            worker_rss_cap_mb: 24,
+            solver_mem_mb: 24,
+            command_timeout: Duration::from_secs(10),
+        };
+        let mut cmd = Command::new(&bin);
+        let out = match run_guarded_command(&mut cmd, &tight_limits) {
+            Ok(o) => o,
+            Err(e) => panic!("run_guarded_command failed: {e}"),
+        };
+
+        assert!(
+            matches!(
+                out.termination,
+                GuardedTermination::RssExceeded {
+                    observed_mb,
+                    limit_mb: 24
+                } if observed_mb > 24
+            ),
+            "expected GuardedTermination::RssExceeded before OOM, got {:?}",
+            out.termination
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

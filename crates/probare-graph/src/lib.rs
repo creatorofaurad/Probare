@@ -323,6 +323,58 @@ impl CallGraphBuilder {
         }
     }
 
+    /// Zero-AST streaming line-by-line LLVM IR call-graph extractor (`O(1)` working memory).
+    pub fn ingest_llvm_source_streaming(&mut self, file_path: &str, ir_src: &str) {
+        let mut current: Option<(String, bool, BTreeSet<String>)> = None;
+
+        for raw_line in ir_src.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with("define ") {
+                if let Some((fname, is_pub, calls)) = current.take() {
+                    self.add_function(&fname, file_path, is_pub, calls);
+                }
+                if let Some(at_pos) = line.find('@') {
+                    let after = &line[at_pos + 1..];
+                    let fname: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.' | '-'))
+                        .collect();
+                    if !fname.is_empty() {
+                        let is_pub = !line.contains("internal ")
+                            && !line.contains("private ")
+                            && !fname.starts_with("__");
+                        current = Some((fname, is_pub, BTreeSet::new()));
+                    }
+                }
+            } else if line == "}" {
+                if let Some((fname, is_pub, calls)) = current.take() {
+                    self.add_function(&fname, file_path, is_pub, calls);
+                }
+            } else if let Some((_, _, ref mut calls)) = current {
+                if line.contains("call ") {
+                    if let Some(at_pos) = line.find('@') {
+                        let after = &line[at_pos + 1..];
+                        let callee: String = after
+                            .chars()
+                            .take_while(|c| {
+                                c.is_ascii_alphanumeric() || matches!(*c, '_' | '.' | '-')
+                            })
+                            .collect();
+                        if !callee.is_empty() {
+                            calls.insert(callee);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((fname, is_pub, calls)) = current.take() {
+            self.add_function(&fname, file_path, is_pub, calls);
+        }
+    }
+
     /// Lightweight deterministic scanner extracting functions and direct calls from C source.
     pub fn ingest_c_source(&mut self, file_path: &str, source: &str) {
         let mut current_fn: Option<(String, bool, BTreeSet<String>)> = None;

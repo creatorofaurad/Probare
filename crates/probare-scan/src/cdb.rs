@@ -230,6 +230,32 @@ pub fn index_compile_commands(path: &Path) -> Result<BTreeMap<PathBuf, CompileCo
     Ok(map)
 }
 
+/// Streams `compile_commands.json` in constant memory and retains ONLY entries matching `wanted`
+/// (e.g. a recycled worker's 16-file batch), keeping memory `O(|wanted|)` even on 500 MB CDBs.
+pub fn index_compile_commands_for_files(
+    path: &Path,
+    wanted: &std::collections::BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, CompileCommand>, ScanError> {
+    let mut map = BTreeMap::new();
+    if wanted.is_empty() {
+        return Ok(map);
+    }
+    stream_compile_commands(path, |entry| {
+        let resolved = entry.resolved_file();
+        if wanted.contains(&resolved) {
+            map.insert(resolved, entry);
+            return Ok(());
+        }
+        if let Ok(canon) = fs::canonicalize(&resolved) {
+            if wanted.contains(&canon) {
+                map.insert(canon, entry);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(map)
+}
+
 fn parse_single_cdb_object(obj: &str) -> Result<CompileCommand, ScanError> {
     let bytes = obj.as_bytes();
     let mut pos = 0usize;

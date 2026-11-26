@@ -282,6 +282,34 @@ pub struct StreamFinding {
     pub confirmed: bool,
 }
 
+impl StreamFinding {
+    /// Parses a canonical JSONL line emitted by [`StreamingFindingsWriter::push`].
+    pub fn from_json_line(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+            return None;
+        }
+        let file_path = extract_json_str_field(trimmed, "file_path")?;
+        let function_name = extract_json_str_field(trimmed, "function_name")?;
+        let rule_id = extract_json_str_field(trimmed, "rule_id")?;
+        let level = extract_json_str_field(trimmed, "level")?;
+        let obligation_kind = extract_json_str_field(trimmed, "obligation_kind")?;
+        let message = extract_json_str_field(trimmed, "message").unwrap_or_default();
+        let line = extract_json_usize_field(trimmed, "line").unwrap_or(1) as u32;
+        let confirmed = trimmed.contains("\"confirmed\":true");
+        Some(Self {
+            file_path,
+            line,
+            function_name,
+            rule_id,
+            level,
+            message,
+            obligation_kind,
+            confirmed,
+        })
+    }
+}
+
 /// Incremental streaming writer for `findings.jsonl`, `findings.json`, and `findings.sarif`.
 #[derive(Debug)]
 pub struct StreamingFindingsWriter {
@@ -291,14 +319,38 @@ pub struct StreamingFindingsWriter {
 }
 
 impl StreamingFindingsWriter {
-    /// Initializes a streaming findings writer in `out_dir`.
+    /// Initializes a streaming findings writer in `out_dir` (fresh run).
     pub fn new(out_dir: &Path) -> Result<Self, ScanError> {
+        Self::open_with_resume(out_dir, false)
+    }
+
+    /// Initializes a streaming findings writer in `out_dir`.
+    ///
+    /// When `resume == true`, replays previously persisted findings from `findings.jsonl`
+    /// so deterministic `--resume` runs emit identical reports and `.pch` v3 certificates.
+    /// When `resume == false`, truncates any stale `findings.jsonl`.
+    pub fn open_with_resume(out_dir: &Path, resume: bool) -> Result<Self, ScanError> {
         fs::create_dir_all(out_dir)?;
         let jsonl_path = out_dir.join("findings.jsonl");
+        let mut findings = Vec::new();
+        if resume && jsonl_path.is_file() {
+            let file = File::open(&jsonl_path)?;
+            let reader = BufReader::new(file);
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                if let Some(sf) = StreamFinding::from_json_line(&line) {
+                    findings.push(sf);
+                }
+            }
+        } else if !resume && jsonl_path.is_file() {
+            let _ = fs::remove_file(&jsonl_path);
+        }
         Ok(Self {
             out_dir: out_dir.to_path_buf(),
             jsonl_path,
-            findings: Vec::new(),
+            findings,
         })
     }
 
