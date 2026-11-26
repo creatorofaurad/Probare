@@ -966,6 +966,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "probare-graph"
+version = "1.0.0"
+dependencies = [
+ "probare-core",
+ "probare-llvm",
+]
+
+[[package]]
 name = "probare-houdini"
 version = "1.1.0"
 dependencies = [
@@ -1063,6 +1071,13 @@ version = "1.1.0"
 dependencies = [
  "probare-core",
  "probare-ir",
+]
+
+[[package]]
+name = "probare-scan"
+version = "1.0.0"
+dependencies = [
+ "probare-core",
 ]
 
 [[package]]

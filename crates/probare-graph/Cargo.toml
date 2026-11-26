@@ -1,0 +1,18 @@
+[package]
+name = "probare-graph"
+description = "Disk-backed deterministic call graph tagging public API entry points and trust-boundary sinks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-llvm = { path = "../probare-llvm" }
