@@ -1,6 +1,6 @@
 //! SMT-LIB 2 string emitter for logic IR terms, formulas, and queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use probare_core::mutant;
 use probare_ir::{Formula, Sort, Term};
@@ -56,159 +56,482 @@ pub fn emit_sort(sort: &Sort) -> String {
     }
 }
 
+/// Two-pass DAG `let`-compressing SMT-LIB 2 emitter preventing exponential blowup on
+/// shared `Term` and `Formula` subexpressions (e.g. interprocedurally inlined memory arrays).
+struct DagEmitter<'a> {
+    reserved: &'a BTreeMap<String, Sort>,
+    term_counts: HashMap<&'a Term, usize>,
+    formula_counts: HashMap<&'a Formula, usize>,
+    term_bindings: HashMap<&'a Term, String>,
+    formula_bindings: HashMap<&'a Formula, String>,
+    binding_defs: Vec<(String, String)>,
+    next_id: usize,
+    quantifier_depth: usize,
+    compress: bool,
+}
+
+impl<'a> DagEmitter<'a> {
+    fn new(reserved: &'a BTreeMap<String, Sort>, compress: bool) -> Self {
+        Self {
+            reserved,
+            term_counts: HashMap::new(),
+            formula_counts: HashMap::new(),
+            term_bindings: HashMap::new(),
+            formula_bindings: HashMap::new(),
+            binding_defs: Vec::new(),
+            next_id: 0,
+            quantifier_depth: 0,
+            compress,
+        }
+    }
+
+    fn fresh_name(&mut self, prefix: &str) -> String {
+        loop {
+            self.next_id += 1;
+            let cand = format!("__dag_{prefix}{}", self.next_id);
+            if !self.reserved.contains_key(&cand) {
+                return cand;
+            }
+        }
+    }
+
+    fn is_leaf_term(term: &Term) -> bool {
+        matches!(
+            term,
+            Term::Var(_, _) | Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _)
+        )
+    }
+
+    fn is_leaf_formula(formula: &Formula) -> bool {
+        matches!(formula, Formula::True | Formula::False | Formula::Var(_))
+    }
+
+    /// Pass 1: count DAG in-degree of every compound `Term` without re-traversing
+    /// already-duplicated subtrees (prevents exponential Pass-1 walks on cloned `Box<Term>`).
+    fn count_term(&mut self, term: &'a Term) {
+        if self.quantifier_depth > 0 {
+            return;
+        }
+        if !Self::is_leaf_term(term) {
+            let entry = self.term_counts.entry(term).or_insert(0);
+            *entry += 1;
+            if *entry > 1 {
+                return;
+            }
+        }
+        match term {
+            Term::Var(_, _) | Term::BoolLit(_) | Term::BitVecLit(_, _) | Term::BigBitVecLit(_, _) => {}
+            Term::BVAdd(a, b)
+            | Term::BVSub(a, b)
+            | Term::BVMul(a, b)
+            | Term::BVUDiv(a, b)
+            | Term::BVSDiv(a, b)
+            | Term::BVURem(a, b)
+            | Term::BVSRem(a, b)
+            | Term::BVAnd(a, b)
+            | Term::BVOr(a, b)
+            | Term::BVXor(a, b)
+            | Term::BVShl(a, b)
+            | Term::BVLshr(a, b)
+            | Term::BVAshr(a, b)
+            | Term::Select(a, b)
+            | Term::BVConcat(a, b) => {
+                self.count_term(a);
+                self.count_term(b);
+            }
+            Term::BVNeg(a)
+            | Term::BVNot(a)
+            | Term::ZeroExtend(_, a)
+            | Term::SignExtend(_, a)
+            | Term::Extract(_, _, a) => {
+                self.count_term(a);
+            }
+            Term::Store(a, b, c) | Term::Fma(a, b, c) => {
+                self.count_term(a);
+                self.count_term(b);
+                self.count_term(c);
+            }
+            Term::Ite(c, a, b) => {
+                self.count_formula(c);
+                self.count_term(a);
+                self.count_term(b);
+            }
+        }
+    }
+
+    fn count_formula(&mut self, formula: &'a Formula) {
+        if self.quantifier_depth > 0 {
+            return;
+        }
+        if !Self::is_leaf_formula(formula)
+            && !matches!(formula, Formula::Forall { .. } | Formula::Exists { .. })
+        {
+            let entry = self.formula_counts.entry(formula).or_insert(0);
+            *entry += 1;
+            if *entry > 1 {
+                return;
+            }
+        }
+        match formula {
+            Formula::True | Formula::False | Formula::Var(_) => {}
+            Formula::Not(p) => self.count_formula(p),
+            Formula::And(list) | Formula::Or(list) => {
+                for f in list {
+                    self.count_formula(f);
+                }
+            }
+            Formula::Implies(a, b) | Formula::Iff(a, b) => {
+                self.count_formula(a);
+                self.count_formula(b);
+            }
+            Formula::Eq(a, b)
+            | Formula::BvULt(a, b)
+            | Formula::BvULe(a, b)
+            | Formula::BvUGt(a, b)
+            | Formula::BvUGe(a, b)
+            | Formula::BvSLt(a, b)
+            | Formula::BvSLe(a, b)
+            | Formula::BvSGt(a, b)
+            | Formula::BvSGe(a, b) => {
+                self.count_term(a);
+                self.count_term(b);
+            }
+            Formula::Forall { .. } | Formula::Exists { .. } => {}
+        }
+    }
+
+    fn emit_term(&mut self, term: &'a Term) -> String {
+        if self.compress && self.quantifier_depth == 0 && !Self::is_leaf_term(term) {
+            if let Some(existing) = self.term_bindings.get(term) {
+                return existing.clone();
+            }
+            if self.term_counts.get(term).copied().unwrap_or(0) > 1 {
+                let body = self.emit_term_raw(term);
+                let name = self.fresh_name("t");
+                self.term_bindings.insert(term, name.clone());
+                self.binding_defs.push((name.clone(), body));
+                return name;
+            }
+        }
+        self.emit_term_raw(term)
+    }
+
+    fn emit_term_raw(&mut self, term: &'a Term) -> String {
+        match term {
+            Term::Var(name, _) => format_symbol(name),
+            Term::BoolLit(true) => "true".to_string(),
+            Term::BoolLit(false) => "false".to_string(),
+            Term::BitVecLit(v, w) => {
+                let width = mutant!("M108", w + 1, *w);
+                format!("(_ bv{v} {width})")
+            }
+            Term::BigBitVecLit(bv, w) => bv.to_smt_hex(*w),
+
+            Term::BVAdd(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                if mutant!("M49", true, false) {
+                    format!("(bvsub {sa} {sb})")
+                } else {
+                    format!("(bvadd {sa} {sb})")
+                }
+            }
+            Term::BVSub(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvsub {sa} {sb})")
+            }
+            Term::BVMul(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvmul {sa} {sb})")
+            }
+            Term::BVUDiv(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvudiv {sa} {sb})")
+            }
+            Term::BVSDiv(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                if mutant!("M92", true, false) {
+                    format!("(bvudiv {sa} {sb})")
+                } else {
+                    format!("(bvsdiv {sa} {sb})")
+                }
+            }
+            Term::BVURem(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvurem {sa} {sb})")
+            }
+            Term::BVSRem(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvsrem {sa} {sb})")
+            }
+            Term::BVNeg(a) => {
+                let sa = self.emit_term(a);
+                format!("(bvneg {sa})")
+            }
+
+            Term::BVAnd(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvand {sa} {sb})")
+            }
+            Term::BVOr(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvor {sa} {sb})")
+            }
+            Term::BVXor(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvxor {sa} {sb})")
+            }
+            Term::BVNot(a) => {
+                let sa = self.emit_term(a);
+                format!("(bvnot {sa})")
+            }
+            Term::BVShl(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvshl {sa} {sb})")
+            }
+            Term::BVLshr(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                if mutant!("M93", true, false) {
+                    format!("(bvashr {sa} {sb})")
+                } else {
+                    format!("(bvlshr {sa} {sb})")
+                }
+            }
+            Term::BVAshr(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                if mutant!("M93", true, false) {
+                    format!("(bvlshr {sa} {sb})")
+                } else {
+                    format!("(bvashr {sa} {sb})")
+                }
+            }
+
+            Term::ZeroExtend(k, a) => {
+                let sa = self.emit_term(a);
+                format!("((_ zero_extend {k}) {sa})")
+            }
+            Term::SignExtend(k, a) => {
+                let sa = self.emit_term(a);
+                format!("((_ sign_extend {k}) {sa})")
+            }
+            Term::Extract(hi, lo, a) => {
+                let sa = self.emit_term(a);
+                format!("((_ extract {hi} {lo}) {sa})")
+            }
+
+            Term::Select(arr, idx) => {
+                let sa = self.emit_term(arr);
+                let si = self.emit_term(idx);
+                format!("(select {sa} {si})")
+            }
+            Term::Store(arr, idx, val) => {
+                let sa = self.emit_term(arr);
+                let si = self.emit_term(idx);
+                let sv = self.emit_term(val);
+                format!("(store {sa} {si} {sv})")
+            }
+            Term::BVConcat(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(concat {sa} {sb})")
+            }
+            Term::Ite(c, a, b) => {
+                let sc = self.emit_formula(c);
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(ite {sc} {sa} {sb})")
+            }
+            Term::Fma(a, b, c) => crate::fp_emitter::emit_fp_fma_round_nearest(a, b, c),
+        }
+    }
+
+    fn emit_formula(&mut self, formula: &'a Formula) -> String {
+        if self.compress
+            && self.quantifier_depth == 0
+            && !Self::is_leaf_formula(formula)
+            && !matches!(formula, Formula::Forall { .. } | Formula::Exists { .. })
+        {
+            if let Some(existing) = self.formula_bindings.get(formula) {
+                return existing.clone();
+            }
+            if self.formula_counts.get(formula).copied().unwrap_or(0) > 1 {
+                let body = self.emit_formula_raw(formula);
+                let name = self.fresh_name("f");
+                self.formula_bindings.insert(formula, name.clone());
+                self.binding_defs.push((name.clone(), body));
+                return name;
+            }
+        }
+        self.emit_formula_raw(formula)
+    }
+
+    fn emit_formula_raw(&mut self, formula: &'a Formula) -> String {
+        match formula {
+            Formula::True => {
+                if mutant!("M47", true, false) {
+                    "false".to_string()
+                } else {
+                    "true".to_string()
+                }
+            }
+            Formula::False => {
+                if mutant!("M47", true, false) {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            Formula::Var(name) => format_symbol(name),
+            Formula::Not(p) => {
+                let sp = self.emit_formula(p);
+                format!("(not {sp})")
+            }
+            Formula::And(list) => {
+                if list.is_empty() {
+                    "true".to_string()
+                } else if list.len() == 1 {
+                    self.emit_formula(&list[0])
+                } else {
+                    let parts: Vec<String> = list.iter().map(|f| self.emit_formula(f)).collect();
+                    format!("(and {})", parts.join(" "))
+                }
+            }
+            Formula::Or(list) => {
+                if list.is_empty() {
+                    "false".to_string()
+                } else if list.len() == 1 {
+                    self.emit_formula(&list[0])
+                } else {
+                    let parts: Vec<String> = list.iter().map(|f| self.emit_formula(f)).collect();
+                    format!("(or {})", parts.join(" "))
+                }
+            }
+            Formula::Implies(a, b) => {
+                let sa = self.emit_formula(a);
+                let sb = self.emit_formula(b);
+                format!("(=> {sa} {sb})")
+            }
+            Formula::Iff(a, b) => {
+                let sa = self.emit_formula(a);
+                let sb = self.emit_formula(b);
+                format!("(= {sa} {sb})")
+            }
+            Formula::Eq(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(= {sa} {sb})")
+            }
+
+            Formula::BvULt(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                if mutant!("M50", true, false) {
+                    format!("(bvule {sa} {sb})")
+                } else if mutant!("M107", true, false) {
+                    format!("(bvslt {sa} {sb})")
+                } else {
+                    format!("(bvult {sa} {sb})")
+                }
+            }
+            Formula::BvULe(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvule {sa} {sb})")
+            }
+            Formula::BvUGt(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvugt {sa} {sb})")
+            }
+            Formula::BvUGe(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvuge {sa} {sb})")
+            }
+
+            Formula::BvSLt(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvslt {sa} {sb})")
+            }
+            Formula::BvSLe(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvsle {sa} {sb})")
+            }
+            Formula::BvSGt(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvsgt {sa} {sb})")
+            }
+            Formula::BvSGe(a, b) => {
+                let sa = self.emit_term(a);
+                let sb = self.emit_term(b);
+                format!("(bvsge {sa} {sb})")
+            }
+
+            Formula::Forall { var, sort, body } => {
+                self.quantifier_depth += 1;
+                let s_body = self.emit_formula(body);
+                self.quantifier_depth -= 1;
+                format!("(forall (({} {})) {s_body})", format_symbol(var), emit_sort(sort))
+            }
+            Formula::Exists { var, sort, body } => {
+                self.quantifier_depth += 1;
+                let s_body = self.emit_formula(body);
+                self.quantifier_depth -= 1;
+                format!("(exists (({} {})) {s_body})", format_symbol(var), emit_sort(sort))
+            }
+        }
+    }
+
+    fn emit_formula_with_lets(formula: &'a Formula, reserved: &'a BTreeMap<String, Sort>) -> String {
+        let mut dag = Self::new(reserved, true);
+        dag.count_formula(formula);
+        let root = dag.emit_formula(formula);
+        if dag.binding_defs.is_empty() {
+            return root;
+        }
+        let mut out = String::new();
+        for (name, def) in &dag.binding_defs {
+            out.push_str("(let ((");
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(def);
+            out.push_str(")) ");
+        }
+        out.push_str(&root);
+        for _ in 0..dag.binding_defs.len() {
+            out.push(')');
+        }
+        out
+    }
+}
+
 /// Emits an SMT-LIB 2 term.
 pub fn emit_term(term: &Term) -> String {
-    match term {
-        Term::Var(name, _) => format_symbol(name),
-        Term::BoolLit(true) => "true".to_string(),
-        Term::BoolLit(false) => "false".to_string(),
-        Term::BitVecLit(v, w) => {
-            let width = mutant!("M108", w + 1, *w);
-            format!("(_ bv{v} {width})")
-        }
-        Term::BigBitVecLit(bv, w) => bv.to_smt_hex(*w),
-
-        Term::BVAdd(a, b) => {
-            if mutant!("M49", true, false) {
-                format!("(bvsub {} {})", emit_term(a), emit_term(b))
-            } else {
-                format!("(bvadd {} {})", emit_term(a), emit_term(b))
-            }
-        }
-        Term::BVSub(a, b) => format!("(bvsub {} {})", emit_term(a), emit_term(b)),
-        Term::BVMul(a, b) => format!("(bvmul {} {})", emit_term(a), emit_term(b)),
-        Term::BVUDiv(a, b) => format!("(bvudiv {} {})", emit_term(a), emit_term(b)),
-        Term::BVSDiv(a, b) => {
-            if mutant!("M92", true, false) {
-                format!("(bvudiv {} {})", emit_term(a), emit_term(b))
-            } else {
-                format!("(bvsdiv {} {})", emit_term(a), emit_term(b))
-            }
-        }
-        Term::BVURem(a, b) => format!("(bvurem {} {})", emit_term(a), emit_term(b)),
-        Term::BVSRem(a, b) => format!("(bvsrem {} {})", emit_term(a), emit_term(b)),
-        Term::BVNeg(a) => format!("(bvneg {})", emit_term(a)),
-
-        Term::BVAnd(a, b) => format!("(bvand {} {})", emit_term(a), emit_term(b)),
-        Term::BVOr(a, b) => format!("(bvor {} {})", emit_term(a), emit_term(b)),
-        Term::BVXor(a, b) => format!("(bvxor {} {})", emit_term(a), emit_term(b)),
-        Term::BVNot(a) => format!("(bvnot {})", emit_term(a)),
-        Term::BVShl(a, b) => format!("(bvshl {} {})", emit_term(a), emit_term(b)),
-        Term::BVLshr(a, b) => {
-            if mutant!("M93", true, false) {
-                format!("(bvashr {} {})", emit_term(a), emit_term(b))
-            } else {
-                format!("(bvlshr {} {})", emit_term(a), emit_term(b))
-            }
-        }
-        Term::BVAshr(a, b) => {
-            if mutant!("M93", true, false) {
-                format!("(bvlshr {} {})", emit_term(a), emit_term(b))
-            } else {
-                format!("(bvashr {} {})", emit_term(a), emit_term(b))
-            }
-        }
-
-        Term::ZeroExtend(k, a) => format!("((_ zero_extend {k}) {})", emit_term(a)),
-        Term::SignExtend(k, a) => format!("((_ sign_extend {k}) {})", emit_term(a)),
-        Term::Extract(hi, lo, a) => format!("((_ extract {hi} {lo}) {})", emit_term(a)),
-
-        Term::Select(arr, idx) => format!("(select {} {})", emit_term(arr), emit_term(idx)),
-        Term::Store(arr, idx, val) => format!(
-            "(store {} {} {})",
-            emit_term(arr),
-            emit_term(idx),
-            emit_term(val)
-        ),
-        Term::BVConcat(a, b) => format!("(concat {} {})", emit_term(a), emit_term(b)),
-        Term::Ite(c, a, b) => format!(
-            "(ite {} {} {})",
-            emit_formula(c),
-            emit_term(a),
-            emit_term(b)
-        ),
-        Term::Fma(a, b, c) => crate::fp_emitter::emit_fp_fma_round_nearest(a, b, c),
-    }
+    let empty = BTreeMap::new();
+    let mut dag = DagEmitter::new(&empty, false);
+    dag.emit_term(term)
 }
 
 /// Emits an SMT-LIB 2 formula.
 pub fn emit_formula(formula: &Formula) -> String {
-    match formula {
-        Formula::True => {
-            if mutant!("M47", true, false) {
-                "false".to_string()
-            } else {
-                "true".to_string()
-            }
-        }
-        Formula::False => {
-            if mutant!("M47", true, false) {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        Formula::Var(name) => format_symbol(name),
-        Formula::Not(p) => format!("(not {})", emit_formula(p)),
-        Formula::And(list) => {
-            if list.is_empty() {
-                "true".to_string()
-            } else if list.len() == 1 {
-                emit_formula(&list[0])
-            } else {
-                let parts: Vec<String> = list.iter().map(emit_formula).collect();
-                format!("(and {})", parts.join(" "))
-            }
-        }
-        Formula::Or(list) => {
-            if list.is_empty() {
-                "false".to_string()
-            } else if list.len() == 1 {
-                emit_formula(&list[0])
-            } else {
-                let parts: Vec<String> = list.iter().map(emit_formula).collect();
-                format!("(or {})", parts.join(" "))
-            }
-        }
-        Formula::Implies(a, b) => format!("(=> {} {})", emit_formula(a), emit_formula(b)),
-        Formula::Iff(a, b) => format!("(= {} {})", emit_formula(a), emit_formula(b)),
-        Formula::Eq(a, b) => format!("(= {} {})", emit_term(a), emit_term(b)),
-
-        Formula::BvULt(a, b) => {
-            if mutant!("M50", true, false) {
-                format!("(bvule {} {})", emit_term(a), emit_term(b))
-            } else if mutant!("M107", true, false) {
-                format!("(bvslt {} {})", emit_term(a), emit_term(b))
-            } else {
-                format!("(bvult {} {})", emit_term(a), emit_term(b))
-            }
-        }
-        Formula::BvULe(a, b) => format!("(bvule {} {})", emit_term(a), emit_term(b)),
-        Formula::BvUGt(a, b) => format!("(bvugt {} {})", emit_term(a), emit_term(b)),
-        Formula::BvUGe(a, b) => format!("(bvuge {} {})", emit_term(a), emit_term(b)),
-
-        Formula::BvSLt(a, b) => format!("(bvslt {} {})", emit_term(a), emit_term(b)),
-        Formula::BvSLe(a, b) => format!("(bvsle {} {})", emit_term(a), emit_term(b)),
-        Formula::BvSGt(a, b) => format!("(bvsgt {} {})", emit_term(a), emit_term(b)),
-        Formula::BvSGe(a, b) => format!("(bvsge {} {})", emit_term(a), emit_term(b)),
-
-        Formula::Forall { var, sort, body } => {
-            format!(
-                "(forall (({} {})) {})",
-                format_symbol(var),
-                emit_sort(sort),
-                emit_formula(body)
-            )
-        }
-        Formula::Exists { var, sort, body } => {
-            format!(
-                "(exists (({} {})) {})",
-                format_symbol(var),
-                emit_sort(sort),
-                emit_formula(body)
-            )
-        }
-    }
+    let empty = BTreeMap::new();
+    let mut dag = DagEmitter::new(&empty, false);
+    dag.emit_formula(formula)
 }
 
 /// Recursively collects free variable names and sorts from a Term.
@@ -482,16 +805,20 @@ pub fn emit_query(hypotheses: &[Formula], goal: &Formula) -> String {
         ));
     }
 
-    // Assert hypotheses
+    // Assert hypotheses (DAG let-compressed to prevent exponential blowup on shared subterms)
     for h in hypotheses {
-        out.push_str(&format!("(assert {})\n", emit_formula(h)));
+        out.push_str(&format!(
+            "(assert {})\n",
+            DagEmitter::emit_formula_with_lets(h, &vars)
+        ));
     }
 
     // Refutation form: assert negated goal
+    let goal_str = DagEmitter::emit_formula_with_lets(goal, &vars);
     if mutant!("M48", true, false) {
-        out.push_str(&format!("(assert {})\n", emit_formula(goal)));
+        out.push_str(&format!("(assert {goal_str})\n"));
     } else {
-        out.push_str(&format!("(assert (not {}))\n", emit_formula(goal)));
+        out.push_str(&format!("(assert (not {goal_str}))\n"));
     }
 
     // Check-sat only (Phase 1)

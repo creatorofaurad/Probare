@@ -176,3 +176,26 @@ fn test_killer_m108_bv_lit_width() {
     let s = emit_term(&t);
     assert_eq!(s, "(_ bv42 8)", "Literal width must be exact");
 }
+
+#[test]
+fn test_emit_query_dag_let_compresses_exponential_shared_subterms() {
+    // Build a depth-16 DAG where each layer duplicates the previous term twice:
+    // uncompressed emission exceeds 2^16 nodes (> 1 MiB); DAG let-compression
+    // keeps it linear (< 2 KiB) and syntactically valid SMT-LIB 2.
+    let mut cur = Term::BVAdd(
+        Box::new(Term::Var("x".into(), Sort::BitVec(32))),
+        Box::new(Term::bv_lit(1, 32)),
+    );
+    for _ in 0..16 {
+        cur = Term::BVAdd(Box::new(cur.clone()), Box::new(cur));
+    }
+    let goal = Formula::Eq(Box::new(cur), Box::new(Term::bv_lit(0, 32)));
+    let script = emit_query(&[], &goal);
+    assert!(
+        script.len() < 2048,
+        "DAG let-compression must keep depth-16 shared DAG linear (< 2 KiB), got {} bytes",
+        script.len()
+    );
+    assert!(script.contains("(let (("));
+    assert_eq!(validate_smtlib(&script), Ok(()));
+}
