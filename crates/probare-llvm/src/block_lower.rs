@@ -173,6 +173,25 @@ enum Val {
     Bv(Term, u32),
     Bool(Formula),
     Ptr(PtrVal),
+    Tuple(Vec<Val>),
+}
+
+fn ptrval_to_addr(pv: &PtrVal) -> Term {
+    match pv {
+        PtrVal::Base { obj, off } => {
+            let base = Term::bv_lit((u128::from(*obj).saturating_add(1)) << 32, 64);
+            Term::BVAdd(Box::new(base), Box::new(off.clone()))
+        }
+        PtrVal::Union {
+            cond,
+            true_ptr,
+            false_ptr,
+        } => Term::Ite(
+            cond.clone(),
+            Box::new(ptrval_to_addr(true_ptr)),
+            Box::new(ptrval_to_addr(false_ptr)),
+        ),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -624,9 +643,10 @@ fn operand_to_term_fuzz(
                         mem.bind_bv_def(name, coerced, width)
                     }
                     Val::Ptr(pv) => {
-                        let addr = make_addr(pv.primary_obj(), &Term::bv_lit(0, 64));
+                        let addr = ptrval_to_addr(&pv);
                         coerce_bv_width(addr, 64, width)
                     }
+                    Val::Tuple(_) => mem.fresh_sym_bv(func_name, name, width),
                 }
             } else {
                 let sym = mem.fresh_sym_bv(func_name, name, width);
@@ -1774,6 +1794,59 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                         }
                         continue;
                     }
+                    if (callee.starts_with("llvm.uadd.with.overflow.i")
+                        || callee.starts_with("llvm.usub.with.overflow.i")
+                        || callee.starts_with("llvm.umul.with.overflow.i")
+                        || callee.starts_with("llvm.sadd.with.overflow.i")
+                        || callee.starts_with("llvm.ssub.with.overflow.i")
+                        || callee.starts_with("llvm.smul.with.overflow.i"))
+                        && args.len() == 2
+                    {
+                        if let Some(res) = result {
+                            let w = int_width_opt(&args[0].1).unwrap_or(32);
+                            let a = operand_to_term_fuzz(&args[0].0, w, &func.name, &mut ssa, &mut mem);
+                            let b = operand_to_term_fuzz(&args[1].0, w, &func.name, &mut ssa, &mut mem);
+                            let (val_term, ovf_formula) =
+                                if callee.starts_with("llvm.uadd.with.overflow.i") {
+                                    (
+                                        Term::BVAdd(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_add_nuw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.usub.with.overflow.i") {
+                                    (
+                                        Term::BVSub(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_sub_nuw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.umul.with.overflow.i") {
+                                    (
+                                        Term::BVMul(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_mul_nuw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.sadd.with.overflow.i") {
+                                    (
+                                        Term::BVAdd(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_add_nsw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.ssub.with.overflow.i") {
+                                    (
+                                        Term::BVSub(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_sub_nsw(a, b, w)),
+                                    )
+                                } else {
+                                    (
+                                        Term::BVMul(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_mul_nsw(a, b, w)),
+                                    )
+                                };
+                            let bound_val = mem.bind_bv_def(&format!("{res}.val"), val_term, w);
+                            let bound_ovf = mem.bind_bool_def(&format!("{res}.ovf"), ovf_formula);
+                            ssa.insert(
+                                res.clone(),
+                                Val::Tuple(vec![Val::Bv(bound_val, w), Val::Bool(bound_ovf)]),
+                            );
+                            continue;
+                        }
+                    }
                     if callee.starts_with("llvm.bswap.i") {
                         if let (Some(res), Some((arg0, aty0))) = (result, args.first()) {
                             let w = int_width_opt(aty0).unwrap_or(16);
@@ -2113,6 +2186,58 @@ pub fn lower_function_blocks(func: &Function, module: &Module) -> LlvmResult<Low
                     has_unwind = true;
                 }
                 Inst::Fence { .. } => {}
+                Inst::PtrToInt { val, to, result } => {
+                    let tw = int_width_opt(to).unwrap_or(64);
+                    let addr64 = match val {
+                        Operand::ConstNull => Term::bv_lit(0, 64),
+                        Operand::Local(n) => match ssa.get(n).cloned() {
+                            Some(Val::Ptr(pv)) => ptrval_to_addr(&pv),
+                            Some(Val::Bv(bt, bw)) => coerce_bv_width(bt, bw, 64),
+                            _ => operand_to_term_fuzz(val, 64, &func.name, &mut ssa, &mut mem),
+                        },
+                        Operand::Global(g) => {
+                            if let Some(&gid) = global_objs.get(g) {
+                                make_addr(gid, &Term::bv_lit(0, 64))
+                            } else {
+                                operand_to_term_fuzz(val, 64, &func.name, &mut ssa, &mut mem)
+                            }
+                        }
+                        _ => operand_to_term_fuzz(val, 64, &func.name, &mut ssa, &mut mem),
+                    };
+                    let out = coerce_bv_width(addr64, 64, tw);
+                    let bound = mem.bind_bv_def(result, out, tw);
+                    ssa.insert(result.clone(), Val::Bv(bound, tw));
+                }
+                Inst::Freeze { ty, val, result } => {
+                    if *ty == Type::Ptr {
+                        let (pv, _) =
+                            operand_to_ptrval_fuzz(val, &mut ssa, &mut mem, &mut global_objs);
+                        ssa.insert(result.clone(), Val::Ptr(pv));
+                    } else if *ty == Type::Int(1) {
+                        let bf = operand_to_bool_fuzz(val, &func.name, &mut ssa, &mut mem);
+                        ssa.insert(result.clone(), Val::Bool(bf));
+                    } else {
+                        let w = int_width_opt(ty).unwrap_or(64);
+                        let vt = operand_to_term_fuzz(val, w, &func.name, &mut ssa, &mut mem);
+                        ssa.insert(result.clone(), Val::Bv(vt, w));
+                    }
+                }
+                Inst::ExtractValue {
+                    agg,
+                    index,
+                    result,
+                    ..
+                } => {
+                    if let Operand::Local(agg_name) = agg {
+                        if let Some(Val::Tuple(fields)) = ssa.get(agg_name).cloned() {
+                            if let Some(elem) = fields.get(*index).cloned() {
+                                ssa.insert(result.clone(), elem);
+                                continue;
+                            }
+                        }
+                    }
+                    unmodeled_reasons.push("extractvalue".to_string());
+                }
                 Inst::AtomicRmw {
                     op,
                     ptr,

@@ -110,6 +110,7 @@ fn llvm_type_to_c(ty: &Type) -> &'static str {
         Type::Ptr
         | Type::Array(_, _)
         | Type::Vector(_, _)
+        | Type::Struct(_)
         | Type::Label
         | Type::Metadata
         | Type::Other(_) => "void *",
@@ -125,6 +126,7 @@ fn llvm_type_byte_width(ty: &Type) -> usize {
         | Type::Ptr
         | Type::Array(_, _)
         | Type::Vector(_, _)
+        | Type::Struct(_)
         | Type::Label
         | Type::Metadata
         | Type::Other(_) => 8,

@@ -131,13 +131,36 @@ impl PtrVal {
     }
 }
 
-/// An SSA value: a bit-vector term, a boolean (i1) formula, or a pointer.
+/// An SSA value: a bit-vector term, a boolean (i1) formula, a pointer, or a struct tuple.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Val {
     Bv(Term),
     Bool(Formula),
     /// A pointer into statically-allocated objects (T8 / PtrUnion).
     Ptr(PtrVal),
+    /// Aggregate struct/tuple value (e.g. `{ i32, i1 }` from `*.with.overflow.*`).
+    Tuple(Vec<Val>),
+}
+
+/// Converts a symbolic [`PtrVal`] into a non-null 64-bit address term `((obj + 1) << 32) + off`
+/// so valid allocations never alias `NULL (0)` under `ptrtoaddr`/`ptrtoint` while preserving
+/// exact intra-object pointer difference arithmetic (`ptrtoaddr(gep(p, off)) - ptrtoaddr(p) == off`).
+fn ptrval_to_addr(pv: &PtrVal) -> Term {
+    match pv {
+        PtrVal::Base { obj, off } => {
+            let base = Term::bv_lit((u128::from(*obj).saturating_add(1)) << 32, 64);
+            Term::BVAdd(Box::new(base), Box::new(off.clone()))
+        }
+        PtrVal::Union {
+            cond,
+            true_ptr,
+            false_ptr,
+        } => Term::Ite(
+            cond.clone(),
+            Box::new(ptrval_to_addr(true_ptr)),
+            Box::new(ptrval_to_addr(false_ptr)),
+        ),
+    }
 }
 
 /// The single, monolithic memory state (Array(BitVec 64, BitVec 8)),
@@ -429,8 +452,8 @@ fn operand_to_term(op: &Operand, width: u32, ssa: &HashMap<String, Val>) -> Llvm
                         Ok(Term::ZeroExtend(width - 1, Box::new(b1)))
                     }
                 }
-                Val::Ptr { .. } => Err(LlvmError::Lowering {
-                    msg: format!("expected bit-vector '%{name}', found pointer"),
+                Val::Ptr { .. } | Val::Tuple(_) => Err(LlvmError::Lowering {
+                    msg: format!("expected bit-vector '%{name}', found pointer or aggregate"),
                 }),
             }
         }
@@ -464,8 +487,8 @@ fn operand_to_bool(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<Formu
             match val {
                 Val::Bool(f) => Ok(f.clone()),
                 Val::Bv(t) => Ok(Formula::eq(t.clone(), Term::bv_lit(1, 1))),
-                Val::Ptr { .. } => Err(LlvmError::Lowering {
-                    msg: format!("expected boolean '%{name}', found pointer"),
+                Val::Ptr { .. } | Val::Tuple(_) => Err(LlvmError::Lowering {
+                    msg: format!("expected boolean '%{name}', found pointer or aggregate"),
                 }),
             }
         }
@@ -498,8 +521,8 @@ fn operand_to_ptrval(
                     construct: format!("integer used as pointer '%{name}'"),
                     line: 0,
                 }),
-                Val::Bool(_) => Err(LlvmError::Lowering {
-                    msg: format!("expected pointer '%{name}', found boolean"),
+                Val::Bool(_) | Val::Tuple(_) => Err(LlvmError::Lowering {
+                    msg: format!("expected pointer '%{name}', found non-pointer"),
                 }),
             }
         }
@@ -1497,6 +1520,9 @@ fn lower_inst(
         | Inst::GetElementPtr { .. }
         | Inst::AtomicRmw { .. }
         | Inst::Fence { .. }
+        | Inst::PtrToInt { .. }
+        | Inst::Freeze { .. }
+        | Inst::ExtractValue { .. }
         | Inst::Unsupported { .. } => {
             // Phi, Call, memory ops and Assume are handled by the block-level
             // lowering; Unsupported is rejected before lowering.
@@ -2327,6 +2353,60 @@ fn lower_body(
                         };
                         running_pc.push(req_formula);
                         continue;
+                    }
+
+                    // Bit-exact LLVM checked overflow intrinsics (`@llvm.{u,s}{add,sub,mul}.with.overflow.i*`),
+                    // emitted by clang/rustc/swift for checked arithmetic returning `{ iW, i1 }`.
+                    if (callee.starts_with("llvm.uadd.with.overflow.i")
+                        || callee.starts_with("llvm.usub.with.overflow.i")
+                        || callee.starts_with("llvm.umul.with.overflow.i")
+                        || callee.starts_with("llvm.sadd.with.overflow.i")
+                        || callee.starts_with("llvm.ssub.with.overflow.i")
+                        || callee.starts_with("llvm.smul.with.overflow.i"))
+                        && args.len() == 2
+                    {
+                        if let Some(res) = result {
+                            let w = int_width(&args[0].1)?;
+                            let a = operand_to_term(&args[0].0, w, &ssa)?;
+                            let b = operand_to_term(&args[1].0, w, &ssa)?;
+                            let (val_term, ovf_formula) =
+                                if callee.starts_with("llvm.uadd.with.overflow.i") {
+                                    (
+                                        Term::BVAdd(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_add_nuw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.usub.with.overflow.i") {
+                                    (
+                                        Term::BVSub(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_sub_nuw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.umul.with.overflow.i") {
+                                    (
+                                        Term::BVMul(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_mul_nuw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.sadd.with.overflow.i") {
+                                    (
+                                        Term::BVAdd(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_add_nsw(a, b, w)),
+                                    )
+                                } else if callee.starts_with("llvm.ssub.with.overflow.i") {
+                                    (
+                                        Term::BVSub(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_sub_nsw(a, b, w)),
+                                    )
+                                } else {
+                                    (
+                                        Term::BVMul(Box::new(a.clone()), Box::new(b.clone())),
+                                        Formula::negate(probare_ir::c_mul_nsw(a, b, w)),
+                                    )
+                                };
+                            ssa.insert(
+                                res.clone(),
+                                Val::Tuple(vec![Val::Bv(val_term), Val::Bool(ovf_formula)]),
+                            );
+                            continue;
+                        }
                     }
 
                     // Bit-exact LLVM funnel-shift intrinsics (`@llvm.fshl.i*`, `@llvm.fshr.i*`),
@@ -3674,6 +3754,73 @@ fn lower_body(
                     }
                 }
                 Inst::Fence { .. } => {}
+                Inst::PtrToInt { val, to, result } => {
+                    let tw = int_width(to)?;
+                    let addr64 = match val {
+                        Operand::ConstNull => Term::bv_lit(0, 64),
+                        Operand::Local(n) => match ssa.get(n) {
+                            Some(Val::Ptr(pv)) => ptrval_to_addr(pv),
+                            Some(Val::Bv(bt)) => bt.clone(),
+                            _ => operand_to_term(val, 64, &ssa)?,
+                        },
+                        Operand::Global(g) => {
+                            if let Some(&gid) = mem.global_objs.get(g) {
+                                make_addr(gid, &Term::bv_lit(0, 64))
+                            } else {
+                                return Err(LlvmError::Unsupported {
+                                    construct: format!("global reference @{g}"),
+                                    line: 0,
+                                });
+                            }
+                        }
+                        _ => operand_to_term(val, 64, &ssa)?,
+                    };
+                    let out = coerce_bv_width(&addr64, 64, tw);
+                    ssa.insert(result.clone(), Val::Bv(out));
+                }
+                Inst::Freeze { ty, val, result } => {
+                    let frozen = if *ty == Type::Ptr {
+                        match val {
+                            Operand::ConstNull => Val::Bv(Term::bv_lit(0, 64)),
+                            _ => Val::Ptr(operand_to_ptrval(val, &ssa, &mem.global_objs)?),
+                        }
+                    } else if *ty == Type::Int(1) {
+                        Val::Bool(operand_to_bool(val, &ssa)?)
+                    } else {
+                        let w = int_width(ty)?;
+                        Val::Bv(operand_to_term(val, w, &ssa)?)
+                    };
+                    ssa.insert(result.clone(), frozen);
+                }
+                Inst::ExtractValue {
+                    agg,
+                    index,
+                    result,
+                    ..
+                } => {
+                    let Operand::Local(agg_name) = agg else {
+                        return Err(LlvmError::Unsupported {
+                            construct: "extractvalue on non-local aggregate".to_string(),
+                            line: 0,
+                        });
+                    };
+                    let extracted = match ssa.get(agg_name) {
+                        Some(Val::Tuple(fields)) => {
+                            fields.get(*index).cloned().ok_or_else(|| LlvmError::Lowering {
+                                msg: format!(
+                                    "extractvalue index {index} out of bounds for '%{agg_name}'"
+                                ),
+                            })?
+                        }
+                        _ => {
+                            return Err(LlvmError::Unsupported {
+                                construct: format!("extractvalue on unsupported aggregate '%{agg_name}'"),
+                                line: 0,
+                            });
+                        }
+                    };
+                    ssa.insert(result.clone(), extracted);
+                }
                 Inst::BrCond {
                     cond,
                     true_label,

@@ -338,14 +338,34 @@ fn parse_type_with_addrspace(c: &mut Cursor) -> LlvmResult<(Type, u32)> {
             Type::Array(n, Box::new(elem))
         }
         "<" => {
-            let n_str = c.next().ok_or_else(|| c.err("expected vector length"))?;
-            let n: u64 = n_str
-                .parse()
-                .map_err(|_| c.err(format!("invalid vector length '{n_str}'")))?;
-            c.eat("x");
-            let elem = parse_type(c)?;
-            c.eat(">");
-            Type::Vector(n, Box::new(elem))
+            if c.eat("{") {
+                let mut fields = Vec::new();
+                while c.peek() != Some("}") && c.peek().is_some() {
+                    fields.push(parse_type(c)?);
+                    c.eat(",");
+                }
+                c.eat("}");
+                c.eat(">");
+                Type::Struct(fields)
+            } else {
+                let n_str = c.next().ok_or_else(|| c.err("expected vector length"))?;
+                let n: u64 = n_str
+                    .parse()
+                    .map_err(|_| c.err(format!("invalid vector length '{n_str}'")))?;
+                c.eat("x");
+                let elem = parse_type(c)?;
+                c.eat(">");
+                Type::Vector(n, Box::new(elem))
+            }
+        }
+        "{" => {
+            let mut fields = Vec::new();
+            while c.peek() != Some("}") && c.peek().is_some() {
+                fields.push(parse_type(c)?);
+                c.eat(",");
+            }
+            c.eat("}");
+            Type::Struct(fields)
         }
         s if s.starts_with('i') && s.len() > 1 => {
             let w: u32 = s[1..]
@@ -766,30 +786,48 @@ fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<
                 result: res,
             })
         }
+        "ptrtoaddr" | "ptrtoint" => {
+            let res = result.ok_or_else(|| c.err(format!("'{op}' requires a result")))?;
+            let _from = parse_type(&mut c)?;
+            let val = parse_operand(&mut c)?;
+            c.eat("to");
+            let to = parse_type(&mut c)?;
+            Ok(Inst::PtrToInt {
+                val,
+                to,
+                result: res,
+            })
+        }
         "freeze" => {
-            if lenient {
-                if let Some(res) = result {
-                    let ty = parse_type(&mut c)?;
-                    let val = parse_operand(&mut c)?;
-                    Ok(Inst::ZExt {
-                        from: ty.clone(),
-                        to: ty,
-                        val,
-                        result: res,
-                    })
-                } else {
-                    Ok(Inst::Unsupported {
-                        opcode: op.to_string(),
-                    })
-                }
-            } else {
-                Ok(Inst::Unsupported {
-                    opcode: op.to_string(),
-                })
-            }
+            let res = result.ok_or_else(|| c.err("'freeze' requires a result"))?;
+            let ty = parse_type(&mut c)?;
+            let val = parse_operand(&mut c)?;
+            Ok(Inst::Freeze {
+                ty,
+                val,
+                result: res,
+            })
+        }
+        "extractvalue" => {
+            let res = result.ok_or_else(|| c.err("'extractvalue' requires a result"))?;
+            let agg_ty = parse_type(&mut c)?;
+            let agg = parse_operand(&mut c)?;
+            c.eat(",");
+            let idx_tok = c
+                .next()
+                .ok_or_else(|| c.err("expected constant index in extractvalue"))?;
+            let index = idx_tok
+                .parse::<usize>()
+                .map_err(|_| c.err(format!("invalid extractvalue index '{idx_tok}'")))?;
+            Ok(Inst::ExtractValue {
+                agg_ty,
+                agg,
+                index,
+                result: res,
+            })
         }
         "switch" | "indirectbr" | "invoke" | "landingpad" | "resume" | "catchswitch"
-        | "extractvalue" | "insertvalue" | "extractelement" | "insertelement" | "shufflevector"
+        | "insertvalue" | "extractelement" | "insertelement" | "shufflevector"
         | "cmpxchg" | "va_arg" | "catchpad" | "cleanuppad" | "catchret" | "cleanupret" => {
             Ok(Inst::Unsupported {
                 opcode: op.to_string(),
@@ -1013,8 +1051,27 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         }
     }
     c.skip_attributes()?;
-    // `call void @llvm.assume(i1 %c)` and `call void @llvm.trap()`.
+    // `call void asm sideeffect "", "~{memory},..."()` inline assembly barrier handling.
     let name_tok = c.next().ok_or_else(|| c.err("expected callee"))?;
+    if name_tok == "asm" {
+        while matches!(
+            c.peek(),
+            Some("sideeffect" | "alignstack" | "inteldialect" | "unwind")
+        ) {
+            c.next();
+        }
+        let template = c.next().unwrap_or_default();
+        c.eat(",");
+        let _constraints = c.next();
+        if template == "\"\"" && result.is_none() && ret_ty == Type::Void {
+            return Ok(Inst::Fence {
+                ordering: "asm_barrier".to_string(),
+            });
+        }
+        return Ok(Inst::Unsupported {
+            opcode: "inline_asm".to_string(),
+        });
+    }
     let callee = if let Some(stripped) = name_tok.strip_prefix('@') {
         stripped.to_string()
     } else if c.lenient && name_tok.starts_with('%') {
@@ -1115,6 +1172,12 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         || callee.starts_with("llvm.fmuladd.")
         || callee.starts_with("llvm.fshl.i")
         || callee.starts_with("llvm.fshr.i")
+        || callee.starts_with("llvm.uadd.with.overflow.i")
+        || callee.starts_with("llvm.usub.with.overflow.i")
+        || callee.starts_with("llvm.umul.with.overflow.i")
+        || callee.starts_with("llvm.sadd.with.overflow.i")
+        || callee.starts_with("llvm.ssub.with.overflow.i")
+        || callee.starts_with("llvm.smul.with.overflow.i")
     {
         return Ok(Inst::Call {
             ret_ty,
@@ -1592,5 +1655,37 @@ mod tests {
         assert_eq!(m.functions.len(), 1);
         assert_eq!(m.functions[0].name, "f");
         assert_eq!(m.functions[0].blocks.len(), 1);
+    }
+
+    #[test]
+    fn parse_llvm22_ptrtoaddr_freeze_asm_barrier_and_uadd_overflow() {
+        let src = r#"
+declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32)
+
+define i32 @torture(i32 %a, i32 %b) {
+entry:
+  %buf = alloca [8 x i8], align 8
+  %addr = ptrtoaddr ptr %buf to i64
+  %fa = freeze i32 %a
+  call void asm sideeffect "", "~{memory},~{flags}"()
+  %pair = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %fa, i32 %b)
+  %sum = extractvalue { i32, i1 } %pair, 0
+  %ovf = extractvalue { i32, i1 } %pair, 1
+  %z = trunc i64 %addr to i32
+  %out = select i1 %ovf, i32 %z, i32 %sum
+  ret i32 %out
+}
+"#;
+        let m = match parse_module(src) {
+            Ok(m) => m,
+            Err(e) => panic!("LLVM 22 strict parse failed: {e}"),
+        };
+        assert_eq!(m.functions.len(), 1);
+        let insts = &m.functions[0].blocks[0].insts;
+        assert!(insts.iter().any(|i| matches!(i, Inst::PtrToInt { .. })));
+        assert!(insts.iter().any(|i| matches!(i, Inst::Freeze { .. })));
+        assert!(insts.iter().any(|i| matches!(i, Inst::Fence { ordering } if ordering == "asm_barrier")));
+        assert!(insts.iter().any(|i| matches!(i, Inst::ExtractValue { index: 0, .. })));
+        assert!(insts.iter().any(|i| matches!(i, Inst::ExtractValue { index: 1, .. })));
     }
 }

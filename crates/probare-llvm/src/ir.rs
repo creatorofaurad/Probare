@@ -21,6 +21,8 @@ pub enum Type {
     Float(u32),
     /// `<N x T>` vector.
     Vector(u64, Box<Type>),
+    /// Anonymous literal struct `{ T0, T1, ... }` (e.g. overflow intrinsic return `{ i32, i1 }`).
+    Struct(Vec<Type>),
     /// `label`.
     Label,
     /// `metadata`.
@@ -44,6 +46,7 @@ impl Type {
             Type::Void | Type::Array(_, _) | Type::Ptr | Type::Float(_) | Type::Vector(_, _) => {
                 true
             }
+            Type::Struct(fields) => fields.iter().all(Type::is_supported),
             Type::Int(w) => *w >= 1 && *w <= 1026,
             Type::Label | Type::Metadata | Type::Other(_) => false,
         }
@@ -61,6 +64,10 @@ impl Type {
             Type::Float(64) => "double".to_string(),
             Type::Float(w) => format!("fp{w}"),
             Type::Vector(n, e) => format!("<{n} x {}>", e.unsupported_name()),
+            Type::Struct(fields) => {
+                let inner: Vec<String> = fields.iter().map(Type::unsupported_name).collect();
+                format!("{{ {} }}", inner.join(", "))
+            }
             Type::Label => "label".to_string(),
             Type::Metadata => "metadata".to_string(),
             Type::Other(s) => s.clone(),
@@ -80,6 +87,10 @@ impl fmt::Display for Type {
             Type::Float(64) => write!(f, "double"),
             Type::Float(w) => write!(f, "fp{w}"),
             Type::Vector(n, e) => write!(f, "<{n} x {e}>"),
+            Type::Struct(fields) => {
+                let inner: Vec<String> = fields.iter().map(ToString::to_string).collect();
+                write!(f, "{{ {} }}", inner.join(", "))
+            }
             Type::Label => write!(f, "label"),
             Type::Metadata => write!(f, "metadata"),
             Type::Other(s) => write!(f, "{s}"),
@@ -461,8 +472,37 @@ pub enum Inst {
     },
     /// `fence [syncscope(...)] <ordering>` memory barrier instruction.
     Fence {
-        /// Memory ordering token (`acquire`, `release`, `acq_rel`, `seq_cst`).
+        /// Memory ordering token (`acquire`, `release`, `acq_rel`, `seq_cst`, `asm_barrier`).
         ordering: String,
+    },
+    /// `%r = ptrtoint ptr <val> to <to>` or LLVM 22 `%r = ptrtoaddr ptr <val> to <to>`.
+    PtrToInt {
+        /// Pointer operand.
+        val: Operand,
+        /// Target integer type.
+        to: Type,
+        /// SSA result name.
+        result: String,
+    },
+    /// `%r = freeze <ty> <val>`.
+    Freeze {
+        /// Operand/result type.
+        ty: Type,
+        /// Operand value.
+        val: Operand,
+        /// SSA result name.
+        result: String,
+    },
+    /// `%r = extractvalue <agg_ty> <agg>, <index>`.
+    ExtractValue {
+        /// Aggregate type (e.g. `{ i32, i1 }`).
+        agg_ty: Type,
+        /// Aggregate SSA operand.
+        agg: Operand,
+        /// Zero-based field index.
+        index: usize,
+        /// SSA result name.
+        result: String,
     },
     /// A known but unsupported opcode (float, memory, control flow, etc.).
     /// Parsed so the surrounding function structure survives; the lowering
@@ -488,7 +528,10 @@ impl Inst {
             | Inst::Alloca { result, .. }
             | Inst::Load { result, .. }
             | Inst::GetElementPtr { result, .. }
-            | Inst::AtomicRmw { result, .. } => Some(result),
+            | Inst::AtomicRmw { result, .. }
+            | Inst::PtrToInt { result, .. }
+            | Inst::Freeze { result, .. }
+            | Inst::ExtractValue { result, .. } => Some(result),
             Inst::Call { result, .. } => result.as_deref(),
             Inst::Assume { .. }
             | Inst::Ret { .. }
@@ -512,7 +555,16 @@ impl Inst {
             | Inst::Load { ty, .. }
             | Inst::AtomicRmw { ty, .. } => Some(ty),
             Inst::ICmp { .. } => Some(&Type::Int(1)),
-            Inst::Trunc { to, .. } | Inst::ZExt { to, .. } | Inst::SExt { to, .. } => Some(to),
+            Inst::Trunc { to, .. }
+            | Inst::ZExt { to, .. }
+            | Inst::SExt { to, .. }
+            | Inst::PtrToInt { to, .. } => Some(to),
+            Inst::Freeze { ty, .. } => Some(ty),
+            Inst::ExtractValue {
+                agg_ty: Type::Struct(fields),
+                index,
+                ..
+            } => fields.get(*index),
             Inst::Alloca { .. } | Inst::GetElementPtr { .. } => Some(&Type::Ptr),
             Inst::Call { ret_ty, .. } => Some(ret_ty),
             _ => None,
@@ -609,6 +661,16 @@ pub fn size_and_align(ty: &Type) -> Option<(u64, u64)> {
         Type::Float(w) => {
             let bytes = w.div_ceil(8);
             Some((bytes as u64, bytes as u64))
+        }
+        Type::Struct(fields) => {
+            let mut offset = 0u64;
+            let mut align = 1u64;
+            for fty in fields {
+                let (sz, a) = size_and_align(fty)?;
+                align = align.max(a);
+                offset = offset.div_ceil(a) * a + sz;
+            }
+            Some((offset.div_ceil(align) * align, align))
         }
         _ => None,
     }

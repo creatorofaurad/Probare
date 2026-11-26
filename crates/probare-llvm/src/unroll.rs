@@ -622,6 +622,27 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                     Inst::Fence { ordering } => Inst::Fence {
                         ordering: ordering.clone(),
                     },
+                    Inst::PtrToInt { val, to, result } => Inst::PtrToInt {
+                        val: rename_operand(val, i, &loop_locals),
+                        to: to.clone(),
+                        result: with_copy(result, i),
+                    },
+                    Inst::Freeze { ty, val, result } => Inst::Freeze {
+                        ty: ty.clone(),
+                        val: rename_operand(val, i, &loop_locals),
+                        result: with_copy(result, i),
+                    },
+                    Inst::ExtractValue {
+                        agg_ty,
+                        agg,
+                        index,
+                        result,
+                    } => Inst::ExtractValue {
+                        agg_ty: agg_ty.clone(),
+                        agg: rename_operand(agg, i, &loop_locals),
+                        index: *index,
+                        result: with_copy(result, i),
+                    },
                     Inst::Unsupported { opcode } => Inst::Unsupported {
                         opcode: opcode.clone(),
                     },
@@ -762,9 +783,12 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                     add(t);
                     add(f);
                 }
-                Inst::Trunc { val, .. } | Inst::ZExt { val, .. } | Inst::SExt { val, .. } => {
-                    add(val)
-                }
+                Inst::Trunc { val, .. }
+                | Inst::ZExt { val, .. }
+                | Inst::SExt { val, .. }
+                | Inst::PtrToInt { val, .. }
+                | Inst::Freeze { val, .. } => add(val),
+                Inst::ExtractValue { agg, .. } => add(agg),
                 Inst::Assume { cond } => add(cond),
                 Inst::BrCond { cond, .. } => add(cond),
                 Inst::Call { args, .. } => {
@@ -966,6 +990,27 @@ fn rewrite_non_loop_inst(
             from: from.clone(),
             to: to.clone(),
             val: rename(val),
+            result: result.clone(),
+        },
+        Inst::PtrToInt { val, to, result } => Inst::PtrToInt {
+            val: rename(val),
+            to: to.clone(),
+            result: result.clone(),
+        },
+        Inst::Freeze { ty, val, result } => Inst::Freeze {
+            ty: ty.clone(),
+            val: rename(val),
+            result: result.clone(),
+        },
+        Inst::ExtractValue {
+            agg_ty,
+            agg,
+            index,
+            result,
+        } => Inst::ExtractValue {
+            agg_ty: agg_ty.clone(),
+            agg: rename(agg),
+            index: *index,
             result: result.clone(),
         },
         Inst::Call {
