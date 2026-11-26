@@ -19,7 +19,7 @@ pub use model::{parse_model, Model, ModelParseError, ModelValue};
 pub use parse::{parse_answer, parse_interpolation_answer, InterpolationAnswer, SolverAnswer};
 pub use runner::{
     is_available, run_interpolator, run_pantheon, run_solver, run_solver_pinned, PantheonRunReport,
-    PantheonRunnerConfig, SolverConfig, SolverKind, MAX_OUTPUT_BYTES,
+    PantheonRunnerConfig, SolverConfig, SolverKind, MAX_OUTPUT_BYTES, MAX_QUERY_BYTES,
 };
 
 /// Legacy dual-solver external programs retained for v1 compatibility.

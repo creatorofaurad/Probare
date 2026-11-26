@@ -154,6 +154,31 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ModelParseError> {
                 return Err(ModelParseError::SyntaxError("unclosed | symbol".into()));
             }
             tokens.push(Token::Atom(sym));
+        } else if c == '"' {
+            // String literal
+            i += 1;
+            let mut lit = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    if i + 1 < chars.len() && chars[i + 1] == '"' {
+                        lit.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                lit.push(chars[i]);
+                i += 1;
+            }
+            if !closed {
+                return Err(ModelParseError::SyntaxError(
+                    "unclosed string literal".into(),
+                ));
+            }
+            tokens.push(Token::Atom(lit));
         } else {
             // Standard atom
             let mut atom = String::new();
@@ -174,7 +199,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ModelParseError> {
     Ok(tokens)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SExpr {
     Atom(String),
     List(Vec<SExpr>),
@@ -207,13 +232,140 @@ fn parse_sexpr(tokens: &[Token], pos: &mut usize) -> Result<SExpr, ModelParseErr
     }
 }
 
-fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
-    parse_value_with_env(sexpr, &BTreeMap::new())
+fn bv_to_u128(width: u32, value: i128) -> u128 {
+    if width >= 128 {
+        value as u128
+    } else if width == 0 {
+        0
+    } else {
+        (value as u128) & ((1u128 << width) - 1)
+    }
+}
+
+fn extract_eq_indices(
+    param_name: &str,
+    cond: &SExpr,
+    env: &BTreeMap<String, ModelValue>,
+    helpers: &BTreeMap<String, (String, SExpr)>,
+) -> Result<Option<Vec<u128>>, ModelParseError> {
+    let SExpr::List(items) = cond else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let SExpr::Atom(op) = &items[0] else {
+        return Ok(None);
+    };
+    if op == "=" && items.len() == 3 {
+        if matches!(&items[1], SExpr::Atom(a) if a == param_name) {
+            if let ModelValue::BitVec { width, value } =
+                parse_value_with_env(&items[2], env, helpers)?
+            {
+                return Ok(Some(vec![bv_to_u128(width, value)]));
+            }
+        }
+        if matches!(&items[2], SExpr::Atom(a) if a == param_name) {
+            if let ModelValue::BitVec { width, value } =
+                parse_value_with_env(&items[1], env, helpers)?
+            {
+                return Ok(Some(vec![bv_to_u128(width, value)]));
+            }
+        }
+    } else if op == "or" {
+        let mut all = Vec::new();
+        for sub in &items[1..] {
+            if let Some(sub_idxs) = extract_eq_indices(param_name, sub, env, helpers)? {
+                all.extend(sub_idxs);
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(all));
+    }
+    Ok(None)
+}
+
+fn eval_array_lambda(
+    param_name: &str,
+    body: &SExpr,
+    env: &BTreeMap<String, ModelValue>,
+    helpers: &BTreeMap<String, (String, SExpr)>,
+) -> Result<ModelValue, ModelParseError> {
+    if let SExpr::List(items) = body {
+        // Unwrap `(let ((v1 e1) ...) inner)` inside a lambda/helper body.
+        if items.len() == 3 {
+            if let (SExpr::Atom(op), SExpr::List(bindings), inner) =
+                (&items[0], &items[1], &items[2])
+            {
+                if op == "let" {
+                    let mut evaluated = Vec::with_capacity(bindings.len());
+                    for binding in bindings {
+                        match binding {
+                            SExpr::List(pair) if pair.len() == 2 => {
+                                let var_name = match &pair[0] {
+                                    SExpr::Atom(name) => name.clone(),
+                                    _ => {
+                                        return Err(ModelParseError::SyntaxError(
+                                            "expected let binding variable atom".into(),
+                                        ))
+                                    }
+                                };
+                                let val = parse_value_with_env(&pair[1], env, helpers)?;
+                                evaluated.push((var_name, val));
+                            }
+                            _ => {
+                                return Err(ModelParseError::SyntaxError(
+                                    "expected (var expr) binding in let".into(),
+                                ))
+                            }
+                        }
+                    }
+                    let mut inner_env = env.clone();
+                    for (k, v) in evaluated {
+                        inner_env.insert(k, v);
+                    }
+                    return eval_array_lambda(param_name, inner, &inner_env, helpers);
+                }
+            }
+        }
+
+        // Evaluate `(ite (= param idx) then_val else_branch)` into `MapArray`.
+        if items.len() == 4 {
+            if let SExpr::Atom(op) = &items[0] {
+                if op == "ite" {
+                    if let Some(indices) =
+                        extract_eq_indices(param_name, &items[1], env, helpers)?
+                    {
+                        let then_val = parse_value_with_env(&items[2], env, helpers)?;
+                        let else_arr = eval_array_lambda(param_name, &items[3], env, helpers)?;
+                        if let ModelValue::MapArray {
+                            default,
+                            mut stores,
+                        } = else_arr
+                        {
+                            for idx in indices {
+                                stores.insert(idx, then_val.clone());
+                            }
+                            return Ok(ModelValue::MapArray { default, stores });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let default_val = parse_value_with_env(body, env, helpers)?;
+    Ok(ModelValue::MapArray {
+        default: Box::new(default_val),
+        stores: BTreeMap::new(),
+    })
 }
 
 fn parse_value_with_env(
     sexpr: &SExpr,
     env: &BTreeMap<String, ModelValue>,
+    helpers: &BTreeMap<String, (String, SExpr)>,
 ) -> Result<ModelValue, ModelParseError> {
     match sexpr {
         SExpr::Atom(s) => {
@@ -225,16 +377,18 @@ fn parse_value_with_env(
                     return Err(ModelParseError::InvalidValue(s.clone()));
                 }
                 let width = rest.len() as u32;
-                let value = i128::from_str_radix(rest, 2)
-                    .map_err(|_| ModelParseError::InvalidValue(s.clone()))?;
+                let value = u128::from_str_radix(rest, 2)
+                    .map_err(|_| ModelParseError::InvalidValue(s.clone()))?
+                    as i128;
                 Ok(ModelValue::BitVec { width, value })
             } else if let Some(rest) = s.strip_prefix("#x") {
                 if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Err(ModelParseError::InvalidValue(s.clone()));
                 }
                 let width = (rest.len() * 4) as u32;
-                let value = i128::from_str_radix(rest, 16)
-                    .map_err(|_| ModelParseError::InvalidValue(s.clone()))?;
+                let value = u128::from_str_radix(rest, 16)
+                    .map_err(|_| ModelParseError::InvalidValue(s.clone()))?
+                    as i128;
                 Ok(ModelValue::BitVec { width, value })
             } else if s == "true" {
                 Ok(ModelValue::Bool(true))
@@ -270,7 +424,7 @@ fn parse_value_with_env(
                                         }
                                     };
                                     // Parallel binding semantics: evaluate against outer `env`.
-                                    let val = parse_value_with_env(&pair[1], env)?;
+                                    let val = parse_value_with_env(&pair[1], env, helpers)?;
                                     evaluated.push((var_name, val));
                                 }
                                 _ => {
@@ -284,24 +438,48 @@ fn parse_value_with_env(
                         for (k, v) in evaluated {
                             inner_env.insert(k, v);
                         }
-                        return parse_value_with_env(body, &inner_env);
+                        return parse_value_with_env(body, &inner_env, helpers);
                     }
                 }
             }
-            // Handle (_ bvN W)
+            // Handle (_ bvN W) and (_ as-array k!N)
             if items.len() == 3 {
-                if let (SExpr::Atom(underscore), SExpr::Atom(bv_s), SExpr::Atom(w_s)) =
+                if let (SExpr::Atom(underscore), SExpr::Atom(second), SExpr::Atom(third)) =
                     (&items[0], &items[1], &items[2])
                 {
-                    if underscore == "_" && bv_s.starts_with("bv") {
-                        let val_s = &bv_s[2..];
-                        let val = val_s
-                            .parse::<i128>()
-                            .map_err(|_| ModelParseError::InvalidValue(bv_s.clone()))?;
-                        let width = w_s
-                            .parse::<u32>()
-                            .map_err(|_| ModelParseError::InvalidValue(w_s.clone()))?;
-                        return Ok(ModelValue::BitVec { width, value: val });
+                    if underscore == "_" {
+                        if let Some(val_s) = second.strip_prefix("bv") {
+                            let val = val_s
+                                .parse::<u128>()
+                                .map_err(|_| ModelParseError::InvalidValue(second.clone()))?
+                                as i128;
+                            let width = third
+                                .parse::<u32>()
+                                .map_err(|_| ModelParseError::InvalidValue(third.clone()))?;
+                            return Ok(ModelValue::BitVec { width, value: val });
+                        }
+                        if second == "as-array" {
+                            if let Some((param, helper_body)) = helpers.get(third) {
+                                return eval_array_lambda(param, helper_body, env, helpers);
+                            }
+                            return Err(ModelParseError::InvalidValue(format!(
+                                "unresolved as-array helper {third}"
+                            )));
+                        }
+                    }
+                }
+            }
+            // Handle (lambda ((x Sort)) body)
+            if items.len() == 3 {
+                if let (SExpr::Atom(op), SExpr::List(params), body) =
+                    (&items[0], &items[1], &items[2])
+                {
+                    if op == "lambda" && params.len() == 1 {
+                        if let SExpr::List(param_pair) = &params[0] {
+                            if let Some(SExpr::Atom(pname)) = param_pair.first() {
+                                return eval_array_lambda(pname, body, env, helpers);
+                            }
+                        }
                     }
                 }
             }
@@ -309,7 +487,7 @@ fn parse_value_with_env(
             if items.len() == 2 {
                 if let (SExpr::Atom(op), sub) = (&items[0], &items[1]) {
                     if op == "bvneg" {
-                        let sub_val = parse_value_with_env(sub, env)?;
+                        let sub_val = parse_value_with_env(sub, env, helpers)?;
                         if let ModelValue::BitVec { width, value } = sub_val {
                             let mask = if width >= 128 {
                                 !0
@@ -323,12 +501,12 @@ fn parse_value_with_env(
                             });
                         }
                     } else if op == "not" {
-                        let sub_val = parse_value_with_env(sub, env)?;
+                        let sub_val = parse_value_with_env(sub, env, helpers)?;
                         if let ModelValue::Bool(b) = sub_val {
                             return Ok(ModelValue::Bool(!b));
                         }
                     } else if op == "-" {
-                        let sub_val = parse_value_with_env(sub, env)?;
+                        let sub_val = parse_value_with_env(sub, env, helpers)?;
                         if let ModelValue::BitVec { width, value } = sub_val {
                             return Ok(ModelValue::BitVec {
                                 width,
@@ -342,12 +520,12 @@ fn parse_value_with_env(
             if items.len() == 4 {
                 if let SExpr::Atom(op) = &items[0] {
                     if op == "store" {
-                        let base_val = parse_value_with_env(&items[1], env)?;
-                        let idx_val = parse_value_with_env(&items[2], env)?;
-                        let val = parse_value_with_env(&items[3], env)?;
+                        let base_val = parse_value_with_env(&items[1], env, helpers)?;
+                        let idx_val = parse_value_with_env(&items[2], env, helpers)?;
+                        let val = parse_value_with_env(&items[3], env, helpers)?;
 
                         let idx = match idx_val {
-                            ModelValue::BitVec { value, .. } => value as u128,
+                            ModelValue::BitVec { width, value } => bv_to_u128(width, value),
                             _ => {
                                 return Err(ModelParseError::InvalidValue(
                                     "non-bitvec array index in store".into(),
@@ -379,7 +557,7 @@ fn parse_value_with_env(
                             (&as_const_items[0], &as_const_items[1])
                         {
                             if as_sym == "as" && const_sym == "const" {
-                                let default_val = parse_value_with_env(&items[1], env)?;
+                                let default_val = parse_value_with_env(&items[1], env, helpers)?;
                                 return Ok(ModelValue::MapArray {
                                     default: Box::new(default_val),
                                     stores: BTreeMap::new(),
@@ -395,7 +573,13 @@ fn parse_value_with_env(
     }
 }
 
-/// Parses an SMT-LIB 2 `(get-value ...)` output response into a [`Model`].
+/// Parses an SMT-LIB 2 `(get-value ...)` or `(get-model)` response into a [`Model`].
+///
+/// Supports all four canonical SMT-LIB 2 array-model encodings:
+/// - `((as const (Array ...)) default)`
+/// - `(store base idx val)` (including Z3 `let`-compressed store chains)
+/// - `(lambda ((x Sort)) body)`
+/// - `(_ as-array k!N)` paired with `(define-fun k!N ((x Sort)) ElemSort body)`
 pub fn parse_model(input: &str) -> Result<Model, ModelParseError> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
@@ -408,32 +592,96 @@ pub fn parse_model(input: &str) -> Result<Model, ModelParseError> {
         return Err(ModelParseError::MalformedSExpr);
     }
 
+    let SExpr::List(entries) = sexpr else {
+        return Err(ModelParseError::SyntaxError("expected outer list".into()));
+    };
+
+    let slice = match entries.first() {
+        Some(SExpr::Atom(tag)) if tag == "model" => &entries[1..],
+        _ => &entries[..],
+    };
+
+    let is_define_fun_model = slice.iter().any(|e| {
+        matches!(
+            e,
+            SExpr::List(items)
+                if matches!(items.first(), Some(SExpr::Atom(a)) if a == "define-fun")
+        )
+    });
+
     let mut model = Model::new();
-    match sexpr {
-        SExpr::List(pairs) => {
-            for pair in pairs {
-                match pair {
-                    SExpr::List(items) if items.len() == 2 => {
-                        let var_name = match &items[0] {
-                            SExpr::Atom(name) => name.clone(),
-                            _ => {
-                                return Err(ModelParseError::SyntaxError(
-                                    "expected variable name atom".into(),
-                                ))
+    let empty_env = BTreeMap::new();
+
+    if is_define_fun_model {
+        // Pass 1: index unary helper definitions `(define-fun k!N ((x Sort)) RetSort body)`
+        // referenced by `(_ as-array k!N)`.
+        let mut helpers: BTreeMap<String, (String, SExpr)> = BTreeMap::new();
+        for entry in slice {
+            if let SExpr::List(items) = entry {
+                if items.len() == 5
+                    && matches!(&items[0], SExpr::Atom(a) if a == "define-fun")
+                {
+                    if let (SExpr::Atom(fname), SExpr::List(params)) = (&items[1], &items[2]) {
+                        if params.len() == 1 {
+                            if let SExpr::List(ppair) = &params[0] {
+                                if let Some(SExpr::Atom(pname)) = ppair.first() {
+                                    helpers.insert(fname.clone(), (pname.clone(), items[4].clone()));
+                                }
                             }
-                        };
-                        let val = parse_value(&items[1])?;
-                        model.insert(var_name, val);
-                    }
-                    _ => {
-                        return Err(ModelParseError::SyntaxError(
-                            "expected (var value) pair".into(),
-                        ))
+                        }
                     }
                 }
             }
         }
-        _ => return Err(ModelParseError::SyntaxError("expected outer list".into())),
+
+        // Pass 2: evaluate nullary `(define-fun var () Sort body)` bindings.
+        for entry in slice {
+            let SExpr::List(items) = entry else {
+                return Err(ModelParseError::SyntaxError(
+                    "expected define-fun entry in model".into(),
+                ));
+            };
+            if items.len() != 5 || !matches!(&items[0], SExpr::Atom(a) if a == "define-fun") {
+                return Err(ModelParseError::SyntaxError(
+                    "expected 5-element define-fun entry".into(),
+                ));
+            }
+            let SExpr::Atom(var_name) = &items[1] else {
+                return Err(ModelParseError::SyntaxError(
+                    "expected variable name atom in define-fun".into(),
+                ));
+            };
+            if let SExpr::List(params) = &items[2] {
+                if !params.is_empty() {
+                    continue;
+                }
+            }
+            let val = parse_value_with_env(&items[4], &empty_env, &helpers)?;
+            model.insert(var_name.clone(), val);
+        }
+    } else {
+        let empty_helpers = BTreeMap::new();
+        for pair in slice {
+            match pair {
+                SExpr::List(items) if items.len() == 2 => {
+                    let var_name = match &items[0] {
+                        SExpr::Atom(name) => name.clone(),
+                        _ => {
+                            return Err(ModelParseError::SyntaxError(
+                                "expected variable name atom".into(),
+                            ))
+                        }
+                    };
+                    let val = parse_value_with_env(&items[1], &empty_env, &empty_helpers)?;
+                    model.insert(var_name, val);
+                }
+                _ => {
+                    return Err(ModelParseError::SyntaxError(
+                        "expected (var value) pair".into(),
+                    ))
+                }
+            }
+        }
     }
 
     Ok(model)

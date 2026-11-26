@@ -240,7 +240,9 @@ pub fn driver_to_verdict_answer(ans: &SolverAnswer) -> probare_verdict::SolverAn
     match ans {
         SolverAnswer::Unsat => probare_verdict::SolverAnswer::Unsat,
         SolverAnswer::Sat(_) => probare_verdict::SolverAnswer::Sat,
-        SolverAnswer::Unknown => probare_verdict::SolverAnswer::Unknown,
+        SolverAnswer::Unknown | SolverAnswer::SkippedQueryBudget => {
+            probare_verdict::SolverAnswer::Unknown
+        }
         SolverAnswer::Timeout => probare_verdict::SolverAnswer::Timeout,
         SolverAnswer::Crash => probare_verdict::SolverAnswer::Crash,
         SolverAnswer::Malformed => probare_verdict::SolverAnswer::Malformed,

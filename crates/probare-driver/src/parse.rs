@@ -21,9 +21,26 @@ pub enum SolverAnswer {
     Missing,
     /// Solver version does not match the approved manifest.
     UnapprovedVersion,
+    /// Query exceeded `MAX_QUERY_BYTES` budget and was skipped without spawning a solver.
+    SkippedQueryBudget,
 }
 
 impl SolverAnswer {
+    /// Canonical diagnostic status label for reports and logs.
+    pub const fn status_label(&self) -> &'static str {
+        match self {
+            Self::Unsat => "unsat",
+            Self::Sat(_) => "sat",
+            Self::Unknown => "unknown",
+            Self::Timeout => "timeout",
+            Self::Crash => "crash",
+            Self::Malformed => "malformed",
+            Self::Missing => "missing",
+            Self::UnapprovedVersion => "unapproved_version",
+            Self::SkippedQueryBudget => "skipped(query_budget)",
+        }
+    }
+
     /// Converts this driver SolverAnswer into the canonical `probare_core::SolverResult`.
     pub fn to_core(&self) -> probare_core::SolverResult {
         match self {
@@ -32,7 +49,7 @@ impl SolverAnswer {
                 let raw_str = format!("{:?}", m.bindings);
                 probare_core::SolverResult::Sat(probare_core::OpaqueModel::new(raw_str))
             }
-            Self::Unknown => probare_core::SolverResult::Unknown,
+            Self::Unknown | Self::SkippedQueryBudget => probare_core::SolverResult::Unknown,
             Self::Timeout => probare_core::SolverResult::Timeout,
             Self::Crash => probare_core::SolverResult::Crash,
             Self::Malformed => probare_core::SolverResult::Malformed,

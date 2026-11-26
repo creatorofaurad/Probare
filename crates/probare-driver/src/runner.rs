@@ -19,6 +19,30 @@ use crate::parse::{parse_answer, parse_interpolation_answer, InterpolationAnswer
 /// Maximum combined stdout + stderr bytes permitted before terminating process as Crash (16 MiB).
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum SMT-LIB 2 query byte size permitted before short-circuiting with
+/// [`SolverAnswer::SkippedQueryBudget`] without spawning a solver subprocess (4 MiB).
+pub const MAX_QUERY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sends `SIGKILL` to the entire process group rooted at `pid` without `unsafe` FFI.
+///
+/// Paired with `CommandExt::process_group(0)` so `pgid == pid`, ensuring zero orphan
+/// descendants survive a timeout or output-cap termination.
+fn kill_process_group_sigkill(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let neg_pgid = format!("-{pid}");
+        let _ = Command::new("kill")
+            .args(["-9", &neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 fn spawn_capped_reader<R: Read + Send + 'static>(
     mut reader: R,
     total_bytes: Arc<AtomicUsize>,
@@ -123,7 +147,7 @@ impl SolverConfig {
             kind: SolverKind::Bitwuzla,
             binary_path: PathBuf::from("bitwuzla"),
             timeout,
-            extra_args: vec!["--lang=smt2".to_string()],
+            extra_args: vec!["--lang=smt2".to_string(), "--produce-models".to_string()],
         }
     }
 
@@ -254,6 +278,7 @@ fn execute_process(
     }
 
     let mut child = cmd.spawn()?;
+    let child_pid = child.id();
 
     if let Some(mut stdin) = child.stdin.take() {
         let script_bytes = smt_script.as_bytes().to_vec();
@@ -279,6 +304,7 @@ fn execute_process(
 
     let (exit_status, timed_out) = loop {
         if cap_exceeded.load(Ordering::SeqCst) {
+            kill_process_group_sigkill(child_pid);
             let _ = child.kill();
             let _ = child.wait();
             break (None, false);
@@ -288,6 +314,7 @@ fn execute_process(
             Some(status) => break (Some(status), false),
             None => {
                 if start.elapsed() >= config.timeout {
+                    kill_process_group_sigkill(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break (None, true);
@@ -316,8 +343,14 @@ fn execute_process(
 
 /// Runs a solver as a subprocess with a timeout, passing the SMT-LIB 2 script on stdin.
 ///
+/// Queries exceeding [`MAX_QUERY_BYTES`] short-circuit immediately with
+/// [`SolverAnswer::SkippedQueryBudget`] without spawning any subprocess.
 /// On timeout, the child's process group is killed to ensure no orphaned processes remain.
 pub fn run_solver(config: &SolverConfig, smt_script: &str) -> Result<SolverAnswer, std::io::Error> {
+    if smt_script.len() > MAX_QUERY_BYTES {
+        return Ok(SolverAnswer::SkippedQueryBudget);
+    }
+
     match config.kind {
         SolverKind::Z3 | SolverKind::Cvc5 => {
             let (_ver, approved) = crate::manifest::get_solver_version_info(&config.binary_path);
@@ -360,6 +393,10 @@ pub fn run_solver_pinned(
     enforce_pin: bool,
     smt_script: &str,
 ) -> SolverAnswer {
+    if smt_script.len() > MAX_QUERY_BYTES {
+        return SolverAnswer::SkippedQueryBudget;
+    }
+
     if enforce_pin {
         match verify_pinned_solver(&config.binary_path, spec) {
             SolverPinStatus::Approved { .. } => {}

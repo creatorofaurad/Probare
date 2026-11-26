@@ -387,14 +387,80 @@ fn test_parse_unsat_strict() {
 
 #[test]
 fn test_parse_unknown_shape_array_maps_to_malformed() {
-    // Unsupported lambda array shape yields Malformed
+    // Truly unsupported array operator shape still yields Malformed.
     let stdout = r#"sat
 (
-  (arr (lambda ((x (_ BitVec 64))) (_ bv0 8)))
+  (arr (unknown_array_op (_ bv0 64) (_ bv0 8)))
 )
 "#;
     let answer = parse_answer(stdout, "", Some(0), false);
     assert_eq!(answer, SolverAnswer::Malformed);
+}
+
+#[test]
+fn test_parse_lambda_and_as_array_models() {
+    // Format 3: `(lambda ((x Sort)) (ite ...))`
+    let lambda_out = r#"sat
+(
+  (arr (lambda ((x (_ BitVec 64))) (ite (= x #x0000000000000008) #x7f #x00)))
+)
+"#;
+    match parse_answer(lambda_out, "", Some(0), false) {
+        SolverAnswer::Sat(model) => match model.get("arr") {
+            Some(ModelValue::MapArray { default, stores }) => {
+                assert_eq!(**default, ModelValue::BitVec { width: 8, value: 0 });
+                assert_eq!(
+                    stores.get(&8),
+                    Some(&ModelValue::BitVec {
+                        width: 8,
+                        value: 0x7f
+                    })
+                );
+            }
+            other => panic!("expected MapArray for lambda, got {other:?}"),
+        },
+        other => panic!("expected Sat for lambda array, got {other:?}"),
+    }
+
+    // Format 4: `(_ as-array k!N)` + `(define-fun k!N ...)`
+    let as_array_out = r#"sat
+(
+  (define-fun k!0 ((x!0 (_ BitVec 64))) (_ BitVec 8)
+    (ite (= x!0 #x0000000000000010) #xab #x00))
+  (define-fun mem () (Array (_ BitVec 64) (_ BitVec 8))
+    (_ as-array k!0))
+)
+"#;
+    match parse_answer(as_array_out, "", Some(0), false) {
+        SolverAnswer::Sat(model) => match model.get("mem") {
+            Some(ModelValue::MapArray { default, stores }) => {
+                assert_eq!(**default, ModelValue::BitVec { width: 8, value: 0 });
+                assert_eq!(
+                    stores.get(&0x10),
+                    Some(&ModelValue::BitVec {
+                        width: 8,
+                        value: 0xab
+                    })
+                );
+            }
+            other => panic!("expected MapArray for as-array, got {other:?}"),
+        },
+        other => panic!("expected Sat for as-array model, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_oversized_query_budget_skips_without_spawning() {
+    let huge = " ".repeat(probare_driver::MAX_QUERY_BYTES + 1);
+    let cfg = SolverConfig::custom(
+        "/nonexistent/must_not_spawn_solver",
+        Duration::from_secs(1),
+        Vec::new(),
+    );
+    let ans = require_ok(run_solver(&cfg, &huge));
+    assert_eq!(ans, SolverAnswer::SkippedQueryBudget);
+    assert_eq!(ans.status_label(), "skipped(query_budget)");
+    assert_eq!(ans.to_core(), probare_core::SolverResult::Unknown);
 }
 
 #[test]
