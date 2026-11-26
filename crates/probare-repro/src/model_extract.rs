@@ -910,9 +910,31 @@ pub fn extract_concrete_model(
     let mut args = BTreeMap::new();
     let mut missing = Vec::new();
 
-    // Sort parameters deterministically by positional index.
+    // Sort parameters deterministically: materialize pointer parameters in ascending
+    // symbolic address order (with explicitly-sized pointers first at equal bases)
+    // so interior pointers like `p = base + 4` automatically bind into `q = base`
+    // without inflating explicitly-sized objects, then coalesce any remaining overlapping
+    // allocations into a single unified heap object.
     let mut ordered_params: Vec<&ParamSpec> = params.iter().collect();
-    ordered_params.sort_by_key(|p| p.index);
+    ordered_params.sort_by(|a, b| {
+        let ptr_key = |p: &ParamSpec| -> (u8, u64, u8, usize) {
+            if matches!(p.ty, ParamType::Ptr { .. }) {
+                let addr = lookup_param_binding(model, func_name, p)
+                    .and_then(|(_, v)| match v {
+                        NormalizedValue::BitVec { value, .. } => {
+                            Some((*value & u128::from(u64::MAX)) as u64)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(u64::MAX);
+                let has_sz = u8::from(lookup_param_size(model, func_name, p).is_none());
+                (0, addr, has_sz, p.index)
+            } else {
+                (1, 0, 0, p.index)
+            }
+        };
+        ptr_key(a).cmp(&ptr_key(b))
+    });
 
     for param in &ordered_params {
         let Some((matched_var, norm_val)) = lookup_param_binding(model, func_name, param) else {
@@ -931,6 +953,8 @@ pub fn extract_concrete_model(
         args.insert(param.index, cv);
     }
 
+    coalesce_overlapping_objects(&mut objects, &mut args);
+
     if !missing.is_empty() {
         return Err(ReproError::IncompleteModel { missing });
     }
@@ -941,4 +965,89 @@ pub fn extract_concrete_model(
         raw_scalars,
         raw_bools,
     })
+}
+
+/// Coalesces strictly overlapping symbolic heap objects (`base_b < base_a + size_a`) into a
+/// single deterministic allocation and retargets every `ConcreteVal::Ptr` into the merged block.
+fn coalesce_overlapping_objects(
+    objects: &mut BTreeMap<AllocId, SymbolicObject>,
+    args: &mut BTreeMap<usize, ConcreteVal>,
+) {
+    if objects.len() <= 1 {
+        return;
+    }
+
+    let mut sorted: Vec<SymbolicObject> = objects.values().cloned().collect();
+    sorted.sort_by_key(|o| (o.base_addr, o.id));
+
+    let mut merged: Vec<SymbolicObject> = Vec::with_capacity(sorted.len());
+    let mut did_merge = false;
+
+    for obj in sorted {
+        if obj.base_addr == 0 {
+            merged.push(obj);
+            continue;
+        }
+        if let Some(prev) = merged.last_mut() {
+            let prev_end = prev.base_addr.saturating_add(prev.size);
+            if prev.base_addr != 0 && obj.base_addr < prev_end {
+                did_merge = true;
+                let rel_shift = obj.base_addr - prev.base_addr;
+                let obj_end = obj.base_addr.saturating_add(obj.size);
+                if obj_end > prev_end {
+                    prev.size = obj_end - prev.base_addr;
+                }
+                for (off, byte) in obj.bytes {
+                    prev.bytes.entry(rel_shift.saturating_add(off)).or_insert(byte);
+                }
+                if obj.is_freed {
+                    prev.is_freed = true;
+                    prev.free_order = match (prev.free_order, obj.free_order) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+                continue;
+            }
+        }
+        merged.push(obj);
+    }
+
+    if !did_merge {
+        return;
+    }
+
+    objects.clear();
+    for obj in merged {
+        objects.insert(obj.id, obj);
+    }
+
+    for val in args.values_mut() {
+        retarget_ptr_val(val, objects);
+    }
+}
+
+fn retarget_ptr_val(val: &mut ConcreteVal, objects: &BTreeMap<AllocId, SymbolicObject>) {
+    match val {
+        ConcreteVal::Ptr { raw_addr, target } if *raw_addr != 0 => {
+            for (&id, obj) in objects {
+                let end = obj.base_addr.saturating_add(obj.size);
+                if obj.base_addr != 0 && *raw_addr >= obj.base_addr && *raw_addr < end {
+                    *target = Some((id, *raw_addr - obj.base_addr));
+                    return;
+                }
+            }
+        }
+        ConcreteVal::Struct { fields, .. } => {
+            for fv in fields.values_mut() {
+                retarget_ptr_val(fv, objects);
+            }
+        }
+        ConcreteVal::Array { elems } => {
+            for ev in elems {
+                retarget_ptr_val(ev, objects);
+            }
+        }
+        _ => {}
+    }
 }

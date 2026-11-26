@@ -699,6 +699,122 @@ mod tests {
     }
 
     #[test]
+    fn test_out_of_order_aliased_pointers_coalesce_into_single_heap_object() {
+        let dir = unique_tmp("alias_coalesce");
+        let alias_src = dir.join("alias_target.c");
+        let _ = fs::write(
+            &alias_src,
+            "#include <stdint.h>\nvoid aliased_write(uint32_t *p, uint32_t *q) {\n    q[1] = 2U;\n    *p = 40U;\n    uint32_t idx = q[1];\n    q[idx] = 0xDEADBEEFU;\n}\n",
+        );
+
+        let mut model = NormalizedModel::default();
+        // Deliberately list interior pointer `p = base + 4` before base pointer `q = base`.
+        model.bindings.insert(
+            "aliased_write.p".to_string(),
+            NormalizedValue::BitVec {
+                width: 64,
+                value: u128::from(DEFAULT_HEAP_BASE + 4),
+            },
+        );
+        model.bindings.insert(
+            "aliased_write.q".to_string(),
+            NormalizedValue::BitVec {
+                width: 64,
+                value: u128::from(DEFAULT_HEAP_BASE),
+            },
+        );
+        model.bindings.insert(
+            "aliased_write.q.size".to_string(),
+            NormalizedValue::BitVec {
+                width: 64,
+                value: 16,
+            },
+        );
+
+        let params = vec![
+            ParamSpec::new(
+                0,
+                "p",
+                "aliased_write.p",
+                ParamType::Ptr {
+                    pointee: Box::new(ParamType::UInt { bits: 32 }),
+                    c_type: "uint32_t *".to_string(),
+                },
+            ),
+            ParamSpec::new(
+                1,
+                "q",
+                "aliased_write.q",
+                ParamType::Ptr {
+                    pointee: Box::new(ParamType::UInt { bits: 32 }),
+                    c_type: "uint32_t *".to_string(),
+                },
+            ),
+        ];
+
+        let extracted = match extract_concrete_model(&model, "aliased_write", &params) {
+            Ok(m) => m,
+            Err(e) => panic!("aliased extraction failed: {e}"),
+        };
+        assert_eq!(
+            extracted.objects.len(),
+            1,
+            "aliased pointers p and q must coalesce into one allocation, got {:?}",
+            extracted.objects
+        );
+        let Some(obj) = extracted.objects.values().next() else {
+            panic!("expected single coalesced symbolic object");
+        };
+        assert_eq!(obj.base_addr, DEFAULT_HEAP_BASE);
+        assert_eq!(obj.size, 16);
+        assert_eq!(
+            extracted.args.get(&0),
+            Some(&ConcreteVal::Ptr {
+                raw_addr: DEFAULT_HEAP_BASE + 4,
+                target: Some((obj.id, 4)),
+            })
+        );
+        assert_eq!(
+            extracted.args.get(&1),
+            Some(&ConcreteVal::Ptr {
+                raw_addr: DEFAULT_HEAP_BASE,
+                target: Some((obj.id, 0)),
+            })
+        );
+
+        let req = ReproRequest::from_normalized_model(
+            CTargetSpec {
+                func_name: "aliased_write".to_string(),
+                obligation_label: "aliased_write:store:Oob".to_string(),
+                obligation_kind: ObligationKind::Oob,
+                source_path: alias_src,
+                source_contents: None,
+                extra_headers: Vec::new(),
+                include_dirs: Vec::new(),
+                defines: Vec::new(),
+                params,
+                returns_void: true,
+            },
+            model,
+        );
+        let verdict = match synthesize_and_validate(&req, &dir.join("out_alias")) {
+            Ok(v) => v,
+            Err(e) => panic!("aliased repro synthesis failed: {e}"),
+        };
+        assert!(
+            matches!(
+                verdict,
+                ReproVerdict::ConfirmedBug {
+                    sanitizer_kind: SanitizerKind::AddressSanitizer,
+                    ..
+                }
+            ),
+            "expected live ASan ConfirmedBug for aliased pointer OOB write, got {verdict:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_emit_rust_and_kernel_kunit_reproducers() {
         let dir = unique_tmp("rs_kunit");
 
