@@ -279,7 +279,11 @@ pub fn eval_term(term: &Term, env: &HashMap<String, ModelValue>) -> Result<Model
             let (v_val, _) = eval_term(val, env)?.as_bv()?;
             match eval_term(arr, env)? {
                 ModelValue::Array(mut map, default_val) => {
-                    map.insert(i_val, v_val);
+                    if v_val == default_val {
+                        map.remove(&i_val);
+                    } else {
+                        map.insert(i_val, v_val);
+                    }
                     Ok(ModelValue::Array(map, default_val))
                 }
                 _ => Err(EvalError::TypeMismatch("Store on non-array".into())),
@@ -368,7 +372,15 @@ pub fn eval_formula(
         Formula::Eq(a, b) => {
             let va = eval_term(a, env)?;
             let vb = eval_term(b, env)?;
-            Ok(va == vb)
+            let eq = match (&va, &vb) {
+                (ModelValue::Array(m1, d1), ModelValue::Array(m2, d2)) => {
+                    d1 == d2
+                        && m1.iter().all(|(k, v)| m2.get(k).copied().unwrap_or(*d2) == *v)
+                        && m2.iter().all(|(k, v)| m1.get(k).copied().unwrap_or(*d1) == *v)
+                }
+                _ => va == vb,
+            };
+            Ok(eq)
         }
 
         Formula::BvULt(a, b) => {

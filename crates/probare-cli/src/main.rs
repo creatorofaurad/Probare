@@ -524,6 +524,7 @@ fn run_audit(args: &[String]) -> ExitCode {
     let mut input_file: Option<std::path::PathBuf> = None;
     let mut out_dir: Option<std::path::PathBuf> = None;
     let mut include_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut defines: Vec<String> = Vec::new();
     let mut unwind_bound = probare_llvm::DEFAULT_UNWIND_BOUND;
 
     let mut i = 0;
@@ -540,6 +541,19 @@ fn run_audit(args: &[String]) -> ExitCode {
             arg if arg.starts_with("-I") => {
                 let inc = &arg["-I".len()..];
                 include_dirs.push(std::path::PathBuf::from(inc));
+                i += 1;
+            }
+            "-D" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: missing argument for -D");
+                    return ExitCode::from(exit::USAGE);
+                }
+                defines.push(args[i + 1].clone());
+                i += 2;
+            }
+            arg if arg.starts_with("-D") => {
+                let def = &arg["-D".len()..];
+                defines.push(def.to_string());
                 i += 1;
             }
             "--output" | "-o" => {
@@ -624,6 +638,9 @@ fn run_audit(args: &[String]) -> ExitCode {
     for inc in &include_dirs {
         clang_cmd.arg(format!("-I{}", inc.display()));
     }
+    for def in &defines {
+        clang_cmd.arg(format!("-D{def}"));
+    }
 
     // Auto-detect include directory relative to input_path
     if let Some(parent) = input_path.parent() {
@@ -670,34 +687,131 @@ fn run_audit(args: &[String]) -> ExitCode {
     println!("[Leibniz] Running formal verification (K={unwind_bound}, Engine=Dual-Solver Consensus Z3+cvc5)...");
     let report = probare_llvm::verify_module_with_options(&ir_source, unwind_bound, None, false);
 
-    // 3. Generate Cryptographic Evidence Manifest
-    println!("[Leibniz] Generating cryptographic evidence manifest...");
-    let mut results_items = Vec::new();
-    let mut first_refuted: Option<(&str, &str, &str, &probare_driver::Model)> = None;
+    // 3. Auto-Synthesize & Empirically Validate Reproducers for Every SAT Obligation
+    let c_source_code = fs::read_to_string(&input_path).unwrap_or_default();
+    let parsed_mod = probare_llvm::parser::parse_module(&ir_source).ok();
+    let repro_dir = target_dir.join("reproducers");
 
-    for f in &report.functions {
-        for ob in &f.obligations {
-            results_items.push(probare_evidence::ResultItem {
-                function: f.name.clone(),
-                label: ob.label.clone(),
-                verdict: ob.outcome.code().to_string(),
-                solver_outcome: ob.outcome.code().to_string(),
-            });
-            if first_refuted.is_none()
-                && matches!(
-                    ob.outcome,
-                    probare_verdict::Outcome::RefutedConfirmed { .. }
-                        | probare_verdict::Outcome::Refuted
-                )
-            {
-                if let Some(ref m) = ob.model {
-                    first_refuted = Some((&f.name, &ob.label, &ob.kind, m));
-                }
-            }
+    let mut repro_include_dirs = include_dirs.clone();
+    if let Some(parent) = input_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            repro_include_dirs.push(parent.to_path_buf());
         }
     }
 
-    let agg_verdict = report.outcome.code().to_string();
+    let mut results_items = Vec::new();
+    let mut confirmed_repros: Vec<probare_evidence::ReproRecord> = Vec::new();
+    let mut any_confirmed_bug = false;
+
+    for f in &report.functions {
+        let llvm_fn = parsed_mod
+            .as_ref()
+            .and_then(|m| m.functions.iter().find(|lf| lf.name == f.name));
+        let param_specs = llvm_fn
+            .map(|lf| probare_cli::repro::infer_param_specs(lf, &c_source_code))
+            .unwrap_or_default();
+        let returns_void = llvm_fn.is_some_and(|lf| lf.ret_ty == probare_llvm::ir::Type::Void);
+
+        for ob in &f.obligations {
+            let is_sat = ob.kind != "Unwind"
+                && (ob.model.is_some()
+                    || ob.z3_answer.starts_with("sat")
+                    || ob.cvc5_answer.starts_with("sat"));
+
+            let mut final_verdict = ob.outcome.code().to_string();
+
+            if is_sat {
+                if let Some(ref driver_model) = ob.model {
+                    let norm_model = probare_cli::repro::driver_model_to_normalized(driver_model);
+                    let ob_kind = probare_repro::ObligationKind::from_llvm(&ob.kind, &ob.label);
+                    let target_spec = probare_repro::CTargetSpec {
+                        func_name: f.name.clone(),
+                        obligation_label: ob.label.clone(),
+                        obligation_kind: ob_kind,
+                        source_path: input_path.clone(),
+                        source_contents: Some(c_source_code.clone()),
+                        extra_headers: Vec::new(),
+                        include_dirs: repro_include_dirs.clone(),
+                        defines: defines.clone(),
+                        params: param_specs.clone(),
+                        returns_void,
+                    };
+                    let req =
+                        probare_repro::ReproRequest::from_normalized_model(target_spec, norm_model);
+
+                    match probare_repro::synthesize_and_validate(&req, &repro_dir) {
+                        Ok(ref verdict @ probare_repro::ReproVerdict::ConfirmedBug {
+                            ref repro_path,
+                            sanitizer_kind,
+                            ..
+                        }) => {
+                            any_confirmed_bug = true;
+                            final_verdict =
+                                probare_repro::verdict_label_with_repro(&ob.outcome, verdict)
+                                    .to_string();
+                            let safe_fn = probare_repro::emit_c::sanitize_ident(&f.name);
+                            confirmed_repros.push(probare_evidence::ReproRecord {
+                                function: f.name.clone(),
+                                label: ob.label.clone(),
+                                repro_rel_path: format!("reproducers/repro_{safe_fn}.c"),
+                                run_script_rel_path: "reproducers/run_repro.sh".to_string(),
+                                crash_log_rel_path: "reproducers/crash.log".to_string(),
+                                sanitizer_kind: sanitizer_kind.as_str().to_string(),
+                            });
+                            println!(
+                                "[Repro] confirmed_bug ({}) for {} [{}] -> {}",
+                                sanitizer_kind.as_str(),
+                                f.name,
+                                ob.label,
+                                repro_path.display()
+                            );
+                        }
+                        Ok(ref verdict @ probare_repro::ReproVerdict::SpuriousOrUnmodeledEnv {
+                            ref reason,
+                            ref stderr,
+                        }) => {
+                            final_verdict =
+                                probare_repro::verdict_label_with_repro(&ob.outcome, verdict)
+                                    .to_string();
+                            let snippet: String = stderr.chars().take(240).collect();
+                            eprintln!(
+                                "[Repro] downgraded {} [{}] to {}: {} (stderr: {})",
+                                f.name, ob.label, final_verdict, reason, snippet
+                            );
+                        }
+                        Err(e) => {
+                            final_verdict = "possible_violation".to_string();
+                            eprintln!(
+                                "[Repro] synthesis rejected for {} [{}] (kept downgraded): {e}",
+                                f.name, ob.label
+                            );
+                        }
+                    }
+                } else {
+                    final_verdict = "possible_violation".to_string();
+                    eprintln!(
+                        "[Repro] SAT obligation {} [{}] had no counterexample model; kept downgraded",
+                        f.name, ob.label
+                    );
+                }
+            }
+
+            results_items.push(probare_evidence::ResultItem {
+                function: f.name.clone(),
+                label: ob.label.clone(),
+                verdict: final_verdict,
+                solver_outcome: ob.outcome.code().to_string(),
+            });
+        }
+    }
+
+    // 4. Generate Cryptographic Evidence Manifest & Reproducer Index
+    println!("[Leibniz] Generating cryptographic evidence manifest...");
+    let agg_verdict = if any_confirmed_bug {
+        "confirmed_bug".to_string()
+    } else {
+        report.outcome.code().to_string()
+    };
     if let Err(e) = probare_evidence::export_evidence(
         &target_dir,
         &ll_file,
@@ -708,113 +822,12 @@ fn run_audit(args: &[String]) -> ExitCode {
     ) {
         eprintln!("warning: evidence export failed: {e:?}");
     }
-
-    // 4. Synthesize Deterministic Exploit Harness
-    println!("[Leibniz] Synthesizing deterministic reproducer...");
-    let exploit_c = target_dir.join("exploit.c");
-    let c_source_code = fs::read_to_string(&input_path).unwrap_or_default();
-
-    if let Some((func_name, label, kind, model)) = first_refuted {
-        let mut harness = String::new();
-        harness.push_str("/* Leibniz Synthesized Vulnerability Reproducer */\n");
-        harness.push_str(&format!("/* Target Function: {func_name} */\n"));
-        harness.push_str(&format!("/* Refuted Obligation: {label} ({kind}) */\n\n"));
-        if !c_source_code.contains("<stdio.h>") {
-            harness.push_str("#include <stdio.h>\n");
-        }
-        if !c_source_code.contains("<stdint.h>") {
-            harness.push_str("#include <stdint.h>\n");
-        }
-        harness.push('\n');
-        harness.push_str(&c_source_code);
-        harness.push_str("\n\nint main(void) {\n");
-        harness.push_str(&format!(
-            "    printf(\"[Leibniz Reproducer] Executing {func_name} with synthesized counterexample model...\\n\");\n"
-        ));
-
-        // Find parameter names from parsed module if available
-        let param_names = if let Ok(parsed_mod) = probare_llvm::parser::parse_module(&ir_source) {
-            parsed_mod
-                .functions
-                .iter()
-                .find(|f| f.name == func_name)
-                .map(|f| f.params.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let mut call_args = Vec::new();
-        if !param_names.is_empty() {
-            for p in &param_names {
-                let ssa_key = format!("{func_name}.{p}");
-                let clean_p = p.replace('.', "_");
-                if let Some(val) = model.bindings.get(&ssa_key) {
-                    match val {
-                        probare_driver::ModelValue::BitVec { value, width } => {
-                            if *width <= 32 {
-                                let signed_val = *value as i32;
-                                harness.push_str(&format!("    int {clean_p} = {signed_val};\n"));
-                            } else {
-                                let signed_val = *value as i64;
-                                harness.push_str(&format!(
-                                    "    int64_t {clean_p} = {signed_val}LL;\n"
-                                ));
-                            }
-                        }
-                        _ => {
-                            harness.push_str(&format!("    int {clean_p} = 0;\n"));
-                        }
-                    }
-                } else {
-                    // Default to 0 or valid size if unconstrained in model
-                    let fallback = if clean_p.contains("size") { 1024 } else { 0 };
-                    harness.push_str(&format!("    int {clean_p} = {fallback};\n"));
-                }
-                call_args.push(clean_p);
-            }
-        } else {
-            for (var_name, val) in &model.bindings {
-                let clean_var = var_name
-                    .trim_start_matches(&format!("{func_name}."))
-                    .replace('.', "_");
-                if clean_var.starts_with("mem_") {
-                    continue;
-                }
-                if let probare_driver::ModelValue::BitVec { value, width } = val {
-                    if *width <= 32 {
-                        let signed_val = *value as i32;
-                        harness.push_str(&format!("    int {clean_var} = {signed_val};\n"));
-                    } else {
-                        let signed_val = *value as i64;
-                        harness.push_str(&format!("    int64_t {clean_var} = {signed_val}LL;\n"));
-                    }
-                    call_args.push(clean_var);
-                }
-            }
-        }
-
-        if !call_args.is_empty() {
-            harness.push_str(&format!("    {func_name}({});\n", call_args.join(", ")));
-        } else {
-            harness.push_str(&format!("    {func_name}();\n"));
-        }
-        harness.push_str("    return 0;\n}\n");
-
-        if let Err(e) = fs::write(&exploit_c, harness) {
-            eprintln!("warning: failed to write exploit.c: {e}");
-        }
-    } else {
-        // No refutation found or proved
-        let safe_msg = format!(
-            "/* No refutations found. Outcome: {} */\nint main(void) {{ return 0; }}\n",
-            report.outcome.code()
-        );
-        let _ = fs::write(&exploit_c, safe_msg);
+    if let Err(e) = probare_evidence::record_confirmed_reproducers(&target_dir, &confirmed_repros) {
+        eprintln!("warning: reproducer manifest export failed: {e:?}");
     }
 
     println!(
-        "[Leibniz] Audit complete. Evidence saved to: {}",
+        "[Leibniz] Audit complete (verdict: {agg_verdict}). Evidence saved to: {}",
         target_dir.display()
     );
 

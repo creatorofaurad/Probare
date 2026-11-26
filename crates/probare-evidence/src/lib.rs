@@ -68,10 +68,85 @@ pub struct ResultItem {
     pub function: String,
     /// Obligation label.
     pub label: String,
-    /// Verdict string (e.g. "proved", "refuted", "possible_violation").
+    /// Verdict string (e.g. "proved", "refuted", "confirmed_bug", "possible_violation").
     pub verdict: String,
     /// Solver outcome.
     pub solver_outcome: String,
+}
+
+/// Content-addressed record for a sanitizer-confirmed reproducer bundle under `reproducers/`.
+#[derive(Debug, Clone)]
+pub struct ReproRecord {
+    /// Target function name.
+    pub function: String,
+    /// Violated obligation canonical label.
+    pub label: String,
+    /// Relative path to `repro_<fn>.c` inside the evidence directory.
+    pub repro_rel_path: String,
+    /// Relative path to `run_repro.sh` inside the evidence directory.
+    pub run_script_rel_path: String,
+    /// Relative path to `crash.log` inside the evidence directory.
+    pub crash_log_rel_path: String,
+    /// Sanitizer classification (e.g. `"AddressSanitizer"`, `"UndefinedBehaviorSanitizer"`).
+    pub sanitizer_kind: String,
+}
+
+/// Writes a hygienic, content-addressed `reproducers/reproducers.json` index into `out_dir`.
+pub fn record_confirmed_reproducers(
+    out_dir: &Path,
+    reproducers: &[ReproRecord],
+) -> Result<(), EvidenceError> {
+    if reproducers.is_empty() {
+        return Ok(());
+    }
+    let repro_dir = out_dir.join("reproducers");
+    fs::create_dir_all(&repro_dir)?;
+
+    let mut entries = Vec::with_capacity(reproducers.len());
+    for r in reproducers {
+        let mut obj = BTreeMap::new();
+        obj.insert("function".to_string(), JsonValue::String(r.function.clone()));
+        obj.insert("label".to_string(), JsonValue::String(r.label.clone()));
+        obj.insert(
+            "repro_path".to_string(),
+            JsonValue::String(r.repro_rel_path.clone()),
+        );
+        obj.insert(
+            "run_script_path".to_string(),
+            JsonValue::String(r.run_script_rel_path.clone()),
+        );
+        obj.insert(
+            "crash_log_path".to_string(),
+            JsonValue::String(r.crash_log_rel_path.clone()),
+        );
+        obj.insert(
+            "sanitizer_kind".to_string(),
+            JsonValue::String(r.sanitizer_kind.clone()),
+        );
+
+        let full_repro = out_dir.join(&r.repro_rel_path);
+        if let Ok(bytes) = fs::read(&full_repro) {
+            obj.insert(
+                "repro_sha256".to_string(),
+                JsonValue::String(sha256_hex(&bytes)),
+            );
+        }
+        let full_log = out_dir.join(&r.crash_log_rel_path);
+        if let Ok(bytes) = fs::read(&full_log) {
+            obj.insert(
+                "crash_log_sha256".to_string(),
+                JsonValue::String(sha256_hex(&bytes)),
+            );
+        }
+        entries.push(JsonValue::Object(obj));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert("confirmed_count".to_string(), JsonValue::Int(entries.len() as i64));
+    root.insert("reproducers".to_string(), JsonValue::Array(entries));
+    let json = to_canonical_json(&JsonValue::Object(root));
+    fs::write(repro_dir.join("reproducers.json"), json.as_bytes())?;
+    Ok(())
 }
 
 /// Exports verification evidence pack into target directory.

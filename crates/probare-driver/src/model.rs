@@ -208,8 +208,18 @@ fn parse_sexpr(tokens: &[Token], pos: &mut usize) -> Result<SExpr, ModelParseErr
 }
 
 fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
+    parse_value_with_env(sexpr, &BTreeMap::new())
+}
+
+fn parse_value_with_env(
+    sexpr: &SExpr,
+    env: &BTreeMap<String, ModelValue>,
+) -> Result<ModelValue, ModelParseError> {
     match sexpr {
         SExpr::Atom(s) => {
+            if let Some(bound) = env.get(s) {
+                return Ok(bound.clone());
+            }
             if let Some(rest) = s.strip_prefix("#b") {
                 if rest.is_empty() || !rest.chars().all(|c| c == '0' || c == '1') {
                     return Err(ModelParseError::InvalidValue(s.clone()));
@@ -240,6 +250,44 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
             }
         }
         SExpr::List(items) => {
+            // Handle SMT-LIB 2.6 (let ((v1 e1) (v2 e2) ...) body) emitted by Z3 for
+            // deeply nested array store chains (e.g. a!1, a!2, ...).
+            if items.len() == 3 {
+                if let (SExpr::Atom(let_sym), SExpr::List(bindings), body) =
+                    (&items[0], &items[1], &items[2])
+                {
+                    if let_sym == "let" {
+                        let mut evaluated = Vec::with_capacity(bindings.len());
+                        for binding in bindings {
+                            match binding {
+                                SExpr::List(pair) if pair.len() == 2 => {
+                                    let var_name = match &pair[0] {
+                                        SExpr::Atom(name) => name.clone(),
+                                        _ => {
+                                            return Err(ModelParseError::SyntaxError(
+                                                "expected let binding variable atom".into(),
+                                            ))
+                                        }
+                                    };
+                                    // Parallel binding semantics: evaluate against outer `env`.
+                                    let val = parse_value_with_env(&pair[1], env)?;
+                                    evaluated.push((var_name, val));
+                                }
+                                _ => {
+                                    return Err(ModelParseError::SyntaxError(
+                                        "expected (var expr) binding in let".into(),
+                                    ))
+                                }
+                            }
+                        }
+                        let mut inner_env = env.clone();
+                        for (k, v) in evaluated {
+                            inner_env.insert(k, v);
+                        }
+                        return parse_value_with_env(body, &inner_env);
+                    }
+                }
+            }
             // Handle (_ bvN W)
             if items.len() == 3 {
                 if let (SExpr::Atom(underscore), SExpr::Atom(bv_s), SExpr::Atom(w_s)) =
@@ -257,11 +305,11 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
                     }
                 }
             }
-            // Handle (bvneg (_ bvN W))
+            // Handle unary ops: (bvneg x), (not b), (- n)
             if items.len() == 2 {
                 if let (SExpr::Atom(op), sub) = (&items[0], &items[1]) {
                     if op == "bvneg" {
-                        let sub_val = parse_value(sub)?;
+                        let sub_val = parse_value_with_env(sub, env)?;
                         if let ModelValue::BitVec { width, value } = sub_val {
                             let mask = if width >= 128 {
                                 !0
@@ -274,6 +322,19 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
                                 value: neg_val,
                             });
                         }
+                    } else if op == "not" {
+                        let sub_val = parse_value_with_env(sub, env)?;
+                        if let ModelValue::Bool(b) = sub_val {
+                            return Ok(ModelValue::Bool(!b));
+                        }
+                    } else if op == "-" {
+                        let sub_val = parse_value_with_env(sub, env)?;
+                        if let ModelValue::BitVec { width, value } = sub_val {
+                            return Ok(ModelValue::BitVec {
+                                width,
+                                value: -value,
+                            });
+                        }
                     }
                 }
             }
@@ -281,9 +342,9 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
             if items.len() == 4 {
                 if let SExpr::Atom(op) = &items[0] {
                     if op == "store" {
-                        let base_val = parse_value(&items[1])?;
-                        let idx_val = parse_value(&items[2])?;
-                        let val = parse_value(&items[3])?;
+                        let base_val = parse_value_with_env(&items[1], env)?;
+                        let idx_val = parse_value_with_env(&items[2], env)?;
+                        let val = parse_value_with_env(&items[3], env)?;
 
                         let idx = match idx_val {
                             ModelValue::BitVec { value, .. } => value as u128,
@@ -318,7 +379,7 @@ fn parse_value(sexpr: &SExpr) -> Result<ModelValue, ModelParseError> {
                             (&as_const_items[0], &as_const_items[1])
                         {
                             if as_sym == "as" && const_sym == "const" {
-                                let default_val = parse_value(&items[1])?;
+                                let default_val = parse_value_with_env(&items[1], env)?;
                                 return Ok(ModelValue::MapArray {
                                     default: Box::new(default_val),
                                     stores: BTreeMap::new(),

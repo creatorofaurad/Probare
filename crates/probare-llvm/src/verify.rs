@@ -87,6 +87,60 @@ fn error_to_outcome(e: &LlvmError) -> Outcome {
     }
 }
 
+/// Converts a [`probare_solver::NormalizedValue`] into a [`probare_driver::ModelValue`].
+fn normalized_val_to_driver(val: probare_solver::NormalizedValue) -> probare_driver::ModelValue {
+    match val {
+        probare_solver::NormalizedValue::BitVec { width, value } => {
+            probare_driver::ModelValue::BitVec {
+                width,
+                value: value as i128,
+            }
+        }
+        probare_solver::NormalizedValue::Bool(b) => probare_driver::ModelValue::Bool(b),
+        probare_solver::NormalizedValue::Array { default, stores } => {
+            let mut driver_stores = std::collections::BTreeMap::new();
+            for (idx, elem) in stores {
+                driver_stores.insert(idx, normalized_val_to_driver(elem));
+            }
+            probare_driver::ModelValue::MapArray {
+                default: Box::new(normalized_val_to_driver(*default)),
+                stores: driver_stores,
+            }
+        }
+    }
+}
+
+/// Converts a raw SMT-LIB2 solver stdout into a [`probare_driver::Model`] using the
+/// normalized Z3/cvc5 parser (handling nested `let`-compressed arrays and `(_ bvN W)`).
+fn parse_solver_stdout_to_driver_model(model_str: &str) -> Model {
+    let mut model = Model::default();
+    if let Ok(norm) = probare_solver::parse_normalized_model(model_str) {
+        for (k, v) in norm.bindings {
+            model.insert(k, normalized_val_to_driver(v));
+        }
+        return model;
+    }
+    let parsed_map = probare_solver::parse_model(model_str);
+    for (k, v) in parsed_map {
+        if let Some(hex_str) = v.strip_prefix("#x") {
+            if let Ok(val) = i128::from_str_radix(hex_str, 16) {
+                let width = (hex_str.len() * 4) as u32;
+                model.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+            }
+        } else if let Some(bin_str) = v.strip_prefix("#b") {
+            if let Ok(val) = i128::from_str_radix(bin_str, 2) {
+                let width = bin_str.len() as u32;
+                model.insert(k, probare_driver::ModelValue::BitVec { width, value: val });
+            }
+        } else if v == "true" {
+            model.insert(k, probare_driver::ModelValue::Bool(true));
+        } else if v == "false" {
+            model.insert(k, probare_driver::ModelValue::Bool(false));
+        }
+    }
+    model
+}
+
 /// Solves a single obligation using the specified solver (or dual-consensus if "dual" / default).
 fn solve_obligation(
     ob: &Obligation,
@@ -159,37 +213,7 @@ fn solve_obligation(
                             probare_solver::run_solver(bin, bin_args, &smt_query, timeout).await
                         });
                         if let Ok(probare_solver::SolverOutcome::Sat(m_str)) = m_res {
-                            let parsed = probare_solver::parse_model(&m_str);
-                            let mut m = Model::default();
-                            for (k, v) in parsed {
-                                if let Some(hex_str) = v.strip_prefix("#x") {
-                                    if let Ok(val) = i128::from_str_radix(hex_str, 16) {
-                                        let width = (hex_str.len() * 4) as u32;
-                                        m.insert(
-                                            k,
-                                            probare_driver::ModelValue::BitVec {
-                                                width,
-                                                value: val,
-                                            },
-                                        );
-                                    }
-                                } else if let Some(bin_str) = v.strip_prefix("#b") {
-                                    if let Ok(val) = i128::from_str_radix(bin_str, 2) {
-                                        let width = bin_str.len() as u32;
-                                        m.insert(
-                                            k,
-                                            probare_driver::ModelValue::BitVec {
-                                                width,
-                                                value: val,
-                                            },
-                                        );
-                                    }
-                                } else if v == "true" {
-                                    m.insert(k, probare_driver::ModelValue::Bool(true));
-                                } else if v == "false" {
-                                    m.insert(k, probare_driver::ModelValue::Bool(false));
-                                }
-                            }
+                            let m = parse_solver_stdout_to_driver_model(&m_str);
                             (format!("pantheon:{bin}(sat)"), Some(m))
                         } else {
                             (
@@ -267,31 +291,7 @@ fn solve_obligation(
                 )
             }
             Ok(probare_solver::SolverOutcome::Sat(model_str)) => {
-                let parsed_map = probare_solver::parse_model(&model_str);
-                let mut model = Model::default();
-                for (k, v) in parsed_map {
-                    if let Some(hex_str) = v.strip_prefix("#x") {
-                        if let Ok(val) = i128::from_str_radix(hex_str, 16) {
-                            let width = (hex_str.len() * 4) as u32;
-                            model.insert(
-                                k,
-                                probare_driver::ModelValue::BitVec { width, value: val },
-                            );
-                        }
-                    } else if let Some(bin_str) = v.strip_prefix("#b") {
-                        if let Ok(val) = i128::from_str_radix(bin_str, 2) {
-                            let width = bin_str.len() as u32;
-                            model.insert(
-                                k,
-                                probare_driver::ModelValue::BitVec { width, value: val },
-                            );
-                        }
-                    } else if v == "true" {
-                        model.insert(k, probare_driver::ModelValue::Bool(true));
-                    } else if v == "false" {
-                        model.insert(k, probare_driver::ModelValue::Bool(false));
-                    }
-                }
+                let model = parse_solver_stdout_to_driver_model(&model_str);
 
                 let is_confirmed = replay_confirms(&ob.hypotheses, &ob.goal, &model);
                 let (verdict, rep_res) = if is_confirmed {

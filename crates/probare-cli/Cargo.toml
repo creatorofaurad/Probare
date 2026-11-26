@@ -27,6 +27,7 @@ probare-report = { path = "../probare-report" }
 probare-evidence = { path = "../probare-evidence" }
 probare-assume = { path = "../probare-assume" }
 probare-llvm = { path = "../probare-llvm" }
+probare-repro = { path = "../probare-repro" }
 probare-solver = { path = "../probare-solver" }
 probare-c-frontend = { path = "../probare-c-frontend" }
 probare-rust-frontend = { path = "../probare-rust-frontend" }

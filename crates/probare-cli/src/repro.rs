@@ -127,3 +127,168 @@ fi
 
     Ok(())
 }
+
+/// Converts a `probare_driver::ModelValue` into a canonical `probare_solver::NormalizedValue`.
+pub fn driver_value_to_normalized(
+    val: &probare_driver::ModelValue,
+) -> probare_solver::NormalizedValue {
+    match val {
+        probare_driver::ModelValue::BitVec { width, value } => {
+            let mask = if *width >= 128 {
+                u128::MAX
+            } else if *width == 0 {
+                0
+            } else {
+                (1u128 << width) - 1
+            };
+            probare_solver::NormalizedValue::BitVec {
+                width: *width,
+                value: (*value as u128) & mask,
+            }
+        }
+        probare_driver::ModelValue::Bool(b) => probare_solver::NormalizedValue::Bool(*b),
+        probare_driver::ModelValue::MapArray { default, stores } => {
+            let mut norm_stores = std::collections::BTreeMap::new();
+            for (&idx, elem) in stores {
+                norm_stores.insert(idx, driver_value_to_normalized(elem));
+            }
+            probare_solver::NormalizedValue::Array {
+                default: Box::new(driver_value_to_normalized(default)),
+                stores: norm_stores,
+            }
+        }
+        probare_driver::ModelValue::Array(elems) => {
+            let mut norm_stores = std::collections::BTreeMap::new();
+            for (idx, elem) in elems.iter().enumerate() {
+                norm_stores.insert(idx as u128, driver_value_to_normalized(elem));
+            }
+            probare_solver::NormalizedValue::Array {
+                default: Box::new(probare_solver::NormalizedValue::BitVec {
+                    width: 8,
+                    value: 0,
+                }),
+                stores: norm_stores,
+            }
+        }
+    }
+}
+
+/// Converts a `probare_driver::Model` into a deterministic `probare_solver::NormalizedModel`.
+pub fn driver_model_to_normalized(model: &probare_driver::Model) -> probare_solver::NormalizedModel {
+    let mut out = probare_solver::NormalizedModel::default();
+    for (k, v) in &model.bindings {
+        out.bindings.insert(k.clone(), driver_value_to_normalized(v));
+    }
+    out
+}
+
+/// Infers typed [`probare_repro::ParamSpec`] entries for an LLVM function using both
+/// the parsed LLVM IR signature and C source parameter declarations (for signedness/pointer types).
+pub fn infer_param_specs(
+    func: &probare_llvm::ir::Function,
+    c_source: &str,
+) -> Vec<probare_repro::ParamSpec> {
+    let c_param_types = extract_c_signature_param_types(&func.name, c_source);
+    let mut specs = Vec::with_capacity(func.params.len());
+
+    for (idx, (pname, llvm_ty)) in func.params.iter().enumerate() {
+        let smt_var = format!("{}.{pname}", func.name);
+        let c_hint = c_param_types.get(idx).map(String::as_str);
+
+        let (param_ty, c_type) = match llvm_ty {
+            probare_llvm::ir::Type::Int(1) => (probare_repro::ParamType::Bool, "bool".to_string()),
+            probare_llvm::ir::Type::Int(w) => {
+                let is_unsigned = c_hint.is_some_and(|h| {
+                    h.contains("unsigned")
+                        || h.contains("uint")
+                        || h.contains("size_t")
+                        || h.contains("u8")
+                        || h.contains("u16")
+                        || h.contains("u32")
+                        || h.contains("u64")
+                });
+                let pty = if is_unsigned {
+                    probare_repro::ParamType::UInt { bits: *w }
+                } else {
+                    probare_repro::ParamType::Int { bits: *w }
+                };
+                let c_ty = c_hint
+                    .map(str::to_string)
+                    .unwrap_or_else(|| pty.default_c_type());
+                (pty, c_ty)
+            }
+            probare_llvm::ir::Type::Ptr => {
+                let ptr_c_ty = c_hint
+                    .filter(|h| h.contains('*'))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "uint8_t *".to_string());
+                let pointee = if ptr_c_ty.contains("int64") || ptr_c_ty.contains("uint64") {
+                    probare_repro::ParamType::UInt { bits: 64 }
+                } else if ptr_c_ty.contains("int") {
+                    probare_repro::ParamType::Int { bits: 32 }
+                } else {
+                    probare_repro::ParamType::UInt { bits: 8 }
+                };
+                (
+                    probare_repro::ParamType::Ptr {
+                        pointee: Box::new(pointee),
+                        c_type: ptr_c_ty.clone(),
+                    },
+                    ptr_c_ty,
+                )
+            }
+            _ => (
+                probare_repro::ParamType::UInt { bits: 64 },
+                "uint64_t".to_string(),
+            ),
+        };
+
+        let rust_type = param_ty.default_rust_type();
+        specs.push(probare_repro::ParamSpec {
+            index: idx,
+            name: pname.clone(),
+            smt_var,
+            ty: param_ty,
+            c_type,
+            rust_type,
+        });
+    }
+
+    specs
+}
+
+/// Best-effort C parameter type extractor for `<func_name>(...)` declarations.
+fn extract_c_signature_param_types(func_name: &str, c_source: &str) -> Vec<String> {
+    let needle = format!("{func_name}(");
+    let Some(pos) = c_source.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &c_source[pos + needle.len()..];
+    let Some(close) = rest.find(')') else {
+        return Vec::new();
+    };
+    let inner = rest[..close].trim();
+    if inner.is_empty() || inner == "void" {
+        return Vec::new();
+    }
+
+    let mut types = Vec::new();
+    for raw_param in inner.split(',') {
+        let p = raw_param.trim();
+        if p.is_empty() || p == "..." {
+            continue;
+        }
+        // Strip trailing identifier name (preserving any `*` pointer stars).
+        if let Some(star_pos) = p.rfind('*') {
+            types.push(p[..=star_pos].trim().to_string());
+        } else {
+            let tokens: Vec<&str> = p.split_whitespace().collect();
+            if tokens.len() >= 2 {
+                types.push(tokens[..tokens.len() - 1].join(" "));
+            } else if let Some(first) = tokens.first() {
+                types.push((*first).to_string());
+            }
+        }
+    }
+    types
+}

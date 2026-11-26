@@ -448,3 +448,73 @@ fn test_killer_m103_version_check_empty_substring() {
         "Z3 version 4.8.8"
     ));
 }
+
+#[test]
+fn test_parse_z3_let_compressed_array_model() {
+    // Exact Z3 5.1.0 `(get-value ...)` output shape with nested `let` bindings over `store` chains.
+    let stdout = r#"sat
+((global.mem.0 ((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00))
+ (__tterm.wr_exit_0.4 (let ((a!1 (store (store ((as const (Array (_ BitVec 64) (_ BitVec 1))) #b0)
+                                               #x0000000000000000 #b1)
+                                        #x0000000000000001 #b1)))
+                        (let ((a!2 (store (store a!1 #x0000000000000002 #b1)
+                                          #x0000000000000003 #b1)))
+                          (store a!2 #x0000000000000004 #b1))))
+ (probare_pkvm_adjust_pc_unpatched.0 #x0000000000000008))
+"#;
+    let answer = parse_answer(stdout, "", Some(0), false);
+    match answer {
+        SolverAnswer::Sat(model) => {
+            assert_eq!(
+                model.get("probare_pkvm_adjust_pc_unpatched.0"),
+                Some(&ModelValue::BitVec {
+                    width: 64,
+                    value: 8
+                })
+            );
+            match model.get("__tterm.wr_exit_0.4") {
+                Some(ModelValue::MapArray { default, stores }) => {
+                    assert_eq!(**default, ModelValue::BitVec { width: 1, value: 0 });
+                    assert_eq!(stores.len(), 5);
+                    for idx in 0u128..5 {
+                        assert_eq!(
+                            stores.get(&idx),
+                            Some(&ModelValue::BitVec { width: 1, value: 1 })
+                        );
+                    }
+                }
+                other => panic!("expected MapArray, got {other:?}"),
+            }
+        }
+        other => panic!("expected Sat(model), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_live_z3_deep_array_store_parses_cleanly() {
+    assert!(is_available("z3"), "z3 must be installed");
+    let config = SolverConfig::z3(Duration::from_secs(5));
+    let script = r#"(set-logic QF_ABV)
+(set-option :produce-models true)
+(declare-const m0 (Array (_ BitVec 64) (_ BitVec 1)))
+(declare-const m1 (Array (_ BitVec 64) (_ BitVec 1)))
+(assert (= m1
+  (store (store (store (store (store (store (store (store
+    m0 (_ bv0 64) (_ bv1 1)) (_ bv1 64) (_ bv1 1)) (_ bv2 64) (_ bv1 1)) (_ bv3 64) (_ bv1 1))
+    (_ bv4 64) (_ bv1 1)) (_ bv5 64) (_ bv1 1)) (_ bv6 64) (_ bv1 1)) (_ bv7 64) (_ bv1 1))))
+(assert (= (select m1 (_ bv8 64)) (_ bv0 1)))
+(check-sat)
+(get-value (m0 m1))
+"#;
+    let result = require_ok(run_solver(&config, script));
+    match result {
+        SolverAnswer::Sat(model) => {
+            assert!(
+                matches!(model.get("m1"), Some(ModelValue::MapArray { .. })),
+                "expected parsed MapArray for m1, got {:?}",
+                model.get("m1")
+            );
+        }
+        other => panic!("live Z3 array model must not be Malformed, got {other:?}"),
+    }
+}
