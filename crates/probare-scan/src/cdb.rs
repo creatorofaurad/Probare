@@ -602,10 +602,19 @@ pub fn normalize_flags_for_llvm(args: &[String], profile: FlagProfile) -> Vec<St
             continue;
         }
 
-        // Preserve safe dialect flags like `-fno-strict-aliasing`, `-fwrapv`, `-funsigned-char`.
+        // Preserve safe dialect flags like `-fno-strict-aliasing`, `-fwrapv`, `-funsigned-char`,
+        // `-fms-extensions` (required by Linux 6.19+/ack-mainline Kbuild anonymous structs).
         if matches!(
             arg.as_str(),
-            "-fno-strict-aliasing" | "-fwrapv" | "-funsigned-char" | "-fsigned-char" | "-nostdinc"
+            "-fno-strict-aliasing"
+                | "-fwrapv"
+                | "-funsigned-char"
+                | "-fsigned-char"
+                | "-nostdinc"
+                | "-fms-extensions"
+                | "-fshort-wchar"
+                | "-mlittle-endian"
+                | "-mbig-endian"
         ) {
             out.push(arg.clone());
         }
@@ -815,6 +824,27 @@ mod tests {
         assert!(!kflags.iter().any(|f| f.contains("fconserve-stack")));
         assert!(!kflags.iter().any(|f| f.contains("mindirect-branch")));
         assert!(!kflags.iter().any(|f| f == "-Werror"));
+
+        let kbuild_arm64: Vec<String> = [
+            "clang",
+            "--target=aarch64-linux-gnu",
+            "-fms-extensions",
+            "-fshort-wchar",
+            "-mlittle-endian",
+            "-O2",
+            "-Werror",
+            "-c",
+            "hyp-main.c",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let kbuild_arm64_norm = normalize_flags_for_llvm(&kbuild_arm64, FlagProfile::Kbuild);
+        assert!(kbuild_arm64_norm.contains(&"--target=aarch64-linux-gnu".to_string()));
+        assert!(kbuild_arm64_norm.contains(&"-fms-extensions".to_string()));
+        assert!(kbuild_arm64_norm.contains(&"-fshort-wchar".to_string()));
+        assert!(kbuild_arm64_norm.contains(&"-mlittle-endian".to_string()));
+        assert!(!kbuild_arm64_norm.iter().any(|f| f == "-Werror"));
 
         let dflags = normalize_flags_for_llvm(&entries[1].arguments, FlagProfile::DarwinClang);
         assert!(dflags.contains(&"-I./inc dir".to_string()));

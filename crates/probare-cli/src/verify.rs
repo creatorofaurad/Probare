@@ -174,7 +174,24 @@ pub fn run_verify_pipeline(opts: &VerifyCliOptions) -> Result<VerifyRunSummary, 
         }
     }
 
-    let cdb_path = opts.target.join("compile_commands.json");
+    let cdb_path = {
+        let mut found = opts.target.join("compile_commands.json");
+        if !found.is_file() {
+            let start_dir = if opts.target.is_dir() {
+                opts.target.as_path()
+            } else {
+                opts.target.parent().unwrap_or(opts.target.as_path())
+            };
+            for anc in start_dir.ancestors() {
+                let candidate = anc.join("compile_commands.json");
+                if candidate.is_file() {
+                    found = candidate;
+                    break;
+                }
+            }
+        }
+        found
+    };
 
     while let Some(batch) = pending_batches.pop_front() {
         if batch.is_empty() {
