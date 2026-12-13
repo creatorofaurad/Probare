@@ -629,8 +629,14 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
             i += 1;
             continue;
         }
-        // Debug records (clang 22 `#dbg_value(...)`, etc.).
-        if trimmed.starts_with("#dbg_") || trimmed.starts_with("#dbg.") {
+        // Debug records (clang 19+ `#dbg_value(...)` and clang 15-18 `[tail] call void @llvm.dbg.*`).
+        if trimmed.starts_with("#dbg_")
+            || trimmed.starts_with("#dbg.")
+            || body.starts_with("call void @llvm.dbg.")
+            || body.starts_with("tail call void @llvm.dbg.")
+            || body.starts_with("musttail call void @llvm.dbg.")
+            || body.starts_with("notail call void @llvm.dbg.")
+        {
             i += 1;
             continue;
         }

@@ -19,25 +19,38 @@ RUN cargo build --workspace --release \
        -o /usr/src/probare/target/release/libprobare_mutator.so \
        crates/probare-fuzz/mutator/probare_mutator.c -lpthread
 
-FROM debian:bookworm-slim
+# Stage 2: Hermetic Runtime with Pinned Upstream Z3 + cvc5 (SHA-256 verified) and Clang ASan/UBSan
+FROM ubuntu:24.04 AS runtime
 
-ARG Z3_VERSION=4.13.3
-ARG CVC5_VERSION=1.2.0
-ARG CVC5_SHA256=d9ea9f1f58a57f9fb3f22b4d491e4f161b6c5a37b016dfcb497f85a6213d9228
+ARG DEBIAN_FRONTEND=noninteractive
+ARG Z3_VERSION=4.13.4
+ARG Z3_SHA256=93f91f9c6f4a00a041c19fc7a74adc1f441c8244ce70d486e19abcd89c6a014b
+ARG CVC5_VERSION=1.4.2
+ARG CVC5_SHA256=7eb18f8c814c36a46c5a7d003983e9cfbc4b0a9828d6dd596239291bd4cc61d8
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
     clang \
-    llvm \
+    curl \
     gcc \
     libc6-dev \
-    z3 \
-    curl \
+    libclang-rt-18-dev \
+    libstdc++6 \
+    llvm \
     unzip \
-    ca-certificates \
+    && curl -fsSL "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VERSION}/z3-${Z3_VERSION}-x64-glibc-2.35.zip" -o /tmp/z3.zip \
+    && echo "${Z3_SHA256}  /tmp/z3.zip" | sha256sum -c - \
+    && unzip -q /tmp/z3.zip -d /tmp/z3 \
+    && install -m 0755 "/tmp/z3/z3-${Z3_VERSION}-x64-glibc-2.35/bin/z3" /usr/local/bin/z3 \
     && curl -fsSL "https://github.com/cvc5/cvc5/releases/download/cvc5-${CVC5_VERSION}/cvc5-Linux-x86_64-static.zip" -o /tmp/cvc5.zip \
+    && echo "${CVC5_SHA256}  /tmp/cvc5.zip" | sha256sum -c - \
     && unzip -q /tmp/cvc5.zip -d /tmp/cvc5 \
     && install -m 0755 /tmp/cvc5/cvc5-Linux-x86_64-static/bin/cvc5 /usr/local/bin/cvc5 \
-    && rm -rf /tmp/cvc5 /tmp/cvc5.zip /var/lib/apt/lists/*
+    && rm -rf /tmp/z3 /tmp/z3.zip /tmp/cvc5 /tmp/cvc5.zip /var/lib/apt/lists/* \
+    && /usr/local/bin/z3 --version \
+    && /usr/local/bin/cvc5 --version | head -n 1 \
+    && printf 'int main(void) { return 0; }\n' | clang -x c -O0 -g -fsanitize=address,undefined -fno-sanitize-recover=all - -o /tmp/san_smoke \
+    && rm -f /tmp/san_smoke
 
 COPY --from=builder /usr/src/probare/target/release/probare /usr/local/bin/probare
 COPY --from=builder /usr/src/probare/target/release/probare-fuzz /usr/local/bin/probare-fuzz
