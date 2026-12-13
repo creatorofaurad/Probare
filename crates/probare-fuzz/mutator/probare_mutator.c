@@ -224,10 +224,8 @@ void *afl_custom_init(void *afl, unsigned int seed) {
         disconnect_daemon(st);
         return st;
     }
-    uint32_t count = decode_u32_le(count_buf);
-    if (count > PROBARE_MAX_SEEDS) {
-        count = PROBARE_MAX_SEEDS;
-    }
+    uint32_t raw_count = decode_u32_le(count_buf);
+    uint32_t count = (raw_count > PROBARE_MAX_SEEDS) ? PROBARE_MAX_SEEDS : raw_count;
 
     uint32_t loaded = 0U;
     for (uint32_t i = 0U; i < count; i++) {
@@ -254,6 +252,10 @@ void *afl_custom_init(void *afl, unsigned int seed) {
         st->seed_pool[loaded] = sbuf;
         st->seed_pool_len[loaded] = (size_t)slen;
         loaded++;
+    }
+    if (raw_count > PROBARE_MAX_SEEDS) {
+        /* Remaining unconsumed seed frames would desync subsequent RPC replies. */
+        disconnect_daemon(st);
     }
     st->seed_count = loaded;
     st->seed_idx = 0U;
@@ -301,11 +303,13 @@ size_t afl_custom_fuzz(
     if (st->iter_since_new_edge >= st->stuck_threshold) {
         st->iter_since_new_edge = 0U;
         if (st->sock_fd >= 0) {
-            uint64_t send_len = ((uint64_t)buf_size > PROBARE_MAX_SEED_BYTES)
-                ? PROBARE_MAX_SEED_BYTES
-                : (uint64_t)buf_size;
+            uint64_t send_len = (buf == NULL)
+                ? 0ULL
+                : (((uint64_t)buf_size > PROBARE_MAX_SEED_BYTES)
+                    ? PROBARE_MAX_SEED_BYTES
+                    : (uint64_t)buf_size);
             if (send_frame_header(st->sock_fd, OP_SOLVE_STUCK, send_len) != 0 ||
-                (send_len > 0ULL && buf != NULL && write_exact_fd(st->sock_fd, buf, (size_t)send_len) != 0)) {
+                (send_len > 0ULL && write_exact_fd(st->sock_fd, buf, (size_t)send_len) != 0)) {
                 disconnect_daemon(st);
             } else {
                 uint8_t rlen_buf[8];
