@@ -1,0 +1,21 @@
+[package]
+name = "probare-llvm"
+description = "LLVM IR text frontend: subset parser -> path conditions -> Logic IR obligations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }
+probare-smt = { path = "../probare-smt" }
+probare-driver = { path = "../probare-driver" }
+probare-verdict = { path = "../probare-verdict" }

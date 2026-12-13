@@ -1,0 +1,4 @@
+[toolchain]
+# Pinned on purpose (reproducibility). Bump deliberately, in its own commit.
+channel = "1.85.0"
+components = ["rustfmt", "clippy"]

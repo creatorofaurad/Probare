@@ -1,0 +1,3 @@
+targets/** linguist-vendored
+conformance-c/** linguist-vendored
+benchmarks/** linguist-vendored

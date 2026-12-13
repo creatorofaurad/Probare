@@ -1,0 +1,21 @@
+[package]
+name = "probare-repro"
+description = "Automatic standalone C crash reproducer synthesizer and live ASan/UBSan sanitizer oracle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-driver = { path = "../probare-driver" }
+probare-ir = { path = "../probare-ir" }
+probare-smt = { path = "../probare-smt" }
+probare-verdict = { path = "../probare-verdict" }

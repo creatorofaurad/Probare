@@ -1,0 +1,86 @@
+name: Probare CI
+
+on:
+  push:
+    branches: [main, master, "release/*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  Z3_VERSION: "4.13.4"
+  Z3_SHA256: "93f91f9c6f4a00a041c19fc7a74adc1f441c8244ce70d486e19abcd89c6a014b"
+  CVC5_VERSION: "1.4.2"
+  CVC5_SHA256: "7eb18f8c814c36a46c5a7d003983e9cfbc4b0a9828d6dd596239291bd4cc61d8"
+
+jobs:
+  verify-and-test:
+    name: Build, Lint, Test, Conformance, Demo & .pch Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system compilers & tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates clang curl gcc libc6-dev llvm pkg-config unzip
+
+      - name: Install pinned Z3 and cvc5 (SHA-256 verified)
+        run: |
+          curl -fsSL "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VERSION}/z3-${Z3_VERSION}-x64-glibc-2.35.zip" -o /tmp/z3.zip
+          echo "${Z3_SHA256}  /tmp/z3.zip" | sha256sum -c -
+          unzip -q /tmp/z3.zip -d /tmp/z3
+          sudo install -m 0755 "/tmp/z3/z3-${Z3_VERSION}-x64-glibc-2.35/bin/z3" /usr/local/bin/z3
+
+          curl -fsSL "https://github.com/cvc5/cvc5/releases/download/cvc5-${CVC5_VERSION}/cvc5-Linux-x86_64-static.zip" -o /tmp/cvc5.zip
+          echo "${CVC5_SHA256}  /tmp/cvc5.zip" | sha256sum -c -
+          unzip -q /tmp/cvc5.zip -d /tmp/cvc5
+          sudo install -m 0755 /tmp/cvc5/cvc5-Linux-x86_64-static/bin/cvc5 /usr/local/bin/cvc5
+
+          rm -rf /tmp/z3 /tmp/z3.zip /tmp/cvc5 /tmp/cvc5.zip
+          z3 --version
+          cvc5 --version | head -n 1
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build workspace (release)
+        run: cargo build --workspace --release
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Run C/LLVM conformance suite
+        run: bash scripts/run_conformance.sh
+
+      - name: Run end-to-end v1 demo (< 60s)
+        run: bash scripts/demo_v1.sh
+
+      - name: Verify committed .pch v2 certificates offline
+        run: |
+          shopt -s globstar nullglob
+          found=0
+          for pch in targets/**/*.pch; do
+            found=1
+            set +e
+            ./target/release/probare-verify "${pch}" --key test_key.pub
+            rc=$?
+            set -e
+            if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 10 ] && [ "${rc}" -ne 11 ]; then
+              echo "error: cryptographic verification failed for ${pch} (exit ${rc})" >&2
+              exit 1
+            fi
+          done
+          if [ "${found}" -eq 0 ]; then
+            echo "No committed .pch certificates found under targets/."
+          fi

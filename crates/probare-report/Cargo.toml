@@ -1,0 +1,17 @@
+[package]
+name = "probare-report"
+description = "Deterministic audit report compiler: JSON, SARIF 2.1.0, Markdown, plain-text, and git deduplication"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.forge]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }

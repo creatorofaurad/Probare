@@ -1,0 +1,28 @@
+# Probare v1 Verification & Audit Configuration
+# CLI flags override settings documented in this file.
+
+[verify]
+# Default loop unrolling bound K (1..=64)
+unwind_bound = 8
+
+# Dual-solver consensus engines (both must return UNSAT under approved versions to mint PROVED)
+# Approved solver versions are enforced by crates/probare-driver/src/manifest.rs
+# and can be overridden with binary SHA-256 pinning via PROBARE_SOLVER_MANIFEST.
+solvers = ["z3", "cvc5"]
+
+[audit]
+# Empirically validate SAT counterexamples with Clang ASan + UBSan before reporting REFUTED
+sanitizer_replay = true
+
+# Default output directory for LLVM IR, SMT traces, reproducers, and evidence manifests
+output_dir = "probare_out"
+
+[evidence]
+# Proof-Carrying Hardware certificate format version (256-byte LPCH v2 header + tar.gz)
+pch_version = 2
+
+# Public Ed25519 verifying key used by `probare-verify --key`
+verifying_key = "test_key.pub"
+
+# Private Ed25519 signing key path (never committed; override via PROBARE_SIGNING_KEY)
+signing_key = "test_key.pem"

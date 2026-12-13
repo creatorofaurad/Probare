@@ -1,0 +1,22 @@
+[package]
+name = "probare-driver"
+description = "Runs external SMT solvers (Z3 and cvc5) as version-pinned subprocesses with timeouts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.forge]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+
+[dev-dependencies]
+probare-ir = { path = "../probare-ir" }
+probare-smt = { path = "../probare-smt" }
+probare-verdict = { path = "../probare-verdict" }

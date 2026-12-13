@@ -1,0 +1,41 @@
+[package]
+name = "probare-cli"
+description = "The probare command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.probare]
+trust = "untrusted"
+
+[lints]
+workspace = true
+
+[dependencies]
+probare-core = { path = "../probare-core" }
+probare-ir = { path = "../probare-ir" }
+probare-smt = { path = "../probare-smt" }
+probare-driver = { path = "../probare-driver" }
+probare-verdict = { path = "../probare-verdict" }
+probare-report = { path = "../probare-report" }
+probare-evidence = { path = "../probare-evidence" }
+probare-llvm = { path = "../probare-llvm" }
+probare-repro = { path = "../probare-repro" }
+probare-c-frontend = { path = "../probare-c-frontend" }
+indicatif = "0.17"
+console = "0.15"
+comfy-table = "=7.1.0"
+anyhow = "1.0"
+
+[dev-dependencies]
+probare-verify = { path = "../probare-verify" }
+
+[lib]
+name = "probare_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "probare"
+path = "src/main.rs"

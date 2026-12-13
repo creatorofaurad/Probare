@@ -1,0 +1,65 @@
+# Rust & CMake build directories
+node_modules/
+target/
+targets/castle/runner/target/
+crates/probare-fuzz/mutator/build/
+crates/probare-fuzz/mutator/*.so
+
+# Cloned external target source repositories (keep Probare formal slices & runners tracked)
+targets/castle-meta/
+targets/castle-source/
+targets/dpdk-sparse/
+targets/freertos/
+targets/linux-sparse/
+targets/zephyr-usb/
+
+# Intermediate LLVM IR & object build artifacts (keep test fixtures)
+*.ll
+!crates/**/tests/fixtures/**/*.ll
+!conformance-c/cases/**/*.ll
+*.o
+
+# Fuzzing & runtime scratch outputs
+afl_out/
+fuzz_results/
+final_test/
+probare_action_out/
+probare_out/
+probare_evidence_out/
+corpus_evidence/
+leibniz_evidence/
+stress_results/
+reports/
+
+# Private signing keys (NEVER commit; public key test_key.pub IS committed)
+test_key.pem
+*.pem
+*.key
+*.secret
+
+# Local editor & private business docs
+.vscode/
+business/
+
+# NOTE: *.pch Proof-Carrying Hardware certificates are intentionally NOT ignored!
+
+# Lean build cache
+lean/.lake/
+lean/build/
+lean/experimental/.lake/
+lean/experimental/build/
+
+# Editor & OS scratch files
+*.swp
+.DS_Store
+
+# Legacy internal runbooks
+hermes_builder_prompt.txt
+AI_CODEGEN_RULES.md
+STOP_AFTER_T4
+ACTIVE_LOG.md
+MORNING_REPORT.md
+docs/specs/probare_gemini_playbook.md
+docs/handoff/
+docs/progress/
+trusted_hashes.json

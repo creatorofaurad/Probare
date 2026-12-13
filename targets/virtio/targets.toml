@@ -1,0 +1,232 @@
+# Formal C Verifier Target Specification — Zephyr RTOS VirtIO ISR Suite
+# Covers: CVE-2026-13212 (v4.4.1 -> v4.4.2), Issue #122029, Issue #122559
+
+schema_version = "1.0"
+suite = "zephyr-virtio-isr"
+vq_num = 8
+
+# ==============================================================================
+# TARGET 1: CVE-2026-13212 — Unchecked Used-Ring `chain_head` OOB Read & Call
+# ==============================================================================
+[[target]]
+id = "CVE-2026-13212"
+upstream_file = "targets/zephyr-v4.4.1/drivers/virtio/virtio_common.c"
+harness_v4_4_1 = "targets/virtio/harness_v4_4_1.c"
+harness_v4_4_2 = "targets/virtio/harness_v4_4_2.c"
+function = "virtio_isr"
+entrypoint = "harness_verify_virtio_isr"
+unwind_bound_k = 8
+expected_v4_4_1 = "REFUTED_CONFIRMED"
+expected_v4_4_2 = "PROVED"
+llvm_obligation_kind = "OobGep"
+vulnerable_lines_v4_4_1 = [25, 26, 39, 55, 56, 63]
+patched_lines_v4_4_2 = [37, 38, 39, 40, 41, 42]
+
+smt_query = """
+(set-logic QF_BV)
+(set-option :produce-models true)
+
+; Free symbolic variables controlled by untrusted VirtIO device
+(declare-const vq_num (_ BitVec 16))
+(declare-const last_used_idx (_ BitVec 16))
+(declare-const used_idx (_ BitVec 16))
+(declare-const ring_elem_id (_ BitVec 32))
+(declare-const ring_elem_len (_ BitVec 32))
+
+; Virtqueue configuration & loop entry path condition (vq->num == 8, 1..2 pending completions)
+(assert (= vq_num #x0008))
+(assert (= last_used_idx #x0000))
+(assert (bvuge used_idx #x0001))
+(assert (bvule used_idx #x0002))
+(assert (not (= last_used_idx used_idx)))
+
+; v4.4.1 virtio_common.c:25-26: trunc i32 -> i16 (little-endian host)
+(define-fun chain_head () (_ BitVec 16) ((_ extract 15 0) ring_elem_id))
+
+; Negated safety goal at virtio_common.c:39 (`vq->recv_cbs[chain_head]`):
+; Goal: chain_head <u vq_num. Refutation searches for chain_head >=u vq_num.
+(assert (not (bvult chain_head vq_num)))
+
+(check-sat)
+(get-value (chain_head used_idx ring_elem_id ring_elem_len))
+"""
+
+[target.expected_counterexample]
+chain_head = 8          # 0x0008 (>= vq->num = 8 -> OOB index into recv_cbs[8] and desc[8])
+ring_elem_id = 8        # 0x00000008
+used_idx = 1            # 1 pending completion triggers outer while loop once
+ring_elem_len = 0       # unconstrained (any u32)
+
+
+# ==============================================================================
+# TARGET 2: Issue #122029 — Duplicate Chain ID Return Corrupts free_desc_stack
+# ==============================================================================
+[[target]]
+id = "ZEPHYR-122029"
+upstream_file = "targets/zephyr-v4.4.2/drivers/virtio/virtio_common.c"
+callee_file = "targets/zephyr-v4.4.2/drivers/virtio/virtqueue.c"
+harness_v4_4_1 = "targets/virtio/harness_v4_4_1.c"
+harness_v4_4_2 = "targets/virtio/harness_v4_4_2.c"
+function = "virtio_isr"
+entrypoint = "harness_verify_virtio_isr"
+unwind_bound_k = 8
+expected_v4_4_1 = "REFUTED_CONFIRMED"
+expected_v4_4_2 = "REFUTED_CONFIRMED"
+llvm_obligation_kind = "Unreachable"
+vulnerable_lines_v4_4_1 = [25, 26, 38, 39, 51, 57]
+vulnerable_lines_v4_4_2 = [25, 26, 37, 51, 52, 64, 70]
+
+smt_query = """
+(set-logic QF_ABV)
+(set-option :produce-models true)
+
+; Free symbolic variables: two used-ring completions in one ISR (or 1 completion of an unsubmitted ID)
+(declare-const vq_num (_ BitVec 16))
+(declare-const used_idx (_ BitVec 16))
+(declare-const ring_id_0 (_ BitVec 32))
+(declare-const ring_id_1 (_ BitVec 32))
+(declare-const ring_len_0 (_ BitVec 32))
+(declare-const stack_init (Array (_ BitVec 16) (_ BitVec 16)))
+
+(assert (= vq_num #x0008))
+(assert (= used_idx #x0002))
+
+; Initial free_desc_stack holds unsubmitted descriptors {4, 5, 6, 7} at indices 0..3 (sp = 4);
+; descriptors {0, 1, 2, 3} are legitimately submitted and in-flight.
+(assert (= (select stack_init #x0000) #x0004))
+(assert (= (select stack_init #x0001) #x0005))
+(assert (= (select stack_init #x0002) #x0006))
+(assert (= (select stack_init #x0003) #x0007))
+
+(define-fun chain_head_0 () (_ BitVec 16) ((_ extract 15 0) ring_id_0))
+(define-fun chain_head_1 () (_ BitVec 16) ((_ extract 15 0) ring_id_1))
+
+; Both entries pass v4.4.2's CVE-2026-13212 bounds guard (chain_head < vq->num)
+; AND even if restricted to legitimately submitted chains (0..3):
+(assert (bvult chain_head_0 vq_num))
+(assert (bvult chain_head_1 vq_num))
+(assert (bvult chain_head_0 #x0004))
+(assert (bvult chain_head_1 #x0004))
+
+; Iteration 0 pushes chain_head_0 at sp=4; Iteration 1 pushes chain_head_1 at sp=5
+(define-fun stack_after_0 () (Array (_ BitVec 16) (_ BitVec 16))
+  (store stack_init #x0004 chain_head_0))
+(define-fun stack_after_1 () (Array (_ BitVec 16) (_ BitVec 16))
+  (store stack_after_0 #x0005 chain_head_1))
+
+; Safety invariant: all 6 entries on free_desc_stack [0..5] are pairwise distinct.
+; Negated goal searches for a duplicate descriptor index on free_desc_stack:
+(assert (not (distinct
+  (select stack_after_1 #x0000)
+  (select stack_after_1 #x0001)
+  (select stack_after_1 #x0002)
+  (select stack_after_1 #x0003)
+  (select stack_after_1 #x0004)
+  (select stack_after_1 #x0005))))
+
+(check-sat)
+(get-value (chain_head_0 chain_head_1 used_idx ring_id_0 ring_id_1 ring_len_0))
+"""
+
+[target.expected_counterexample]
+chain_head_0 = 0        # Submitted in-flight descriptor 0 (< vq->num = 8)
+chain_head_1 = 0        # Same descriptor 0 returned a second time without resubmission!
+used_idx = 2            # Two used-ring slots consumed -> pushes 0 at stack[4] and stack[5]
+alt_single_step_witness = { used_idx = 1, chain_head = 4, note = "Descriptor 4 (< 8) was never submitted and is already at stack[0]; 1 ISR step duplicates it at stack[4]" }
+
+
+# ==============================================================================
+# TARGET 3A: Issue #122559 (Part A) — Big-Endian Byte-Swapped Ring Subscript OOB
+# ==============================================================================
+[[target]]
+id = "ZEPHYR-122559-BSWAP-OOB"
+upstream_file = "targets/zephyr-v4.4.2/drivers/virtio/virtio_common.c"
+harness_v4_4_1 = "targets/virtio/harness_v4_4_1.c"
+harness_v4_4_2 = "targets/virtio/harness_v4_4_2.c"
+compile_flags = ["-DBIG_ENDIAN_HOST"]
+function = "virtio_isr"
+entrypoint = "harness_verify_virtio_isr"
+unwind_bound_k = 8
+expected_v4_4_1 = "REFUTED_CONFIRMED"
+expected_v4_4_2 = "REFUTED_CONFIRMED"
+llvm_obligation_kind = "OobGep"
+vulnerable_lines_v4_4_1 = [24, 25, 28, 53, 55, 56]
+vulnerable_lines_v4_4_2 = [24, 25, 28, 66, 68, 69]
+
+smt_query = """
+(set-logic QF_BV)
+(set-option :produce-models true)
+
+(declare-const vq_num (_ BitVec 16))
+(declare-const last_used_idx (_ BitVec 16))
+(declare-const chain_head (_ BitVec 16))
+
+(assert (= vq_num #x0008))
+(assert (bvult last_used_idx vq_num))
+; Even WITH v4.4.2's CVE-2026-13212 guard (`chain_head < vq->num`):
+(assert (bvult chain_head vq_num))
+
+; Big-endian host: sys_cpu_to_le16(x) lowers to @llvm.bswap.i16(x)
+(define-fun bswap16 ((x (_ BitVec 16))) (_ BitVec 16)
+  (concat ((_ extract 7 0) x) ((_ extract 15 8) x)))
+
+(define-fun idx () (_ BitVec 16) (bvurem last_used_idx vq_num))
+(define-fun idx_le () (_ BitVec 16) (bswap16 idx))
+(define-fun curr_le () (_ BitVec 16) (bswap16 chain_head))
+
+; Safety goal: both ring[idx_le] and desc[curr_le] subscripts must be <u vq_num.
+; Negated goal searches for either byte-swapped subscript exceeding vq_num:
+(assert (not (and (bvult idx_le vq_num) (bvult curr_le vq_num))))
+
+(check-sat)
+(get-value (last_used_idx idx idx_le chain_head curr_le))
+"""
+
+[target.expected_counterexample]
+last_used_idx = 1       # idx = 1 % 8 = 1 -> idx_le = bswap16(0x0001) = 0x0100 (256 >= 8) -> ring[256] OOB!
+chain_head = 1          # 1 < 8 passes CVE-2026-13212 check -> curr_le = bswap16(0x0001) = 0x0100 (256 >= 8) -> desc[256] OOB!
+
+
+# ==============================================================================
+# TARGET 3B: Issue #122559 (Part B) — 32-bit `used->ring[].id` -> `uint16_t` Truncation Aliasing
+# ==============================================================================
+[[target]]
+id = "ZEPHYR-122559-ID-TRUNC"
+upstream_file = "targets/zephyr-v4.4.2/drivers/virtio/virtio_common.c"
+harness_v4_4_1 = "targets/virtio/harness_v4_4_1.c"
+harness_v4_4_2 = "targets/virtio/harness_v4_4_2.c"
+function = "virtio_isr"
+entrypoint = "harness_verify_virtio_isr"
+unwind_bound_k = 8
+expected_v4_4_1 = "REFUTED_CONFIRMED"
+expected_v4_4_2 = "REFUTED_CONFIRMED"
+llvm_obligation_kind = "TruncAlias"
+vulnerable_lines_v4_4_1 = [25, 26]
+vulnerable_lines_v4_4_2 = [25, 26, 37]
+
+smt_query = """
+(set-logic QF_BV)
+(set-option :produce-models true)
+
+; VirtIO 1.3 §2.7.8: struct virtq_used_elem { le32 id; le32 len; }
+(declare-const vq_num (_ BitVec 32))
+(declare-const raw_used_id_32 (_ BitVec 32))
+
+(assert (= vq_num #x00000008))
+
+; virtio_common.c:25: `uint16_t chain_head_le = vq->used->ring[idx_le].id;`
+; Truncates 32-bit ID to 16 bits BEFORE the v4.4.2 `chain_head >= vq->num` check!
+(define-fun chain_head_16 () (_ BitVec 16) ((_ extract 15 0) raw_used_id_32))
+
+; Property: Any 32-bit used-ring `id` accepted by the v4.4.2 range check (`chain_head_16 < 8`)
+; must actually be an in-range 32-bit descriptor index (`raw_used_id_32 < 8`).
+(assert (bvult chain_head_16 ((_ extract 15 0) vq_num)))
+(assert (not (bvult raw_used_id_32 vq_num)))
+
+(check-sat)
+(get-value (raw_used_id_32 chain_head_16))
+"""
+
+[target.expected_counterexample]
+raw_used_id_32 = 65536  # 0x00010000 (>= vq->num = 8, invalid out-of-range 32-bit ID)
+chain_head_16 = 0       # Truncates to 0x0000 (< 8), bypassing v4.4.2's check and freeing/invoking descriptor 0!

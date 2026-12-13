@@ -1,0 +1,10 @@
+.git/
+.vscode/
+business/
+montyq/
+probare_out/
+reports/
+target/
+*.pem
+*.key
+*.secret
