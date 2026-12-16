@@ -111,7 +111,7 @@ impl ObligationKind {
             "AddNsw" | "SubNsw" | "MulNsw" | "ShlNsw" | "NegOverflow" | "SignedOverflow" => {
                 Self::SignedOverflow
             }
-            "AddNuw" | "SubNuw" | "MulNuw" | "ShlNuw" | "UnsignedOverflow" => {
+            "AddNuw" | "SubNuw" | "MulNuw" | "ShlNuw" | "SizeOverflow" | "UnsignedOverflow" => {
                 Self::UnsignedOverflow
             }
             "SDivZero" | "UDivZero" | "SRemZero" | "URemZero" | "DivZero" => Self::DivZero,

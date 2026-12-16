@@ -5,6 +5,7 @@
 //! supported subset is reported as `Unsupported`, never silently ignored.
 
 pub mod accelerate;
+pub mod assumptions;
 pub mod block_lower;
 pub mod cegar;
 pub mod cegar_interp;
@@ -21,6 +22,7 @@ pub mod parser;
 pub mod refcount;
 pub mod replay;
 pub mod shared_region;
+pub mod size_overflow;
 pub mod summary;
 pub mod taint_diff;
 pub mod type_graph;
@@ -30,7 +32,13 @@ pub mod verify;
 pub use accelerate::{
     accelerate_or_unroll_function, detect_induction, AcceleratedLoop, InductionVar, LoopInfo,
 };
-pub use block_lower::{lower_function_blocks, LoweredBlock, LoweredCfg, TseitinDef};
+pub use assumptions::{
+    parse_assumptions_json, FunctionAssumptions, ParamAssumption, VerifyOptions,
+};
+pub use block_lower::{
+    lower_function_blocks, lower_function_blocks_compact, LoweredBlock, LoweredCfg, TseitinDef,
+    TseitinSlicer,
+};
 pub use cegar::verify_with_cegar;
 pub use cegar_interp::{cegar_interp, CegarOutcome};
 pub use concurrency::{SyncKind, ThreadInfo, DEFAULT_CTX_BOUND};
@@ -39,8 +47,10 @@ pub use evex_lowering::{lower_and_validate_evex, VectorizedLoopEmission};
 pub use ir::{Module, Type};
 pub use loop_estimator::{estimate_function_loop_bounds, LoopBoundEstimate};
 pub use lower::{lower_function, lower_module, LoweredFunction, Obligation, ParamInfo};
-pub use parser::{parse_module, parse_module_lenient};
+pub use parser::{parse_module, parse_module_for_funcs, parse_module_lenient};
+pub use refcount::{classify_alloc_call, classify_free_call, AllocSpec};
 pub use shared_region::{classify_regions, RegionClass, SharedRegionMap};
+pub use size_overflow::{analyze_size_overflow_ops, size_overflow_formula, SizeSinkKind};
 pub use summary::{compute_summaries, FunctionSummary, SUMMARY_BLOCK_THRESHOLD};
 pub use taint_diff::{
     classify_taint_sink_arg, classify_taint_source_call, is_capability_guard_call,
@@ -49,9 +59,9 @@ pub use taint_diff::{
 pub use type_graph::{build_type_graph, FieldInfo, TypeGraph, TypeNode};
 pub use unroll::{has_loop, unroll_function, MAX_UNROLL_COPIES};
 pub use verify::{
-    verify_ll, verify_module_with_bound, verify_module_with_options, verify_module_with_solver,
-    LlvmFunctionReport, LlvmObligationReport, LlvmVerificationReport, DEFAULT_UNWIND_BOUND,
-    MAX_UNWIND_BOUND,
+    verify_ll, verify_module_with_bound, verify_module_with_config, verify_module_with_options,
+    verify_module_with_solver, LlvmFunctionReport, LlvmObligationReport, LlvmVerificationReport,
+    DEFAULT_UNWIND_BOUND, MAX_UNWIND_BOUND,
 };
 
 /// What replay engine produced the model replay result for this report.

@@ -10,9 +10,21 @@ use std::sync::Mutex;
 
 use probare_core::sha256::Sha256;
 
+/// Environment variable pointing to an optional custom solver manifest file.
+///
+/// Format: one entry per non-empty, non-`#` line as `solver_name|version_substring`
+/// or `solver_name|version_substring|optional_sha256`. Fails closed on any read,
+/// parse, or empty-manifest error.
+pub const SOLVER_MANIFEST_ENV: &str = "PROBARE_SOLVER_MANIFEST";
+
 /// Known-good list of approved solver versions as `(solver_name, version_substring)`.
 pub const APPROVED_SOLVER_VERSIONS: &[(&str, &str)] = &[
+    ("z3", "Z3 version 4.13.3"),
+    ("z3", "Z3 version 4.13.4"),
+    ("z3", "Z3 version 4.14."),
     ("z3", "Z3 version 5.1.0 - 64 bit"),
+    ("cvc5", "cvc5 1.2.0"),
+    ("cvc5", "cvc5 1.2.1"),
     ("cvc5", "cvc5 1.4.2 [git 282d5e0 on branch HEAD]"),
     ("bitwuzla", "0.9.1"),
     ("yices-smt2", "Yices 2.7.0"),

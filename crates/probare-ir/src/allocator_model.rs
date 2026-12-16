@@ -183,11 +183,8 @@ impl AllocatorState {
                 }
                 _ => Formula::BvUGe(Box::new(chunk_sz64), Box::new(span64.clone())),
             };
-            let fits = Formula::and(vec![
-                free_cond,
-                size_fits,
-                Formula::negate(any_reused.clone()),
-            ]);
+            let cand = Formula::and(vec![free_cond, size_fits]);
+            let fits = Formula::and(vec![cand.clone(), Formula::negate(any_reused.clone())]);
             let take_this = Formula::and(vec![path_cond.clone(), fits.clone()]);
             if take_this == Formula::False {
                 continue;
@@ -226,7 +223,7 @@ impl AllocatorState {
             );
             self.free_list[idx].is_free = updated_free;
             self.freelist_head = updated_head;
-            any_reused = Formula::or(vec![any_reused, fits]);
+            any_reused = Formula::or(vec![any_reused, cand]);
         }
 
         // Bump wilderness pointer when no free chunk was reused.
@@ -433,11 +430,16 @@ impl AllocatorState {
                     is_free,
                 });
             } else {
-                let is_free = Term::Ite(
-                    Box::new(cond.clone()),
-                    Box::new(tc.is_free.clone()),
-                    Box::new(Term::bv_lit(0, 1)),
-                );
+                let zero = Term::bv_lit(0, 1);
+                let is_free = if tc.is_free == zero {
+                    zero
+                } else {
+                    Term::Ite(
+                        Box::new(cond.clone()),
+                        Box::new(tc.is_free.clone()),
+                        Box::new(zero),
+                    )
+                };
                 merged.push(Chunk {
                     is_free,
                     ..tc.clone()
@@ -446,11 +448,16 @@ impl AllocatorState {
         }
         for ec in &else_st.free_list {
             if !merged.iter().any(|c| c.obj_id == ec.obj_id) {
-                let is_free = Term::Ite(
-                    Box::new(cond.clone()),
-                    Box::new(Term::bv_lit(0, 1)),
-                    Box::new(ec.is_free.clone()),
-                );
+                let zero = Term::bv_lit(0, 1);
+                let is_free = if ec.is_free == zero {
+                    zero
+                } else {
+                    Term::Ite(
+                        Box::new(cond.clone()),
+                        Box::new(zero),
+                        Box::new(ec.is_free.clone()),
+                    )
+                };
                 merged.push(Chunk {
                     is_free,
                     ..ec.clone()

@@ -166,9 +166,10 @@ pub fn verify_differential_equivalence(
         name: pair_name,
         params: shared_params,
         obligations: vec![ob],
+        unmodeled_reasons: Vec::new(),
     };
 
-    let fr = verify_lowered_pub(&lowered, Duration::from_secs(60), None, None);
+    let fr = verify_lowered_pub(&lowered, Duration::from_secs(60), None);
     let outcome = fr.outcome.clone();
     LlvmVerificationReport {
         functions: vec![fr],

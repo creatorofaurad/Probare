@@ -239,6 +239,7 @@ fn detect_array_effect(
                             return Err(());
                         }
                     }
+                    Inst::IndirectCall { .. } => return Err(()),
                     _ => {}
                 }
             }
@@ -398,6 +399,7 @@ pub fn func_has_safety_targets(func: &Function) -> bool {
                 | Inst::GetElementPtr { .. }
                 | Inst::AtomicRmw { .. }
                 | Inst::Call { .. }
+                | Inst::IndirectCall { .. }
                 | Inst::Unreachable => return true,
                 Inst::BinOp { op, nsw, nuw, .. } => {
                     if *nsw
@@ -1819,5 +1821,7 @@ pub fn accelerate_or_unroll_function(func: &Function, k_fallback: u64) -> LlvmRe
         preconditions: func.preconditions.clone(),
         concurrent_peers: func.concurrent_peers.clone(),
         inst_dbg: func.inst_dbg.clone(),
+        inst_ranges: func.inst_ranges.clone(),
+        assumptions: func.assumptions.clone(),
     })
 }

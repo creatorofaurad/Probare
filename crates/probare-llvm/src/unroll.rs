@@ -23,186 +23,227 @@ struct Loop {
     body: HashSet<String>,
 }
 
-/// Builds successor and predecessor maps for a block list.
-fn cfg_maps(blocks: &[Block]) -> (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) {
-    let mut succs: HashMap<String, Vec<String>> = HashMap::new();
-    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
-    for b in blocks {
-        let mut targets = Vec::new();
-        if let Some(last) = b.insts.last() {
-            match last {
-                Inst::BrCond {
-                    true_label,
-                    false_label,
-                    ..
-                } => {
-                    targets.push(true_label.clone());
-                    targets.push(false_label.clone());
-                }
-                Inst::BrUncond { dest } => targets.push(dest.clone()),
-                _ => {}
-            }
-        }
-        for t in &targets {
-            preds.entry(t.clone()).or_default().push(b.name.clone());
-        }
-        succs.insert(b.name.clone(), targets);
-    }
-    (succs, preds)
+struct IndexedCfg<'a> {
+    blocks: &'a [Block],
+    succs: Vec<Vec<usize>>,
+    preds: Vec<Vec<usize>>,
 }
 
-/// Computes the dominator set of every block (iterative dataflow).
-fn dominators(blocks: &[Block]) -> HashMap<String, HashSet<String>> {
-    let (succs, preds) = cfg_maps(blocks);
-    let entry = blocks[0].name.clone();
-    let all: HashSet<String> = blocks.iter().map(|b| b.name.clone()).collect();
-
-    let mut dom: HashMap<String, HashSet<String>> = HashMap::new();
-    dom.insert(entry.clone(), {
-        let mut s = HashSet::new();
-        s.insert(entry.clone());
-        s
-    });
-    for b in blocks.iter().skip(1) {
-        dom.insert(b.name.clone(), all.clone());
-    }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in blocks.iter().skip(1) {
-            let pred_list = preds.get(&b.name).cloned().unwrap_or_default();
-            let mut new_set: Option<HashSet<String>> = None;
-            for p in &pred_list {
-                if let Some(pdom) = dom.get(p) {
-                    new_set = Some(match new_set {
-                        None => pdom.clone(),
-                        Some(s) => s.intersection(pdom).cloned().collect(),
-                    });
+impl<'a> IndexedCfg<'a> {
+    fn build(blocks: &'a [Block]) -> Self {
+        let n = blocks.len();
+        let mut idx_of = HashMap::with_capacity(n);
+        for (i, b) in blocks.iter().enumerate() {
+            idx_of.insert(b.name.as_str(), i);
+        }
+        let mut succs = vec![Vec::new(); n];
+        let mut preds = vec![Vec::new(); n];
+        for (i, b) in blocks.iter().enumerate() {
+            if let Some(last) = b.insts.last() {
+                match last {
+                    Inst::BrCond {
+                        true_label,
+                        false_label,
+                        ..
+                    } => {
+                        if let Some(&ti) = idx_of.get(true_label.as_str()) {
+                            succs[i].push(ti);
+                            preds[ti].push(i);
+                        }
+                        if let Some(&fi) = idx_of.get(false_label.as_str()) {
+                            succs[i].push(fi);
+                            preds[fi].push(i);
+                        }
+                    }
+                    Inst::BrUncond { dest } => {
+                        if let Some(&di) = idx_of.get(dest.as_str()) {
+                            succs[i].push(di);
+                            preds[di].push(i);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            let mut merged = new_set.unwrap_or_default();
-            merged.insert(b.name.clone());
-            if dom.get(&b.name) != Some(&merged) {
-                dom.insert(b.name.clone(), merged);
-                changed = true;
+        }
+        Self {
+            blocks,
+            succs,
+            preds,
+        }
+    }
+
+    fn rpo_from_entry(&self) -> Vec<usize> {
+        let n = self.blocks.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut state = vec![0u8; n]; // 0=unvisited, 1=visiting, 2=done
+        let mut postorder = Vec::with_capacity(n);
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        state[0] = 1;
+        while let Some((node, next_edge)) = stack.last_mut() {
+            let u = *node;
+            if *next_edge < self.succs[u].len() {
+                let v = self.succs[u][*next_edge];
+                *next_edge += 1;
+                if state[v] == 0 {
+                    state[v] = 1;
+                    stack.push((v, 0));
+                }
+            } else {
+                state[u] = 2;
+                postorder.push(u);
+                stack.pop();
             }
         }
-        let _ = succs;
+        postorder.reverse();
+        postorder
     }
-    dom
-}
 
-/// Finds back-edges `(back_src -> header)` where `header` dominates `back_src`.
-fn find_back_edges(blocks: &[Block]) -> Vec<(String, String)> {
-    let dom = dominators(blocks);
-    let (succs, _) = cfg_maps(blocks);
-    let mut out = Vec::new();
-    for b in blocks {
-        if let Some(targets) = succs.get(&b.name) {
-            for t in targets {
-                // Back-edge: target dominates source.
-                if let Some(dset) = dom.get(&b.name) {
-                    if dset.contains(t) {
-                        out.push((b.name.clone(), t.clone()));
+    /// Flat bitset matrix (`words` words per block): bit `d` set in row `b` iff `d` dominates `b`.
+    fn dominator_bitsets(&self) -> (usize, Vec<u64>, Vec<bool>) {
+        let n = self.blocks.len();
+        let w = n.div_ceil(64).max(1);
+        let mut dom = vec![0u64; n * w];
+        let mut initialized = vec![false; n];
+        if n == 0 {
+            return (w, dom, initialized);
+        }
+        dom[0] = 1; // entry (0) dominates only itself
+        initialized[0] = true;
+
+        let rpo = self.rpo_from_entry();
+        let mut scratch = vec![0u64; w];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut first = true;
+                for &p in &self.preds[b] {
+                    if !initialized[p] {
+                        continue;
+                    }
+                    let p_slice = &dom[p * w..(p + 1) * w];
+                    if first {
+                        scratch.copy_from_slice(p_slice);
+                        first = false;
+                    } else {
+                        for k in 0..w {
+                            scratch[k] &= p_slice[k];
+                        }
                     }
                 }
+                if first {
+                    continue;
+                }
+                scratch[b >> 6] |= 1u64 << (b & 63);
+                let b_slice = &mut dom[b * w..(b + 1) * w];
+                if !initialized[b] || b_slice != scratch.as_slice() {
+                    b_slice.copy_from_slice(&scratch);
+                    initialized[b] = true;
+                    changed = true;
+                }
+            }
+        }
+        (w, dom, initialized)
+    }
+
+    #[inline]
+    fn dominates(w: usize, dom: &[u64], initialized: &[bool], d: usize, b: usize) -> bool {
+        initialized[b] && ((dom[b * w + (d >> 6)] >> (d & 63)) & 1) != 0
+    }
+}
+
+/// Finds back-edges `(back_src_idx -> header_idx)` where `header` dominates `back_src`.
+fn find_back_edges_indexed(
+    cfg: &IndexedCfg<'_>,
+    w: usize,
+    dom: &[u64],
+    init: &[bool],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (u, targets) in cfg.succs.iter().enumerate() {
+        if !init[u] {
+            continue;
+        }
+        for &h in targets {
+            if IndexedCfg::dominates(w, dom, init, h, u) {
+                out.push((u, h));
             }
         }
     }
     out
 }
 
-/// Computes the natural loop body for a back-edge `(back_src -> header)`.
-///
-/// Backward reachability from `back_src` (the textbook definition) finds every
-/// block on a path to the back-edge. After an inner loop has been unrolled, its
-/// final copy's back-edge becomes an [`Inst::Unwind`] terminator, which leaves
-/// that tail block (and any block that only reaches it) off every path to
-/// `back_src` and therefore outside the backward set — even though it still
-/// executes on each outer iteration. A forward closure re-adds those
-/// header-dominated tail blocks that reach an `Unwind` terminator.
-fn natural_loop(blocks: &[Block], header: &str, back_src: &str) -> HashSet<String> {
-    let (succs, preds) = cfg_maps(blocks);
-    let mut loop_set: HashSet<String> = HashSet::new();
-    loop_set.insert(header.to_string());
-    let mut worklist = vec![back_src.to_string()];
+/// Computes the natural loop body indices for a back-edge `(back_src -> header)`.
+fn natural_loop_indexed(
+    cfg: &IndexedCfg<'_>,
+    w: usize,
+    dom: &[u64],
+    init: &[bool],
+    header: usize,
+    back_src: usize,
+) -> HashSet<String> {
+    let n = cfg.blocks.len();
+    let mut in_loop = vec![false; n];
+    in_loop[header] = true;
+    let mut worklist = Vec::new();
+    if back_src != header {
+        in_loop[back_src] = true;
+        worklist.push(back_src);
+    }
     while let Some(x) = worklist.pop() {
-        if loop_set.insert(x.clone()) {
-            if let Some(ps) = preds.get(&x) {
-                for p in ps {
-                    if p != header {
-                        worklist.push(p.clone());
-                    }
-                }
+        for &p in &cfg.preds[x] {
+            if p != header && !in_loop[p] {
+                in_loop[p] = true;
+                worklist.push(p);
             }
         }
     }
 
     // Forward closure over the header's dominance region: pull in loop tails
     // that were severed into `Unwind` terminators by a nested unroll.
-    // `dominators()` maps each block to the set of blocks that dominate it, so
-    // the region we want is the set of blocks dominated BY the header.
-    let dom = dominators(blocks);
-    let header_dom: HashSet<String> = dom
-        .iter()
-        .filter(|(_, ds)| ds.contains(header))
-        .map(|(b, _)| b.clone())
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut to_add: Vec<String> = Vec::new();
-        for b in blocks {
-            if !loop_set.contains(&b.name) {
-                continue;
-            }
-            let Some(targets) = succs.get(&b.name) else {
-                continue;
-            };
-            for t in targets {
-                if !loop_set.contains(t)
-                    && header_dom.contains(t)
-                    && reaches_unwind(blocks, t, &header_dom)
-                {
-                    to_add.push(t.clone());
-                }
+    let mut in_region = vec![false; n];
+    for (b, slot) in in_region.iter_mut().enumerate().take(n) {
+        if IndexedCfg::dominates(w, dom, init, header, b) {
+            *slot = true;
+        }
+    }
+    let mut reaches_unwind = vec![false; n];
+    // Cache `reaches_unwind` for region nodes via backward BFS from Unwind blocks inside region.
+    let mut rev_q: Vec<usize> = Vec::new();
+    for b in 0..n {
+        if in_region[b] && matches!(cfg.blocks[b].insts.last(), Some(Inst::Unwind)) {
+            reaches_unwind[b] = true;
+            rev_q.push(b);
+        }
+    }
+    while let Some(u) = rev_q.pop() {
+        for &p in &cfg.preds[u] {
+            if in_region[p] && !reaches_unwind[p] {
+                reaches_unwind[p] = true;
+                rev_q.push(p);
             }
         }
-        for a in to_add {
-            if loop_set.insert(a.clone()) {
-                changed = true;
+    }
+
+    let mut frontier: Vec<usize> = (0..n).filter(|&i| in_loop[i]).collect();
+    while let Some(b) = frontier.pop() {
+        for &t in &cfg.succs[b] {
+            if !in_loop[t] && in_region[t] && reaches_unwind[t] {
+                in_loop[t] = true;
+                frontier.push(t);
             }
+        }
+    }
+
+    let mut loop_set = HashSet::new();
+    for (i, &present) in in_loop.iter().enumerate() {
+        if present {
+            loop_set.insert(cfg.blocks[i].name.clone());
         }
     }
     loop_set
-}
-
-/// Whether `start` (or any block reachable from it without leaving `region`)
-/// terminates in an [`Inst::Unwind`].
-fn reaches_unwind(blocks: &[Block], start: &str, region: &HashSet<String>) -> bool {
-    let (succs, _) = cfg_maps(blocks);
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut stack = vec![start.to_string()];
-    while let Some(x) = stack.pop() {
-        if !seen.insert(x.clone()) {
-            continue;
-        }
-        let Some(b) = blocks.iter().find(|b| b.name == x) else {
-            continue;
-        };
-        if matches!(b.insts.last(), Some(Inst::Unwind)) {
-            return true;
-        }
-        if let Some(ts) = succs.get(&x) {
-            for t in ts {
-                if region.contains(t) {
-                    stack.push(t.clone());
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Public helper finding an innermost natural loop `(header, back_src, body)`.
@@ -228,24 +269,30 @@ pub(crate) fn unroll_single_pub(
 
 /// Finds an innermost loop: one whose body contains no other loop's back-edge.
 fn find_innermost_loop(blocks: &[Block]) -> Option<Loop> {
-    let back_edges = find_back_edges(blocks);
+    if blocks.is_empty() {
+        return None;
+    }
+    let cfg = IndexedCfg::build(blocks);
+    let (w, dom, init) = cfg.dominator_bitsets();
+    let back_edges = find_back_edges_indexed(&cfg, w, &dom, &init);
     if back_edges.is_empty() {
         return None;
     }
     let loops: Vec<Loop> = back_edges
         .iter()
-        .map(|(back_src, header)| Loop {
-            header: header.clone(),
-            back_src: back_src.clone(),
-            body: natural_loop(blocks, header, back_src),
+        .map(|&(back_idx, header_idx)| Loop {
+            header: blocks[header_idx].name.clone(),
+            back_src: blocks[back_idx].name.clone(),
+            body: natural_loop_indexed(&cfg, w, &dom, &init, header_idx, back_idx),
         })
         .collect();
 
     // Innermost: no OTHER loop's back-edge source lies inside this loop's body.
     loops.into_iter().find(|l| {
-        !back_edges
-            .iter()
-            .any(|(other_back, _)| other_back != &l.back_src && l.body.contains(other_back))
+        !back_edges.iter().any(|&(other_back_idx, _)| {
+            let other_back = &blocks[other_back_idx].name;
+            other_back != &l.back_src && l.body.contains(other_back)
+        })
     })
 }
 
@@ -493,6 +540,20 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                             .collect(),
                         result: result.as_deref().map(|r| with_copy(r, i)),
                     },
+                    Inst::IndirectCall {
+                        ret_ty,
+                        callee,
+                        args,
+                        result,
+                    } => Inst::IndirectCall {
+                        ret_ty: ret_ty.clone(),
+                        callee: rename_operand(callee, i, &loop_locals),
+                        args: args
+                            .iter()
+                            .map(|(a, t)| (rename_operand(a, i, &loop_locals), t.clone()))
+                            .collect(),
+                        result: result.as_deref().map(|r| with_copy(r, i)),
+                    },
                     Inst::Assume { cond } => Inst::Assume {
                         cond: rename_operand(cond, i, &loop_locals),
                     },
@@ -624,6 +685,17 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                     },
                     Inst::PtrToInt { val, to, result } => Inst::PtrToInt {
                         val: rename_operand(val, i, &loop_locals),
+                        to: to.clone(),
+                        result: with_copy(result, i),
+                    },
+                    Inst::IntToPtr {
+                        val,
+                        from,
+                        to,
+                        result,
+                    } => Inst::IntToPtr {
+                        val: rename_operand(val, i, &loop_locals),
+                        from: from.clone(),
                         to: to.clone(),
                         result: with_copy(result, i),
                     },
@@ -787,11 +859,18 @@ fn unroll_single(blocks: &[Block], lp: &Loop, k: u64) -> LlvmResult<Vec<Block>> 
                 | Inst::ZExt { val, .. }
                 | Inst::SExt { val, .. }
                 | Inst::PtrToInt { val, .. }
+                | Inst::IntToPtr { val, .. }
                 | Inst::Freeze { val, .. } => add(val),
                 Inst::ExtractValue { agg, .. } => add(agg),
                 Inst::Assume { cond } => add(cond),
                 Inst::BrCond { cond, .. } => add(cond),
                 Inst::Call { args, .. } => {
+                    for (a, _) in args {
+                        add(a);
+                    }
+                }
+                Inst::IndirectCall { callee, args, .. } => {
+                    add(callee);
                     for (a, _) in args {
                         add(a);
                     }
@@ -997,6 +1076,17 @@ fn rewrite_non_loop_inst(
             to: to.clone(),
             result: result.clone(),
         },
+        Inst::IntToPtr {
+            val,
+            from,
+            to,
+            result,
+        } => Inst::IntToPtr {
+            val: rename(val),
+            from: from.clone(),
+            to: to.clone(),
+            result: result.clone(),
+        },
         Inst::Freeze { ty, val, result } => Inst::Freeze {
             ty: ty.clone(),
             val: rename(val),
@@ -1021,6 +1111,17 @@ fn rewrite_non_loop_inst(
         } => Inst::Call {
             ret_ty: ret_ty.clone(),
             callee: callee.clone(),
+            args: args.iter().map(|(a, t)| (rename(a), t.clone())).collect(),
+            result: result.clone(),
+        },
+        Inst::IndirectCall {
+            ret_ty,
+            callee,
+            args,
+            result,
+        } => Inst::IndirectCall {
+            ret_ty: ret_ty.clone(),
+            callee: rename(callee),
             args: args.iter().map(|(a, t)| (rename(a), t.clone())).collect(),
             result: result.clone(),
         },
@@ -1132,7 +1233,12 @@ fn rewrite_non_loop_inst(
 
 /// Whether a function contains any loop (back-edge).
 pub fn has_loop(func: &Function) -> bool {
-    find_innermost_loop(&func.blocks).is_some()
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = IndexedCfg::build(&func.blocks);
+    let (w, dom, init) = cfg.dominator_bitsets();
+    !find_back_edges_indexed(&cfg, w, &dom, &init).is_empty()
 }
 
 /// Unrolls every loop in a function up to the copy limit.
@@ -1169,5 +1275,7 @@ pub fn unroll_function(func: &Function, k: u64) -> LlvmResult<Function> {
         preconditions: func.preconditions.clone(),
         concurrent_peers: func.concurrent_peers.clone(),
         inst_dbg: func.inst_dbg.clone(),
+        inst_ranges: func.inst_ranges.clone(),
+        assumptions: func.assumptions.clone(),
     })
 }

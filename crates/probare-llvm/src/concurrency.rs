@@ -112,9 +112,15 @@ pub fn classify_sync_call(callee: &str, args: &[(Operand, Type)]) -> Option<Sync
         "pthread_mutex_lock"
         | "mtx_lock"
         | "spin_lock"
+        | "spin_lock_irq"
         | "spin_lock_irqsave"
         | "spin_lock_bh"
+        | "spin_lock_nested"
         | "raw_spin_lock"
+        | "raw_spin_lock_irq"
+        | "raw_spin_lock_irqsave"
+        | "raw_spin_lock_bh"
+        | "raw_spin_lock_nested"
         | "mutex_lock"
         | "write_lock"
         | "read_lock"
@@ -131,9 +137,13 @@ pub fn classify_sync_call(callee: &str, args: &[(Operand, Type)]) -> Option<Sync
         "pthread_mutex_unlock"
         | "mtx_unlock"
         | "spin_unlock"
+        | "spin_unlock_irq"
         | "spin_unlock_irqrestore"
         | "spin_unlock_bh"
         | "raw_spin_unlock"
+        | "raw_spin_unlock_irq"
+        | "raw_spin_unlock_irqrestore"
+        | "raw_spin_unlock_bh"
         | "mutex_unlock"
         | "write_unlock"
         | "read_unlock"
@@ -1282,6 +1292,103 @@ pub fn generate_concurrency_obligations(
     k_ctx: usize,
     k_unroll: u64,
 ) -> LlvmResult<(Vec<ThreadInfo>, Vec<Obligation>)> {
+    // Collect concurrent thread pairs FIRST before inspecting module globals:
+    // non-concurrent kernel functions have thousands of globals in `module.globals`,
+    // and building unused `Term::Store` chains over all of them wastes minutes per function.
+    // (A) Spawned threads inside `func` (`pthread_create`, `k_thread_create`, `tasklet_schedule`, `k_work_submit`).
+    // (B) Explicit peer annotations `; __probare_concurrent(peer_fn)` on `func`.
+    let mut spawned: Vec<SpawnSite> = Vec::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let Inst::Call { callee, args, .. } = inst {
+                if let Some(sp) = classify_thread_spawn(callee, args) {
+                    spawned.push(sp);
+                }
+            }
+        }
+    }
+
+    let mut raw_pairs: Vec<(Function, Function, Option<Operand>, Option<Operand>)> = Vec::new();
+    for i in 0..spawned.len() {
+        for j in (i + 1)..spawned.len() {
+            let Some(f1) = module
+                .functions
+                .iter()
+                .find(|f| f.name == spawned[i].target_fn)
+            else {
+                continue;
+            };
+            let Some(f2) = module
+                .functions
+                .iter()
+                .find(|f| f.name == spawned[j].target_fn)
+            else {
+                continue;
+            };
+            raw_pairs.push((
+                f1.clone(),
+                f2.clone(),
+                spawned[i].shared_arg.clone(),
+                spawned[j].shared_arg.clone(),
+            ));
+        }
+    }
+
+    for peer_name in &func.concurrent_peers {
+        if let Some(peer_fn) = module.functions.iter().find(|f| &f.name == peer_name) {
+            raw_pairs.push((func.clone(), peer_fn.clone(), None, None));
+        }
+    }
+
+    if raw_pairs.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut ref_globals: HashSet<String> = HashSet::new();
+    let collect_fn_globals = |f: &Function, out: &mut HashSet<String>| {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                let mut note = |op: &Operand| match op {
+                    Operand::Global(g) => {
+                        out.insert(g.clone());
+                    }
+                    Operand::GlobalOffset(base, _) => {
+                        out.insert(base.clone());
+                    }
+                    _ => {}
+                };
+                match inst {
+                    Inst::Load { ptr, .. } => note(ptr),
+                    Inst::Store { val, ptr, .. } | Inst::AtomicRmw { val, ptr, .. } => {
+                        note(val);
+                        note(ptr);
+                    }
+                    Inst::GetElementPtr { base, indices, .. } => {
+                        note(base);
+                        for (idx_op, _) in indices {
+                            note(idx_op);
+                        }
+                    }
+                    Inst::Call { args, .. } | Inst::IndirectCall { args, .. } => {
+                        for (a, _) in args {
+                            note(a);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    for (f1, f2, sa1, sa2) in &raw_pairs {
+        collect_fn_globals(f1, &mut ref_globals);
+        collect_fn_globals(f2, &mut ref_globals);
+        for op in [sa1, sa2].into_iter().flatten() {
+            if let Operand::Global(g) | Operand::GlobalOffset(g, _) = op {
+                ref_globals.insert(g.clone());
+            }
+        }
+    }
+
     let mut global_objs: HashMap<String, u64> = HashMap::new();
     let mut initial_mem = Term::var(
         "conc.shared.mem.0",
@@ -1290,6 +1397,9 @@ pub fn generate_concurrency_obligations(
     for (idx, (gname, gty)) in module.globals.iter().enumerate() {
         let oid = (idx as u64) + 1;
         global_objs.insert(gname.clone(), oid);
+        if !ref_globals.contains(gname.as_str()) {
+            continue;
+        }
         if let Some(sz) = static_type_size(gty, module) {
             if sz <= 128 {
                 let zero = Term::bv_lit(0, 8);
@@ -1307,67 +1417,27 @@ pub fn generate_concurrency_obligations(
         }
     }
 
-    // Collect concurrent thread pairs:
-    // (A) Spawned threads inside `func` (`pthread_create`, `k_thread_create`, `tasklet_schedule`, `k_work_submit`).
-    // (B) Explicit peer annotations `; __probare_concurrent(peer_fn)` on `func`.
-    let mut spawned: Vec<SpawnSite> = Vec::new();
-    for b in &func.blocks {
-        for inst in &b.insts {
-            if let Inst::Call { callee, args, .. } = inst {
-                if let Some(sp) = classify_thread_spawn(callee, args) {
-                    spawned.push(sp);
-                }
-            }
-        }
-    }
-
     type ConcurrentPair = (Function, Function, Option<(u64, VarId)>);
-    let mut pairs: Vec<ConcurrentPair> = Vec::new();
+    let mut pairs: Vec<ConcurrentPair> = Vec::with_capacity(raw_pairs.len());
     let mut shared_arg_next_id = 500u64;
     let mut arg_obj_map: HashMap<String, (u64, VarId)> = HashMap::new();
 
-    for i in 0..spawned.len() {
-        for j in (i + 1)..spawned.len() {
-            let Some(f1) = module
-                .functions
-                .iter()
-                .find(|f| f.name == spawned[i].target_fn)
-            else {
-                continue;
-            };
-            let Some(f2) = module
-                .functions
-                .iter()
-                .find(|f| f.name == spawned[j].target_fn)
-            else {
-                continue;
-            };
-            let shared_param = match (&spawned[i].shared_arg, &spawned[j].shared_arg) {
-                (Some(Operand::Local(a)), Some(Operand::Local(b))) if a == b => {
-                    let entry = arg_obj_map.entry(a.clone()).or_insert_with(|| {
-                        let id = shared_arg_next_id;
-                        shared_arg_next_id += 1;
-                        (id, format!("shared_arg:%{a}"))
-                    });
-                    Some(entry.clone())
-                }
-                (Some(Operand::Global(a)), Some(Operand::Global(b))) if a == b => {
-                    global_objs.get(a).map(|&id| (id, format!("@{a}")))
-                }
-                _ => None,
-            };
-            pairs.push((f1.clone(), f2.clone(), shared_param));
-        }
-    }
-
-    for peer_name in &func.concurrent_peers {
-        if let Some(peer_fn) = module.functions.iter().find(|f| &f.name == peer_name) {
-            pairs.push((func.clone(), peer_fn.clone(), None));
-        }
-    }
-
-    if pairs.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+    for (f1, f2, sa1, sa2) in raw_pairs {
+        let shared_param = match (sa1, sa2) {
+            (Some(Operand::Local(a)), Some(Operand::Local(b))) if a == b => {
+                let entry = arg_obj_map.entry(a.clone()).or_insert_with(|| {
+                    let id = shared_arg_next_id;
+                    shared_arg_next_id += 1;
+                    (id, format!("shared_arg:%{a}"))
+                });
+                Some(entry.clone())
+            }
+            (Some(Operand::Global(a)), Some(Operand::Global(b))) if a == b => {
+                global_objs.get(&a).map(|&id| (id, format!("@{a}")))
+            }
+            _ => None,
+        };
+        pairs.push((f1, f2, shared_param));
     }
 
     let mut all_infos: Vec<ThreadInfo> = Vec::new();

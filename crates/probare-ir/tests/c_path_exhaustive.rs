@@ -196,3 +196,115 @@ fn every_ub_kind_appears() {
     let missing: Vec<_> = all.difference(&seen).collect();
     assert!(missing.is_empty(), "Ub kinds never produced: {:?}", missing);
 }
+
+#[test]
+fn mul_bit_bounds_sound_across_widths_and_extensions() {
+    use probare_ir::{
+        c_mul_nsw_with_bounds, c_mul_nuw_with_bounds, infer_term_bit_bounds, BitBounds, Formula,
+        Sort,
+    };
+    use std::collections::HashMap;
+
+    // 1. Real-world KVM idioms fold cleanly to Formula::True.
+    let mut env: HashMap<String, BitBounds> = HashMap::new();
+    let sym32_a = Term::ZeroExtend(32, Box::new(Term::var("tsc_khz", Sort::BitVec(32))));
+    let sym32_b = Term::SignExtend(32, Box::new(Term::var("tol", Sort::BitVec(32))));
+    assert_eq!(
+        c_mul_nsw_with_bounds(sym32_b, sym32_a, 64, &|_| None),
+        Formula::True
+    );
+
+    let sym64_a = Term::ZeroExtend(64, Box::new(Term::var("l1", Sort::BitVec(64))));
+    let sym64_b = Term::ZeroExtend(64, Box::new(Term::var("l2", Sort::BitVec(64))));
+    assert_eq!(
+        c_mul_nuw_with_bounds(sym64_a, sym64_b, 128, &|_| None),
+        Formula::True
+    );
+
+    // Tseitin var lookup resolves zext/sext bounds too.
+    env.insert(
+        "__tbv.z32".to_string(),
+        infer_term_bit_bounds(
+            &Term::ZeroExtend(32, Box::new(Term::var("a", Sort::BitVec(32)))),
+            64,
+            &|_| None,
+        ),
+    );
+    env.insert(
+        "__tbv.s32".to_string(),
+        infer_term_bit_bounds(
+            &Term::SignExtend(32, Box::new(Term::var("b", Sort::BitVec(32)))),
+            64,
+            &|_| None,
+        ),
+    );
+    assert_eq!(
+        c_mul_nsw_with_bounds(
+            Term::var("__tbv.s32", Sort::BitVec(64)),
+            Term::var("__tbv.z32", Sort::BitVec(64)),
+            64,
+            &|n| env.get(n).copied(),
+        ),
+        Formula::True
+    );
+
+    // 2. Boundary cases that MUST NOT fold to True.
+    let s4_a = Term::SignExtend(4, Box::new(Term::var("a", Sort::BitVec(4))));
+    let s5_b = Term::SignExtend(3, Box::new(Term::var("b", Sort::BitVec(5))));
+    // (-8) * (-16) = +128 overflows i8 (4 + 5 = 9 > 8).
+    assert_ne!(
+        c_mul_nsw_with_bounds(s4_a, s5_b, 8, &|_| None),
+        Formula::True
+    );
+    // (-1) * (-1) = +1 overflows signed i1.
+    assert_ne!(
+        c_mul_nsw_with_bounds(
+            Term::var("x", Sort::BitVec(1)),
+            Term::var("y", Sort::BitVec(1)),
+            1,
+            &|_| None,
+        ),
+        Formula::True
+    );
+
+    // 3. Brute-force exhaustion over small widths: whenever c_mul_*_with_bounds returns True,
+    //    every concrete value satisfying those bounds must be defined.
+    for w in 2u32..=8 {
+        for sub_a in 1u32..w {
+            for sub_b in 1u32..w {
+                let za = Term::ZeroExtend(w - sub_a, Box::new(Term::var("a", Sort::BitVec(sub_a))));
+                let zb = Term::ZeroExtend(w - sub_b, Box::new(Term::var("b", Sort::BitVec(sub_b))));
+                let sa = Term::SignExtend(w - sub_a, Box::new(Term::var("a", Sort::BitVec(sub_a))));
+                let sb = Term::SignExtend(w - sub_b, Box::new(Term::var("b", Sort::BitVec(sub_b))));
+
+                let nuw_zz = c_mul_nuw_with_bounds(za.clone(), zb.clone(), w, &|_| None);
+                let nsw_ss = c_mul_nsw_with_bounds(sa.clone(), sb.clone(), w, &|_| None);
+                let nsw_sz = c_mul_nsw_with_bounds(sa.clone(), zb.clone(), w, &|_| None);
+
+                let mask_a = (1u128 << sub_a) - 1;
+                let mask_b = (1u128 << sub_b) - 1;
+                for va in 0..=mask_a {
+                    for vb in 0..=mask_b {
+                        let s_va = probare_ir::to_twos_complement(
+                            probare_ir::from_twos_complement(va, sub_a),
+                            w,
+                        );
+                        let s_vb = probare_ir::to_twos_complement(
+                            probare_ir::from_twos_complement(vb, sub_b),
+                            w,
+                        );
+                        if nuw_zz == Formula::True {
+                            assert!(eval_c_mul_nuw(va, vb, w).is_ok());
+                        }
+                        if nsw_ss == Formula::True {
+                            assert!(eval_c_mul_nsw(s_va, s_vb, w).is_ok());
+                        }
+                        if nsw_sz == Formula::True {
+                            assert!(eval_c_mul_nsw(s_va, vb, w).is_ok());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

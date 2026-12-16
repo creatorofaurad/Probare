@@ -26,7 +26,7 @@ pub const MAX_QUERY_BYTES: usize = 4 * 1024 * 1024;
 /// Sends `SIGKILL` to the entire process group rooted at `pid` without `unsafe` FFI.
 ///
 /// Paired with `CommandExt::process_group(0)` so `pgid == pid`, ensuring zero orphan
-/// descendants survive a timeout or output-cap termination.
+/// descendants survive a timeout, output-cap termination, or early drop.
 fn kill_process_group_sigkill(pid: u32) {
     if pid == 0 {
         return;
@@ -34,12 +34,85 @@ fn kill_process_group_sigkill(pid: u32) {
     #[cfg(unix)]
     {
         let neg_pgid = format!("-{pid}");
-        let _ = Command::new("kill")
-            .args(["-9", &neg_pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        for kill_bin in ["kill", "/bin/kill", "/usr/bin/kill"] {
+            if let Ok(status) = Command::new(kill_bin)
+                .args(["-9", &neg_pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                if status.success() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard owning a child spawned into its own Unix process group (`pgid == pid`).
+///
+/// Dropping the guard before the child has been reaped synchronously `SIGKILL`s the
+/// entire process group and reaps the child so no orphaned solver or reproducer processes
+/// can leak across panics, early returns, or timeouts.
+pub struct ChildGroupGuard {
+    child: std::process::Child,
+    pid: u32,
+    reaped: bool,
+}
+
+impl ChildGroupGuard {
+    /// Spawns `cmd` inside a fresh process group (`pgid == child.id()` on Unix).
+    pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        Ok(Self {
+            child,
+            pid,
+            reaped: false,
+        })
+    }
+
+    /// Returns the OS process identifier (`pgid` on Unix).
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// Mutable access to the underlying `Child` (for taking stdio handles).
+    pub fn child_mut(&mut self) -> &mut std::process::Child {
+        &mut self.child
+    }
+
+    /// Non-blocking status check; marks the guard reaped once the child exits.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.try_wait() {
+            Ok(Some(st)) => {
+                self.reaped = true;
+                Ok(Some(st))
+            }
+            other => other,
+        }
+    }
+
+    /// Synchronously `SIGKILL`s the process group and reaps the child (idempotent).
+    pub fn kill_and_reap(&mut self) {
+        if !self.reaped {
+            kill_process_group_sigkill(self.pid);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
     }
 }
 
@@ -271,16 +344,9 @@ fn execute_process(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    let mut guard = ChildGroupGuard::spawn(&mut cmd)?;
 
-    let mut child = cmd.spawn()?;
-    let child_pid = child.id();
-
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = guard.child_mut().stdin.take() {
         let script_bytes = smt_script.as_bytes().to_vec();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&script_bytes);
@@ -290,11 +356,13 @@ fn execute_process(
     let total_bytes = Arc::new(AtomicUsize::new(0));
     let cap_exceeded = Arc::new(AtomicBool::new(false));
 
-    let stdout_handle = child
+    let stdout_handle = guard
+        .child_mut()
         .stdout
         .take()
         .map(|s| spawn_capped_reader(s, Arc::clone(&total_bytes), Arc::clone(&cap_exceeded)));
-    let stderr_handle = child
+    let stderr_handle = guard
+        .child_mut()
         .stderr
         .take()
         .map(|s| spawn_capped_reader(s, Arc::clone(&total_bytes), Arc::clone(&cap_exceeded)));
@@ -304,19 +372,15 @@ fn execute_process(
 
     let (exit_status, timed_out) = loop {
         if cap_exceeded.load(Ordering::SeqCst) {
-            kill_process_group_sigkill(child_pid);
-            let _ = child.kill();
-            let _ = child.wait();
+            guard.kill_and_reap();
             break (None, false);
         }
 
-        match child.try_wait()? {
+        match guard.try_wait()? {
             Some(status) => break (Some(status), false),
             None => {
                 if start.elapsed() >= config.timeout {
-                    kill_process_group_sigkill(child_pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    guard.kill_and_reap();
                     break (None, true);
                 }
                 let remaining = config.timeout.saturating_sub(start.elapsed());
@@ -512,4 +576,53 @@ pub fn run_interpolator(
         raw.exit_code,
         false,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    use super::*;
+
+    #[cfg(unix)]
+    fn pgid_alive(pgid: u32) -> bool {
+        let neg = format!("-{pgid}");
+        Command::new("kill")
+            .args(["-0", &neg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_group_guard_reaps_grandchild_on_drop_and_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let guard = ChildGroupGuard::spawn(&mut cmd).expect("spawn sh");
+        let pgid = guard.id();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            pgid_alive(pgid),
+            "spawned process group {pgid} should be alive"
+        );
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !pgid_alive(pgid),
+            "process group {pgid} (including grandchildren) must be dead after Drop"
+        );
+
+        let cfg = SolverConfig::custom(
+            "sh",
+            Duration::from_millis(60),
+            vec!["-c".to_string(), "sleep 30 & wait".to_string()],
+        );
+        let ans = run_solver(&cfg, "").expect("run_solver custom sh");
+        assert_eq!(ans, SolverAnswer::Timeout);
+    }
 }

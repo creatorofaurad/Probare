@@ -6,12 +6,16 @@
 //! the path condition for everything after it. Calls to same-file non-recursive
 //! functions are inlined by substitution.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use probare_core::mutant;
 use probare_ir::predicates::{safe_index, to_twos_complement};
 use probare_ir::{AllocatorState, Formula, Sort, Term};
 
+use crate::assumptions::{
+    cap_symbolic_size_formula, int_assumption_formulas, is_size_like_name,
+    ptr_size_assumption_formulas, FunctionAssumptions,
+};
 use crate::error::{LlvmError, LlvmResult};
 use crate::heap_model::{
     new_function_allocator, push_heap_write_obligations, record_heap_alloc, record_heap_free,
@@ -32,6 +36,7 @@ use crate::shared_region::{
     classify_function_regions, copy_from_user_src_arg, is_shared_read_helper_call,
     is_shared_write_helper_call, SharedRegionMap,
 };
+use crate::size_overflow::{analyze_size_flow, size_overflow_formula, SizeSinkKind};
 
 /// A single verification obligation (path condition => goal).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +64,7 @@ pub struct ParamInfo {
     pub sort: Sort,
 }
 
-/// A lowered function: its obligations and parameter metadata.
+/// A lowered function: its obligations, parameter metadata, and unmodeled constructs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoweredFunction {
     /// Function name (no `@`).
@@ -68,9 +73,12 @@ pub struct LoweredFunction {
     pub params: Vec<ParamInfo>,
     /// Obligations (in source order).
     pub obligations: Vec<Obligation>,
+    /// Unmodeled constructs encountered during lowering (non-empty forbids `Proved`).
+    pub unmodeled_reasons: Vec<String>,
 }
 
-/// A pointer representation supporting single concrete objects and conditional unions (PtrUnion).
+/// A pointer representation supporting single concrete objects, conditional unions (PtrUnion),
+/// and pointers whose aliasing/target is unknown (e.g. returned or corrupted by an indirect call).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PtrVal {
     Base {
@@ -81,6 +89,10 @@ enum PtrVal {
         cond: Box<Formula>,
         true_ptr: Box<PtrVal>,
         false_ptr: Box<PtrVal>,
+    },
+    /// Pointer possibly aliased with anything (e.g. returned/loaded after an indirect call).
+    AliasedUnknown {
+        tag: String,
     },
 }
 
@@ -101,6 +113,7 @@ impl PtrVal {
                 true_ptr: Box::new(true_ptr.add_offset(delta)),
                 false_ptr: Box::new(false_ptr.add_offset(delta)),
             },
+            PtrVal::AliasedUnknown { tag } => PtrVal::AliasedUnknown { tag: tag.clone() },
         }
     }
     /// Distributes a byte offset subtraction (`off - delta`) across the pointer tree (`container_of`).
@@ -127,6 +140,36 @@ impl PtrVal {
                 true_ptr: Box::new(true_ptr.sub_offset(delta)),
                 false_ptr: Box::new(false_ptr.sub_offset(delta)),
             },
+            PtrVal::AliasedUnknown { tag } => PtrVal::AliasedUnknown { tag: tag.clone() },
+        }
+    }
+    /// Collects all concrete object IDs referenced by this pointer tree.
+    fn collect_objs(&self, out: &mut BTreeSet<u64>) {
+        match self {
+            PtrVal::Base { obj, .. } => {
+                out.insert(*obj);
+            }
+            PtrVal::Union {
+                true_ptr,
+                false_ptr,
+                ..
+            } => {
+                true_ptr.collect_objs(out);
+                false_ptr.collect_objs(out);
+            }
+            PtrVal::AliasedUnknown { .. } => {}
+        }
+    }
+    /// Returns `true` if this pointer is unknown-aliased or references any object tainted by an indirect call.
+    fn is_aliased(&self, aliased_objs: &BTreeSet<u64>) -> bool {
+        match self {
+            PtrVal::Base { obj, .. } => aliased_objs.contains(obj),
+            PtrVal::Union {
+                true_ptr,
+                false_ptr,
+                ..
+            } => true_ptr.is_aliased(aliased_objs) || false_ptr.is_aliased(aliased_objs),
+            PtrVal::AliasedUnknown { .. } => true,
         }
     }
 }
@@ -142,11 +185,16 @@ enum Val {
     Tuple(Vec<Val>),
 }
 
+const SENTINEL_NULL_OBJ: u64 = 1u64 << 30;
+const SENTINEL_INT_OBJ: u64 = (1u64 << 30) + 1;
+
 /// Converts a symbolic [`PtrVal`] into a non-null 64-bit address term `((obj + 1) << 32) + off`
 /// so valid allocations never alias `NULL (0)` under `ptrtoaddr`/`ptrtoint` while preserving
 /// exact intra-object pointer difference arithmetic (`ptrtoaddr(gep(p, off)) - ptrtoaddr(p) == off`).
 fn ptrval_to_addr(pv: &PtrVal) -> Term {
     match pv {
+        PtrVal::Base { obj, off: _ } if *obj == SENTINEL_NULL_OBJ => Term::bv_lit(0, 64),
+        PtrVal::Base { obj, off } if *obj == SENTINEL_INT_OBJ => off.clone(),
         PtrVal::Base { obj, off } => {
             let base = Term::bv_lit((u128::from(*obj).saturating_add(1)) << 32, 64);
             Term::BVAdd(Box::new(base), Box::new(off.clone()))
@@ -160,6 +208,7 @@ fn ptrval_to_addr(pv: &PtrVal) -> Term {
             Box::new(ptrval_to_addr(true_ptr)),
             Box::new(ptrval_to_addr(false_ptr)),
         ),
+        PtrVal::AliasedUnknown { tag } => Term::var(tag.clone(), Sort::BitVec(64)),
     }
 }
 
@@ -185,6 +234,10 @@ pub struct GlobalMemState {
     pub fn_sig_array: Term,
     /// Byte-addressed symbolic taint array (`Array(BV64, BV1)`, Primitive 5).
     pub taint_mem: Term,
+    /// Objects potentially corrupted/aliased by an indirect function-pointer call.
+    pub aliased_objs: BTreeSet<u64>,
+    /// Objects wholesale-initialized by `llvm.memset`/`llvm.memcpy`/out-param calls along a path.
+    pub bulk_init: BTreeMap<u64, Formula>,
 }
 
 /// Size representation for a modeled memory object.
@@ -218,8 +271,19 @@ impl Default for MemCtx {
     fn default() -> Self {
         let bv64 = Sort::BitVec(64);
         let bv32 = Sort::BitVec(32);
+        let mut objects = HashMap::new();
+        for sid in [SENTINEL_NULL_OBJ, SENTINEL_INT_OBJ] {
+            objects.insert(
+                sid,
+                ObjMeta {
+                    size: ObjSize::Fixed(0),
+                    is_param: false,
+                    is_global: false,
+                },
+            );
+        }
         Self {
-            objects: HashMap::new(),
+            objects,
             global_objs: HashMap::new(),
             next_id: 0,
             initial_mem: GlobalMemState {
@@ -238,6 +302,8 @@ impl Default for MemCtx {
                 ),
                 fn_sig_array: Term::var("global.fn_sig.0", Sort::array(bv32.clone(), bv32)),
                 taint_mem: Term::var("global.taint.0", Sort::array(bv64, Sort::BitVec(1))),
+                aliased_objs: BTreeSet::new(),
+                bulk_init: BTreeMap::new(),
             },
         }
     }
@@ -466,6 +532,7 @@ fn operand_to_term(op: &Operand, width: u32, ssa: &HashMap<String, Val>) -> Llvm
         }
         Operand::ConstBool(b) => Ok(Term::bv_lit(if *b { 1 } else { 0 }, width)),
         Operand::ConstNull => Ok(Term::bv_lit(0, width)),
+        Operand::ConstPtrInt(v) => Ok(Term::bv_lit(to_twos_complement(*v, width), width)),
         Operand::Global(name) => Err(LlvmError::Unsupported {
             construct: format!("global reference @{name}"),
             line: 0,
@@ -510,6 +577,24 @@ fn operand_to_ptrval(
     ssa: &HashMap<String, Val>,
     global_objs: &HashMap<String, u64>,
 ) -> LlvmResult<PtrVal> {
+    operand_to_ptrval_inner(op, ssa, global_objs, false)
+}
+
+/// Converts a pointer-typed operand to `PtrVal`, allowing `null` and `inttoptr` sentinel values.
+fn operand_to_ptrval_or_sentinel(
+    op: &Operand,
+    ssa: &HashMap<String, Val>,
+    global_objs: &HashMap<String, u64>,
+) -> LlvmResult<PtrVal> {
+    operand_to_ptrval_inner(op, ssa, global_objs, true)
+}
+
+fn operand_to_ptrval_inner(
+    op: &Operand,
+    ssa: &HashMap<String, Val>,
+    global_objs: &HashMap<String, u64>,
+    allow_sentinel: bool,
+) -> LlvmResult<PtrVal> {
     match op {
         Operand::Local(name) => {
             let val = ssa.get(name).ok_or_else(|| LlvmError::Lowering {
@@ -517,6 +602,9 @@ fn operand_to_ptrval(
             })?;
             match val {
                 Val::Ptr(pval) => Ok(pval.clone()),
+                Val::Bv(_) if allow_sentinel => Ok(PtrVal::AliasedUnknown {
+                    tag: format!("int_ptr_{name}"),
+                }),
                 Val::Bv(_) => Err(LlvmError::Unsupported {
                     construct: format!("integer used as pointer '%{name}'"),
                     line: 0,
@@ -526,15 +614,36 @@ fn operand_to_ptrval(
                 }),
             }
         }
+        Operand::ConstNull if allow_sentinel => Ok(PtrVal::Base {
+            obj: SENTINEL_NULL_OBJ,
+            off: Term::bv_lit(0, 64),
+        }),
         Operand::ConstNull => Err(LlvmError::Unsupported {
             construct: "null pointer dereference (no object)".to_string(),
             line: 0,
+        }),
+        Operand::ConstPtrInt(v) => Ok(PtrVal::Base {
+            obj: SENTINEL_INT_OBJ,
+            off: Term::bv_lit((*v as u64) as u128, 64),
         }),
         Operand::Global(name) => {
             if let Some(&gid) = global_objs.get(name) {
                 Ok(PtrVal::Base {
                     obj: gid,
                     off: Term::bv_lit(0, 64),
+                })
+            } else {
+                Err(LlvmError::Unsupported {
+                    construct: format!("global reference @{name}"),
+                    line: 0,
+                })
+            }
+        }
+        Operand::GlobalOffset(name, off) => {
+            if let Some(&gid) = global_objs.get(name) {
+                Ok(PtrVal::Base {
+                    obj: gid,
+                    off: Term::bv_lit((*off as u64) as u128, 64),
                 })
             } else {
                 Err(LlvmError::Unsupported {
@@ -550,6 +659,22 @@ fn operand_to_ptrval(
     }
 }
 
+/// Converts a call argument to a bit-vector term, converting `Val::Ptr` via `ptrval_to_addr`.
+fn call_arg_to_term(
+    op: &Operand,
+    pty: &Type,
+    w: u32,
+    ssa: &HashMap<String, Val>,
+    global_objs: &HashMap<String, u64>,
+) -> LlvmResult<Term> {
+    if *pty == Type::Ptr {
+        if let Ok(pv) = operand_to_ptrval_or_sentinel(op, ssa, global_objs) {
+            return Ok(ptrval_to_addr(&pv));
+        }
+    }
+    operand_to_term(op, w, ssa)
+}
+
 /// Converts a pointer-typed operand to its `(object id, byte offset)` pair.
 /// Returns error if the pointer is an unresolved conditional union.
 #[allow(dead_code)]
@@ -558,8 +683,8 @@ fn operand_to_ptr(op: &Operand, ssa: &HashMap<String, Val>) -> LlvmResult<(u64, 
     let pval = operand_to_ptrval(op, ssa, &empty_globals)?;
     match pval {
         PtrVal::Base { obj, off } => Ok((obj, off)),
-        PtrVal::Union { .. } => Err(LlvmError::Lowering {
-            msg: "unresolved conditional pointer union in simple pointer context".to_string(),
+        PtrVal::Union { .. } | PtrVal::AliasedUnknown { .. } => Err(LlvmError::Lowering {
+            msg: "unresolved conditional or aliased pointer in simple pointer context".to_string(),
         }),
     }
 }
@@ -614,26 +739,65 @@ fn bv_mul64(a: &Term, b: &Term) -> Term {
     Term::BVMul(Box::new(a.clone()), Box::new(b.clone()))
 }
 
-/// Constant-folds or reduces Read-Over-Write (ROW) on SMT array terms.
-fn simplify_select(mem: &Term, target_addr: &Term) -> Option<Term> {
-    match mem {
-        Term::Store(inner_m, store_addr, store_val) => {
-            if **store_addr == *target_addr {
-                Some((**store_val).clone())
-            } else if let (Term::BitVecLit(sa, w1), Term::BitVecLit(ta, w2)) =
-                (&**store_addr, target_addr)
-            {
-                if w1 == w2 && sa != ta {
-                    simplify_select(inner_m, target_addr)
-                } else if w1 == w2 {
-                    Some((**store_val).clone())
-                } else {
-                    None
-                }
+/// Extracts `(obj_id, optional_const_off32)` from a [`make_addr`] bit-vector term.
+fn decompose_addr(addr: &Term) -> Option<(u32, Option<u32>)> {
+    match addr {
+        Term::BitVecLit(v, 64) => Some(((*v >> 32) as u32, Some((*v & 0xffff_ffff) as u32))),
+        Term::BVConcat(hi, lo) => {
+            if let Term::BitVecLit(obj, 32) = &**hi {
+                let off = match &**lo {
+                    Term::BitVecLit(o, 32) => Some(*o as u32),
+                    _ => None,
+                };
+                Some((*obj as u32, off))
             } else {
                 None
             }
         }
+        _ => None,
+    }
+}
+
+/// Returns `true` when two modeled addresses provably refer to distinct bytes.
+fn addrs_disjoint(a: &Term, b: &Term) -> bool {
+    match (decompose_addr(a), decompose_addr(b)) {
+        (Some((oa, off_a)), Some((ob, off_b))) => {
+            oa != ob || matches!((off_a, off_b), (Some(x), Some(y)) if x != y)
+        }
+        _ => {
+            matches!((a, b), (Term::BitVecLit(sa, w1), Term::BitVecLit(ta, w2)) if w1 == w2 && sa != ta)
+        }
+    }
+}
+
+/// Constant-folds or reduces Read-Over-Write (ROW) on SMT array terms.
+fn simplify_select(mem: &Term, target_addr: &Term) -> Option<Term> {
+    fn reduce(mem: &Term, target_addr: &Term) -> Option<Term> {
+        match mem {
+            Term::Store(inner_m, store_addr, store_val) => {
+                if **store_addr == *target_addr {
+                    Some((**store_val).clone())
+                } else if addrs_disjoint(store_addr, target_addr) {
+                    Some(reduce(inner_m, target_addr).unwrap_or_else(|| {
+                        Term::Select(Box::new((**inner_m).clone()), Box::new(target_addr.clone()))
+                    }))
+                } else if matches!(
+                    (&**store_addr, target_addr),
+                    (Term::BitVecLit(sa, w1), Term::BitVecLit(ta, w2)) if w1 == w2 && sa == ta
+                ) {
+                    Some((**store_val).clone())
+                } else {
+                    None
+                }
+            }
+            _ => Some(Term::Select(
+                Box::new(mem.clone()),
+                Box::new(target_addr.clone()),
+            )),
+        }
+    }
+    match mem {
+        Term::Store(_, _, _) => reduce(mem, target_addr),
         _ => None,
     }
 }
@@ -1224,6 +1388,8 @@ fn gep_offset(
 fn lower_inst(
     inst: &Inst,
     ssa: &HashMap<String, Val>,
+    global_objs: &HashMap<String, u64>,
+    size_ops: &BTreeMap<String, SizeSinkKind>,
     func_name: &str,
     block_name: &str,
     instr_label: &str,
@@ -1395,6 +1561,12 @@ fn lower_inst(
                 BinOp::And | BinOp::Or | BinOp::Xor | BinOp::UAddSat | BinOp::USubSat => {}
             }
 
+            if size_ops.contains_key(instr_label) {
+                if let Some(ovf_goal) = size_overflow_formula(*op, lt.clone(), rt.clone(), w) {
+                    push_ob(&mut obs, "SizeOverflow", ovf_goal);
+                }
+            }
+
             Val::Bv(result)
         }
         Inst::ICmp {
@@ -1404,12 +1576,27 @@ fn lower_inst(
                 let ptr_term = |op: &Operand| -> LlvmResult<Term> {
                     match op {
                         Operand::ConstNull | Operand::ConstInt(0) => Ok(Term::bv_lit(0, 64)),
+                        Operand::ConstPtrInt(v) => Ok(Term::bv_lit((*v as u64) as u128, 64)),
+                        Operand::Global(g) => {
+                            if let Some(&gid) = global_objs.get(g) {
+                                Ok(make_addr(gid.saturating_add(1), &Term::bv_lit(0, 64)))
+                            } else {
+                                Ok(Term::var(format!("global_{g}"), Sort::BitVec(64)))
+                            }
+                        }
+                        Operand::GlobalOffset(g, off) => {
+                            if let Some(&gid) = global_objs.get(g) {
+                                Ok(make_addr(
+                                    gid.saturating_add(1),
+                                    &Term::bv_lit((*off as u64) as u128, 64),
+                                ))
+                            } else {
+                                Ok(Term::var(format!("global_{g}_{off}"), Sort::BitVec(64)))
+                            }
+                        }
                         Operand::Local(n) => match ssa.get(n) {
                             Some(Val::Bv(t)) => Ok(t.clone()),
-                            Some(Val::Ptr(PtrVal::Base { obj, off })) => {
-                                Ok(make_addr(obj.saturating_add(1), off))
-                            }
-                            Some(Val::Ptr(PtrVal::Union { .. })) => Ok(Term::bv_lit(1, 64)),
+                            Some(Val::Ptr(pv)) => Ok(ptrval_to_addr(pv)),
                             _ => Err(LlvmError::Lowering {
                                 msg: format!("unknown pointer operand '%{n}' in icmp"),
                             }),
@@ -1439,9 +1626,8 @@ fn lower_inst(
         Inst::Select { ty, cond, t, f, .. } => {
             let cf = operand_to_bool(cond, ssa)?;
             if *ty == Type::Ptr {
-                let empty_g = HashMap::new();
-                let tp = operand_to_ptrval(t, ssa, &empty_g)?;
-                let fp = operand_to_ptrval(f, ssa, &empty_g)?;
+                let tp = operand_to_ptrval_or_sentinel(t, ssa, global_objs)?;
+                let fp = operand_to_ptrval_or_sentinel(f, ssa, global_objs)?;
                 Val::Ptr(PtrVal::Union {
                     cond: Box::new(cf),
                     true_ptr: Box::new(tp),
@@ -1513,6 +1699,7 @@ fn lower_inst(
         }
         Inst::Phi { .. }
         | Inst::Call { .. }
+        | Inst::IndirectCall { .. }
         | Inst::Assume { .. }
         | Inst::Alloca { .. }
         | Inst::Load { .. }
@@ -1521,6 +1708,7 @@ fn lower_inst(
         | Inst::AtomicRmw { .. }
         | Inst::Fence { .. }
         | Inst::PtrToInt { .. }
+        | Inst::IntToPtr { .. }
         | Inst::Freeze { .. }
         | Inst::ExtractValue { .. }
         | Inst::Unsupported { .. } => {
@@ -1623,6 +1811,21 @@ fn apply_ptr_free(
             };
             let false_cond = Formula::and(vec![path_cond.clone(), not_c.clone()]);
             apply_ptr_free(false_ptr, &false_ctx, &false_cond, cur_mem, obligations);
+        }
+        PtrVal::AliasedUnknown { .. } => {
+            obligations.push(Obligation {
+                label: obligation_label(
+                    emit_ctx.func_name,
+                    emit_ctx.block_name,
+                    emit_ctx.instr_label,
+                    "IndirectCallAliasUnknown",
+                ),
+                kind: "IndirectCallAliasUnknown".to_string(),
+                hypotheses: emit_ctx.hypotheses.to_vec(),
+                goal: Formula::False,
+                dbg_id: emit_ctx.dbg_id,
+                source_line: emit_ctx.source_line,
+            });
         }
     }
 }
@@ -1760,6 +1963,214 @@ fn apply_ptr_refcount_op(
             ]);
             (rc_join, zero_join)
         }
+        PtrVal::AliasedUnknown { tag } => {
+            obligations.push(Obligation {
+                label: obligation_label(
+                    emit_ctx.func_name,
+                    emit_ctx.block_name,
+                    emit_ctx.instr_label,
+                    "IndirectCallAliasUnknown",
+                ),
+                kind: "IndirectCallAliasUnknown".to_string(),
+                hypotheses: emit_ctx.hypotheses.to_vec(),
+                goal: Formula::False,
+                dbg_id: emit_ctx.dbg_id,
+                source_line: emit_ctx.source_line,
+            });
+            let rc_sym = Term::var(format!("{tag}.rc"), Sort::BitVec(32));
+            let is_z = Formula::eq(rc_sym.clone(), Term::bv_lit(0, 32));
+            (rc_sym, is_z)
+        }
+    }
+}
+
+/// Collects `BinOp` instructions (`Add`/`Sub`/`Mul` with `nsw`/`nuw`, or shifts) whose ONLY uses
+/// are as data lanes (`t` or `f`) of `Inst::Select`, enabling speculative `-O2` poison tracking.
+pub(crate) fn collect_select_guarded_binops(func: &Function) -> HashSet<String> {
+    let mut total_uses: HashMap<String, usize> = HashMap::new();
+    let mut select_data_uses: HashMap<String, usize> = HashMap::new();
+    let mut bump = |op: &Operand, is_select_lane: bool| {
+        if let Operand::Local(n) = op {
+            *total_uses.entry(n.clone()).or_insert(0) += 1;
+            if is_select_lane {
+                *select_data_uses.entry(n.clone()).or_insert(0) += 1;
+            }
+        }
+    };
+    for blk in &func.blocks {
+        for inst in &blk.insts {
+            match inst {
+                Inst::BinOp { lhs, rhs, .. }
+                | Inst::ICmp { lhs, rhs, .. }
+                | Inst::MinMax { lhs, rhs, .. } => {
+                    bump(lhs, false);
+                    bump(rhs, false);
+                }
+                Inst::Select { cond, t, f, .. } => {
+                    bump(cond, false);
+                    bump(t, true);
+                    bump(f, true);
+                }
+                Inst::Trunc { val, .. }
+                | Inst::ZExt { val, .. }
+                | Inst::SExt { val, .. }
+                | Inst::PtrToInt { val, .. }
+                | Inst::IntToPtr { val, .. }
+                | Inst::Freeze { val, .. } => bump(val, false),
+                Inst::Load { ptr, .. } => bump(ptr, false),
+                Inst::Store { val, ptr, .. } => {
+                    bump(val, false);
+                    bump(ptr, false);
+                }
+                Inst::GetElementPtr { base, indices, .. } => {
+                    bump(base, false);
+                    for (idx, _) in indices {
+                        bump(idx, false);
+                    }
+                }
+                Inst::Phi { incoming, .. } => {
+                    for (val, _) in incoming {
+                        bump(val, false);
+                    }
+                }
+                Inst::AtomicRmw { ptr, val, .. } => {
+                    bump(ptr, false);
+                    bump(val, false);
+                }
+                Inst::ExtractValue { agg, .. } => bump(agg, false),
+                Inst::Call { args, .. } => {
+                    for (a, _) in args {
+                        bump(a, false);
+                    }
+                }
+                Inst::IndirectCall { callee, args, .. } => {
+                    bump(callee, false);
+                    for (a, _) in args {
+                        bump(a, false);
+                    }
+                }
+                Inst::BrCond { cond, .. } | Inst::Assume { cond } => bump(cond, false),
+                Inst::Ret {
+                    value: Some((v, _)),
+                } => bump(v, false),
+                _ => {}
+            }
+        }
+    }
+    let mut guarded = HashSet::new();
+    for blk in &func.blocks {
+        for inst in &blk.insts {
+            if let Inst::BinOp {
+                op,
+                nsw,
+                nuw,
+                result,
+                ..
+            } = inst
+            {
+                let has_poison_check = (*nsw || *nuw)
+                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    || matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr);
+                if has_poison_check {
+                    let tot = total_uses.get(result).copied().unwrap_or(0);
+                    let sel = select_data_uses.get(result).copied().unwrap_or(0);
+                    if tot > 0 && tot == sel {
+                        guarded.insert(result.clone());
+                    }
+                }
+            }
+        }
+    }
+    guarded
+}
+
+/// Pure bitvector lowering for side-effect-free LLVM integer intrinsics (`abs`, `bswap`,
+/// `ctpop`, `ctlz`, `cttz`, `bitreverse`, `expect`).
+pub(crate) fn eval_pure_bv_intrinsic(
+    callee: &str,
+    arg0: Term,
+    w: u32,
+    flag_is_true: Option<bool>,
+) -> Option<(Term, Option<(&'static str, Formula)>)> {
+    if callee.starts_with("llvm.expect.i") {
+        return Some((arg0, None));
+    }
+    if callee.starts_with("llvm.abs.i") {
+        let neg = Term::BVNeg(Box::new(arg0.clone()));
+        let cond = Formula::BvSLt(Box::new(arg0.clone()), Box::new(Term::bv_lit(0, w)));
+        let res = Term::Ite(Box::new(cond), Box::new(neg), Box::new(arg0.clone()));
+        let ob = if flag_is_true == Some(true) {
+            Some(("NegMin", probare_ir::c_neg(arg0, w)))
+        } else {
+            None
+        };
+        return Some((res, ob));
+    }
+    if callee.starts_with("llvm.bswap.i") && w % 8 == 0 && (16..=64).contains(&w) {
+        let nbytes = w / 8;
+        let mut bytes: Vec<Term> = (0..nbytes)
+            .map(|i| Term::Extract((i + 1) * 8 - 1, i * 8, Box::new(arg0.clone())))
+            .collect();
+        let mut acc = bytes.remove(0);
+        for b in bytes {
+            acc = Term::BVConcat(Box::new(acc), Box::new(b));
+        }
+        return Some((acc, None));
+    }
+    if callee.starts_with("llvm.bitreverse.i") && (1..=64).contains(&w) {
+        let mut acc = Term::Extract(0, 0, Box::new(arg0.clone()));
+        for i in 1..w {
+            let bit = Term::Extract(i, i, Box::new(arg0.clone()));
+            acc = Term::BVConcat(Box::new(acc), Box::new(bit));
+        }
+        return Some((acc, None));
+    }
+    if callee.starts_with("llvm.ctpop.i") && (1..=64).contains(&w) {
+        if w == 1 {
+            return Some((arg0, None));
+        }
+        let mut sum =
+            Term::ZeroExtend(w - 1, Box::new(Term::Extract(0, 0, Box::new(arg0.clone()))));
+        for i in 1..w {
+            let ext =
+                Term::ZeroExtend(w - 1, Box::new(Term::Extract(i, i, Box::new(arg0.clone()))));
+            sum = Term::BVAdd(Box::new(sum), Box::new(ext));
+        }
+        return Some((sum, None));
+    }
+    if (callee.starts_with("llvm.ctlz.i") || callee.starts_with("llvm.cttz.i"))
+        && (1..=64).contains(&w)
+    {
+        let is_cttz = callee.starts_with("llvm.cttz.i");
+        let mut res = Term::bv_lit(u128::from(w), w);
+        for count in (0..w).rev() {
+            let bit_idx = if is_cttz { count } else { w - 1 - count };
+            let bit = Term::Extract(bit_idx, bit_idx, Box::new(arg0.clone()));
+            let is_one = Formula::eq(bit, Term::bv_lit(1, 1));
+            res = Term::Ite(
+                Box::new(is_one),
+                Box::new(Term::bv_lit(u128::from(count), w)),
+                Box::new(res),
+            );
+        }
+        let ob = if flag_is_true == Some(true) {
+            Some((
+                "ZeroPoison",
+                Formula::negate(Formula::eq(arg0, Term::bv_lit(0, w))),
+            ))
+        } else {
+            None
+        };
+        return Some((res, ob));
+    }
+    None
+}
+
+pub(crate) fn eval_const_i1_flag(op: &Operand) -> Option<bool> {
+    match op {
+        Operand::ConstBool(b) => Some(*b),
+        Operand::ConstInt(v) => Some(*v != 0),
+        _ => None,
     }
 }
 
@@ -1771,6 +2182,7 @@ fn lower_body(
     stack: &mut Vec<String>,
     mem: &mut MemCtx,
     summaries_opt: Option<&HashMap<String, crate::summary::FunctionSummary>>,
+    assumptions: &FunctionAssumptions,
 ) -> LlvmResult<(Vec<Obligation>, Option<Term>)> {
     if stack.contains(&func.name) {
         return Err(LlvmError::Unsupported {
@@ -1813,17 +2225,95 @@ fn lower_body(
         })?;
     let order = topo_order(&cfg, &entry)?;
 
-    // Register module-level globals up front so `@global_var` resolves to a valid object.
+    // Register module-level globals up front; only materialize constant initializers referenced by `func`.
+    let mut ref_globals: HashSet<&str> = HashSet::new();
+    fn note_op<'a>(set: &mut HashSet<&'a str>, op: &'a Operand) {
+        match op {
+            Operand::Global(g) => {
+                set.insert(g.as_str());
+            }
+            Operand::GlobalOffset(base, _) => {
+                set.insert(base.as_str());
+            }
+            _ => {}
+        }
+    }
+    for blk in &func.blocks {
+        for inst in &blk.insts {
+            match inst {
+                Inst::Load { ptr, .. } => note_op(&mut ref_globals, ptr),
+                Inst::Store { val, ptr, .. } | Inst::AtomicRmw { val, ptr, .. } => {
+                    note_op(&mut ref_globals, val);
+                    note_op(&mut ref_globals, ptr);
+                }
+                Inst::GetElementPtr { base, indices, .. } => {
+                    note_op(&mut ref_globals, base);
+                    for (i, _) in indices {
+                        note_op(&mut ref_globals, i);
+                    }
+                }
+                Inst::Call { args, .. } => {
+                    for (a, _) in args {
+                        note_op(&mut ref_globals, a);
+                    }
+                }
+                Inst::IndirectCall { callee, args, .. } => {
+                    note_op(&mut ref_globals, callee);
+                    for (a, _) in args {
+                        note_op(&mut ref_globals, a);
+                    }
+                }
+                Inst::BinOp { lhs, rhs, .. }
+                | Inst::ICmp { lhs, rhs, .. }
+                | Inst::MinMax { lhs, rhs, .. } => {
+                    note_op(&mut ref_globals, lhs);
+                    note_op(&mut ref_globals, rhs);
+                }
+                Inst::Select { cond, t, f, .. } => {
+                    note_op(&mut ref_globals, cond);
+                    note_op(&mut ref_globals, t);
+                    note_op(&mut ref_globals, f);
+                }
+                Inst::Phi { incoming, .. } => {
+                    for (v, _) in incoming {
+                        note_op(&mut ref_globals, v);
+                    }
+                }
+                Inst::Ret {
+                    value: Some((v, _)),
+                } => note_op(&mut ref_globals, v),
+                _ => {}
+            }
+        }
+    }
     for (gname, gty) in &module.globals {
+        if !ref_globals.contains(gname.as_str()) {
+            continue;
+        }
         if !mem.global_objs.contains_key(gname) {
             if let Ok(gsz) = type_size(gty, module) {
                 let gid = mem.fresh_global_object(gsz);
                 mem.global_objs.insert(gname.clone(), gid);
+                if let Some(bytes) = module.const_globals.get(gname) {
+                    for (bi, &bval) in bytes.iter().enumerate() {
+                        let off = Term::bv_lit(bi as u128, 64);
+                        let byte_t = Term::bv_lit(u128::from(bval), 8);
+                        mem.initial_mem.mem =
+                            store_bytes(&mem.initial_mem.mem, gid, &off, &byte_t, 1, 8);
+                        mem.initial_mem.written =
+                            store_written(&mem.initial_mem.written, gid, &off, 1);
+                    }
+                }
             }
         }
     }
 
+    let select_guarded = collect_select_guarded_binops(func);
+    type DeferredPoisonMap = HashMap<String, Vec<(String, Formula, Option<u64>, Option<u32>)>>;
+    let mut deferred_poison: DeferredPoisonMap = HashMap::new();
+
     let spawned_min_sizes = crate::concurrency::infer_spawned_param_min_sizes(module);
+    let (size_ops, size_vars) = analyze_size_flow(func);
 
     // Qualify parameter names to avoid capture across inlined functions.
     let mut ssa: HashMap<String, Val> = HashMap::new();
@@ -1857,10 +2347,16 @@ fn lower_body(
                 });
                 if let Some(&min_sz) = spawned_min_sizes.get(&(func.name.clone(), pidx)) {
                     entry_rc_bounds.push(Formula::BvUGe(
-                        Box::new(sz_term),
+                        Box::new(sz_term.clone()),
                         Box::new(Term::bv_lit(min_sz as u128, 64)),
                     ));
                 }
+                entry_rc_bounds.extend(ptr_size_assumption_formulas(
+                    &sz_term,
+                    pname,
+                    pidx,
+                    assumptions,
+                ));
                 if is_root_ptr_lifecycle_tracked(func, pname) {
                     tracked_objs.insert(obj_id);
                     let rc_name = format!("{}.{}.refcount", func.name, pname);
@@ -1882,10 +2378,15 @@ fn lower_body(
                 }
             } else {
                 let qname = format!("{}.{}", func.name, pname);
-                ssa.insert(
-                    pname.clone(),
-                    Val::Bv(Term::var(qname.clone(), Sort::BitVec(64))),
-                );
+                let sym_t = Term::var(qname.clone(), Sort::BitVec(64));
+                entry_rc_bounds.extend(int_assumption_formulas(
+                    &sym_t,
+                    64,
+                    pname,
+                    pidx,
+                    assumptions,
+                ));
+                ssa.insert(pname.clone(), Val::Bv(sym_t));
                 params.push(ParamInfo {
                     name: qname,
                     sort: Sort::BitVec(64),
@@ -1895,10 +2396,20 @@ fn lower_body(
         }
         let w = int_width(pty)?;
         let qname = format!("{}.{}", func.name, pname);
-        ssa.insert(
-            pname.clone(),
-            Val::Bv(Term::var(qname.clone(), Sort::BitVec(w))),
-        );
+        let p_term = Term::var(qname.clone(), Sort::BitVec(w));
+        entry_rc_bounds.extend(int_assumption_formulas(
+            &p_term,
+            w,
+            pname,
+            pidx,
+            assumptions,
+        ));
+        if size_vars.contains(pname) && !is_size_like_name(pname) {
+            if let Some(cf) = cap_symbolic_size_formula(&p_term, w, assumptions.max_size) {
+                entry_rc_bounds.push(cf);
+            }
+        }
+        ssa.insert(pname.clone(), Val::Bv(p_term));
         params.push(ParamInfo {
             name: qname,
             sort: Sort::BitVec(w),
@@ -1987,6 +2498,8 @@ fn lower_body(
 
     let mut refcount_field_ptrs: HashSet<String> = HashSet::new();
     let mut gep_ptrs: HashSet<String> = HashSet::new();
+    let mut ptr_prov: HashMap<String, PtrVal> = HashMap::new();
+    let mut zero_init_objs: HashSet<u64> = HashSet::new();
     let mut ssa_taint: HashMap<String, (Term, probare_ir::TaintSource)> = HashMap::new();
     let mut cap_auth_formulas: Vec<Formula> = Vec::new();
     let has_taint_sink = func.blocks.iter().any(|b| {
@@ -2014,7 +2527,13 @@ fn lower_body(
         .iter()
         .map(|(k, &v)| (k.clone(), v as u32))
         .collect();
-    let mut all_obj_ids_u32: Vec<u32> = mem.objects.keys().map(|&id| id as u32).collect();
+    let mut all_obj_ids_u32: Vec<u32> = mem
+        .objects
+        .keys()
+        .copied()
+        .filter(|&id| id < (1u64 << 30))
+        .map(|id| id as u32)
+        .collect();
     all_obj_ids_u32.sort_unstable();
     let shared_map: SharedRegionMap =
         classify_function_regions(func, &root_objs_u32, &global_objs_u32, &all_obj_ids_u32);
@@ -2048,6 +2567,16 @@ fn lower_body(
     // Current memory state threaded through the CFG; per-block output for joins.
     let mut cur_mem: GlobalMemState = mem.initial_mem.clone();
     let mut block_mem: HashMap<String, GlobalMemState> = HashMap::new();
+    // Objects reachable outside the local stack frame (params, globals, heap, escaped allocas).
+    let mut escaped_objs: BTreeSet<u64> = mem
+        .objects
+        .iter()
+        .filter(|(_, m)| m.is_param || m.is_global)
+        .map(|(&id, _)| id)
+        .collect();
+    for &(oid, _) in alloc_calls.values() {
+        escaped_objs.insert(oid);
+    }
 
     for bname in &order {
         let block: &Block = block_map
@@ -2102,6 +2631,8 @@ fn lower_body(
             let mut fr_joined: BTreeMap<u64, Term> = BTreeMap::new();
             let mut alloc_joined: Option<AllocatorState> = None;
             let mut ptr_slots_joined: BTreeMap<(u64, u64), PtrVal> = BTreeMap::new();
+            let mut aliased_joined: BTreeSet<u64> = BTreeSet::new();
+            let mut bulk_keys: BTreeSet<u64> = BTreeSet::new();
             for p in &preds {
                 let ec = edge_cond
                     .get(&(p.clone(), bname.clone()))
@@ -2111,6 +2642,8 @@ fn lower_body(
                     .get(p)
                     .cloned()
                     .unwrap_or_else(|| mem.initial_mem.clone());
+                aliased_joined.extend(pred_mem.aliased_objs.iter().copied());
+                bulk_keys.extend(pred_mem.bulk_init.keys().copied());
                 alloc_joined = Some(match alloc_joined {
                     None => pred_mem.alloc_state.clone(),
                     Some(rest) => AllocatorState::join(&ec, &pred_mem.alloc_state, &rest),
@@ -2229,6 +2762,35 @@ fn lower_body(
                     fr_joined.insert(oid, next_fr);
                 }
             }
+            let mut bulk_joined: BTreeMap<u64, Formula> = BTreeMap::new();
+            for oid in bulk_keys {
+                let all_true = !preds.is_empty()
+                    && preds.iter().all(|p| {
+                        block_mem
+                            .get(p)
+                            .and_then(|pm| pm.bulk_init.get(&oid))
+                            .is_some_and(|f| *f == Formula::True)
+                    });
+                if all_true {
+                    bulk_joined.insert(oid, Formula::True);
+                } else {
+                    let mut disj = Vec::new();
+                    for p in &preds {
+                        let ec = edge_cond
+                            .get(&(p.clone(), bname.clone()))
+                            .cloned()
+                            .unwrap_or(Formula::False);
+                        if let Some(pf) = block_mem.get(p).and_then(|pm| pm.bulk_init.get(&oid)) {
+                            if *pf != Formula::False {
+                                disj.push(Formula::and(vec![ec, pf.clone()]));
+                            }
+                        }
+                    }
+                    if !disj.is_empty() {
+                        bulk_joined.insert(oid, Formula::or(disj));
+                    }
+                }
+            }
             cur_mem = GlobalMemState {
                 mem: mem_term.unwrap_or_else(|| mem.initial_mem.mem.clone()),
                 written: wr_term.unwrap_or_else(|| mem.initial_mem.written.clone()),
@@ -2239,6 +2801,8 @@ fn lower_body(
                 type_id_array: tid_term.unwrap_or_else(|| mem.initial_mem.type_id_array.clone()),
                 fn_sig_array: fsig_term.unwrap_or_else(|| mem.initial_mem.fn_sig_array.clone()),
                 taint_mem: taint_term.unwrap_or_else(|| mem.initial_mem.taint_mem.clone()),
+                aliased_objs: aliased_joined,
+                bulk_init: bulk_joined,
             };
         }
 
@@ -2285,7 +2849,7 @@ fn lower_body(
                             .get(&(from_block.clone(), bname.clone()))
                             .cloned()
                             .unwrap_or(Formula::False);
-                        let pv = operand_to_ptrval(val, &ssa, &mem.global_objs)?;
+                        let pv = operand_to_ptrval_or_sentinel(val, &ssa, &mem.global_objs)?;
                         pval = Some(match pval {
                             None => pv,
                             Some(rest) => PtrVal::Union {
@@ -2323,12 +2887,136 @@ fn lower_body(
         }
 
         // Process instructions in order.
-        for inst in block.insts.iter() {
+        for inst in &block.insts {
             match inst {
                 Inst::Phi { .. } => continue,
                 Inst::Assume { cond } => {
                     let cf = operand_to_bool(cond, &ssa)?;
                     running_pc.push(cf);
+                }
+                Inst::IndirectCall {
+                    ret_ty,
+                    callee: _,
+                    args,
+                    result,
+                } => {
+                    // Sound over-approximation (CBMC/KLEE model):
+                    // 1. Any pointer passed as an argument escapes and could be mutated/aliased.
+                    for (arg_op, arg_ty) in args {
+                        if *arg_ty == Type::Ptr {
+                            if let Ok(pv) = operand_to_ptrval(arg_op, &ssa, &mem.global_objs) {
+                                let mut local_escaped = BTreeSet::new();
+                                pv.collect_objs(&mut local_escaped);
+                                for &oid in &local_escaped {
+                                    if mem
+                                        .objects
+                                        .get(&oid)
+                                        .is_some_and(|m| !m.is_param && !m.is_global)
+                                    {
+                                        cur_mem.bulk_init.insert(oid, Formula::True);
+                                    }
+                                }
+                                escaped_objs.extend(local_escaped);
+                            }
+                        }
+                    }
+                    // 2. Mark all reachable/escaped objects as possibly aliased with anything.
+                    cur_mem.aliased_objs.extend(escaped_objs.iter().copied());
+                    // 3. Havoc global memory, type/cfi/taint arrays, pointer slots, and tracked liveness.
+                    //    No SMT constraint is emitted for the indirect call itself.
+                    let cid = shared_load_counter;
+                    shared_load_counter += 1;
+                    let bv64 = Sort::BitVec(64);
+                    let bv32 = Sort::BitVec(32);
+                    cur_mem.mem = Term::var(
+                        format!("{}.indirect_mem.{cid}", func.name),
+                        Sort::array(bv64.clone(), Sort::BitVec(8)),
+                    );
+                    cur_mem.type_id_array = Term::var(
+                        format!("{}.indirect_tid.{cid}", func.name),
+                        Sort::array(bv32.clone(), bv32.clone()),
+                    );
+                    cur_mem.fn_sig_array = Term::var(
+                        format!("{}.indirect_fsig.{cid}", func.name),
+                        Sort::array(bv32.clone(), bv32),
+                    );
+                    cur_mem.taint_mem = Term::var(
+                        format!("{}.indirect_taint.{cid}", func.name),
+                        Sort::array(bv64, Sort::BitVec(1)),
+                    );
+                    cur_mem.ptr_slots.clear();
+                    for &oid in &tracked_objs {
+                        cur_mem.refcounts.insert(
+                            oid,
+                            Term::var(
+                                format!("{}.indirect_rc.{cid}.{oid}", func.name),
+                                Sort::BitVec(32),
+                            ),
+                        );
+                        cur_mem.freed.insert(
+                            oid,
+                            Term::var(
+                                format!("{}.indirect_fr.{cid}.{oid}", func.name),
+                                Sort::BitVec(1),
+                            ),
+                        );
+                    }
+                    // 4. Bind unconstrained return value of `ret_ty` (if non-void).
+                    if let Some(res_name) = result {
+                        let ret_val = match ret_ty {
+                            Type::Ptr => Val::Ptr(PtrVal::AliasedUnknown {
+                                tag: format!("{}.indirect_ret_ptr.{cid}", func.name),
+                            }),
+                            Type::Int(1) => {
+                                let sym = Term::var(
+                                    format!("{}.indirect_ret.{cid}.1", func.name),
+                                    Sort::BitVec(1),
+                                );
+                                Val::Bool(Formula::eq(sym, Term::bv_lit(1, 1)))
+                            }
+                            Type::Int(w) => Val::Bv(Term::var(
+                                format!("{}.indirect_ret.{cid}.{w}", func.name),
+                                Sort::BitVec(*w),
+                            )),
+                            Type::Struct(fields) => {
+                                let vals = fields
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(fi, fty)| match fty {
+                                        Type::Ptr => Val::Ptr(PtrVal::AliasedUnknown {
+                                            tag: format!(
+                                                "{}.indirect_ret_ptr.{cid}.{fi}",
+                                                func.name
+                                            ),
+                                        }),
+                                        Type::Int(1) => {
+                                            let s = Term::var(
+                                                format!("{}.indirect_ret.{cid}.{fi}.1", func.name),
+                                                Sort::BitVec(1),
+                                            );
+                                            Val::Bool(Formula::eq(s, Term::bv_lit(1, 1)))
+                                        }
+                                        _ => {
+                                            let fw = fty.bit_width().unwrap_or(64);
+                                            Val::Bv(Term::var(
+                                                format!(
+                                                    "{}.indirect_ret.{cid}.{fi}.{fw}",
+                                                    func.name
+                                                ),
+                                                Sort::BitVec(fw),
+                                            ))
+                                        }
+                                    })
+                                    .collect();
+                                Val::Tuple(vals)
+                            }
+                            _ => Val::Bv(Term::var(
+                                format!("{}.indirect_ret.{cid}.64", func.name),
+                                Sort::BitVec(64),
+                            )),
+                        };
+                        ssa.insert(res_name.clone(), ret_val);
+                    }
                 }
                 Inst::Call {
                     ret_ty,
@@ -2336,6 +3024,89 @@ fn lower_body(
                     args,
                     result,
                 } => {
+                    if callee == "__probare_nondet_bool" {
+                        if let Some(res_name) = result {
+                            let cid = shared_load_counter;
+                            shared_load_counter += 1;
+                            let bv_flag = Term::var(
+                                format!("{}.{res_name}.cbr.{cid}", func.name),
+                                Sort::BitVec(1),
+                            );
+                            ssa.insert(
+                                res_name.clone(),
+                                Val::Bool(Formula::eq(bv_flag, Term::bv_lit(1, 1))),
+                            );
+                        }
+                        continue;
+                    }
+                    if callee == "__probare_callbr_asm" {
+                        if let Some(res_name) = result {
+                            let cid = shared_load_counter;
+                            shared_load_counter += 1;
+                            let rval = match ret_ty {
+                                Type::Ptr => Val::Ptr(PtrVal::AliasedUnknown {
+                                    tag: format!("{}.{res_name}.callbr_ptr.{cid}", func.name),
+                                }),
+                                Type::Int(1) => Val::Bool(Formula::eq(
+                                    Term::var(
+                                        format!("{}.{res_name}.callbr_b.{cid}", func.name),
+                                        Sort::BitVec(1),
+                                    ),
+                                    Term::bv_lit(1, 1),
+                                )),
+                                Type::Int(w) => Val::Bv(Term::var(
+                                    format!("{}.{res_name}.callbr_v.{cid}", func.name),
+                                    Sort::BitVec(*w),
+                                )),
+                                Type::Struct(fields) => {
+                                    let vals = fields
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(fi, fty)| match fty {
+                                            Type::Ptr => Val::Ptr(PtrVal::AliasedUnknown {
+                                                tag: format!(
+                                                    "{}.{res_name}.callbr_f{fi}.{cid}",
+                                                    func.name
+                                                ),
+                                            }),
+                                            Type::Int(1) => Val::Bool(Formula::eq(
+                                                Term::var(
+                                                    format!(
+                                                        "{}.{res_name}.callbr_f{fi}.{cid}",
+                                                        func.name
+                                                    ),
+                                                    Sort::BitVec(1),
+                                                ),
+                                                Term::bv_lit(1, 1),
+                                            )),
+                                            Type::Int(fw) => Val::Bv(Term::var(
+                                                format!(
+                                                    "{}.{res_name}.callbr_f{fi}.{cid}",
+                                                    func.name
+                                                ),
+                                                Sort::BitVec(*fw),
+                                            )),
+                                            _ => Val::Bv(Term::var(
+                                                format!(
+                                                    "{}.{res_name}.callbr_f{fi}.{cid}",
+                                                    func.name
+                                                ),
+                                                Sort::BitVec(64),
+                                            )),
+                                        })
+                                        .collect();
+                                    Val::Tuple(vals)
+                                }
+                                _ => Val::Bv(Term::var(
+                                    format!("{}.{res_name}.callbr_x.{cid}", func.name),
+                                    Sort::BitVec(64),
+                                )),
+                            };
+                            ssa.insert(res_name.clone(), rval);
+                        }
+                        continue;
+                    }
+
                     if callee == "__probare_requires" || callee.ends_with("__probare_requires") {
                         let Some((cond_op, cond_ty)) = args.first() else {
                             stack.pop();
@@ -2439,6 +3210,62 @@ fn lower_body(
                                 )
                             };
                             ssa.insert(res.clone(), Val::Bv(out));
+                            continue;
+                        }
+                    }
+
+                    // Pure LLVM integer intrinsics (`abs`, `bswap`, `ctpop`, `ctlz`, `cttz`, `bitreverse`, `expect`).
+                    if let (Some(res), Some((arg0_op, arg0_ty))) = (result, args.first()) {
+                        if let Ok(w) = int_width(arg0_ty) {
+                            let arg0_t = operand_to_term(arg0_op, w, &ssa)?;
+                            let flag_opt = args.get(1).and_then(|(op, _)| eval_const_i1_flag(op));
+                            if let Some((val_term, ob_opt)) =
+                                eval_pure_bv_intrinsic(callee, arg0_t, w, flag_opt)
+                            {
+                                if let Some((kind, goal)) = ob_opt {
+                                    let (dbg_id, source_line) =
+                                        lookup_inst_dbg(func, module, bname, res);
+                                    obligations.push(Obligation {
+                                        label: obligation_label(&func.name, bname, res, kind),
+                                        kind: kind.to_string(),
+                                        hypotheses: running_pc.clone(),
+                                        goal,
+                                        dbg_id,
+                                        source_line,
+                                    });
+                                }
+                                let rw = int_width(ret_ty).unwrap_or(w);
+                                let coerced = coerce_bv_width(&val_term, w, rw);
+                                ssa.insert(res.clone(), Val::Bv(coerced));
+                                continue;
+                            }
+                        }
+                    }
+                    if callee.starts_with("llvm.objectsize.i") && !args.is_empty() {
+                        if let Some(res) = result {
+                            let rw = int_width(ret_ty).unwrap_or(64);
+                            let min_flag = args
+                                .get(1)
+                                .and_then(|(op, _)| eval_const_i1_flag(op))
+                                .unwrap_or(false);
+                            let mut size_term =
+                                Term::bv_lit(if min_flag { 0 } else { u64::MAX as u128 }, rw);
+                            if let Ok(PtrVal::Base {
+                                obj,
+                                off: Term::BitVecLit(off_v, _),
+                            }) = operand_to_ptrval(&args[0].0, &ssa, &mem.global_objs)
+                            {
+                                if let Some(ObjMeta {
+                                    size: ObjSize::Fixed(sz),
+                                    ..
+                                }) = mem.objects.get(&obj)
+                                {
+                                    let rem =
+                                        (*sz as i128).saturating_sub(off_v as i128).max(0) as u128;
+                                    size_term = Term::bv_lit(rem, rw);
+                                }
+                            }
+                            ssa.insert(res.clone(), Val::Bv(size_term));
                             continue;
                         }
                     }
@@ -3228,7 +4055,52 @@ fn lower_body(
                                     );
                                 }
                             }
-                            if let Some(sidx) = spec.size_arg {
+                            if let (Some(sidx), Some(cidx)) = (spec.size_arg, spec.count_arg) {
+                                if let (Some((cnt_op, cnt_ty)), Some((sz_op, sz_ty))) =
+                                    (args.get(cidx), args.get(sidx))
+                                {
+                                    if !matches!(cnt_op, Operand::ConstInt(_))
+                                        || !matches!(sz_op, Operand::ConstInt(_))
+                                    {
+                                        let cw = int_width(cnt_ty)?;
+                                        let sw = int_width(sz_ty)?;
+                                        let cnt64 = coerce_bv_width(
+                                            &operand_to_term(cnt_op, cw, &ssa)?,
+                                            cw,
+                                            64,
+                                        );
+                                        let sz64 = coerce_bv_width(
+                                            &operand_to_term(sz_op, sw, &ssa)?,
+                                            sw,
+                                            64,
+                                        );
+                                        let prod = Term::BVMul(
+                                            Box::new(cnt64.clone()),
+                                            Box::new(sz64.clone()),
+                                        );
+                                        let sym_sz = Term::var(
+                                            format!("{}.{}.alloc_size", func.name, res_name),
+                                            Sort::BitVec(64),
+                                        );
+                                        let (dbg_id, source_line) =
+                                            lookup_inst_dbg(func, module, bname, res_name);
+                                        obligations.push(Obligation {
+                                            label: obligation_label(
+                                                &func.name,
+                                                bname,
+                                                res_name,
+                                                "SizeOverflow",
+                                            ),
+                                            kind: "SizeOverflow".to_string(),
+                                            hypotheses: running_pc.clone(),
+                                            goal: probare_ir::c_mul_nuw(cnt64, sz64, 64),
+                                            dbg_id,
+                                            source_line,
+                                        });
+                                        running_pc.push(Formula::eq(sym_sz, prod));
+                                    }
+                                }
+                            } else if let Some(sidx) = spec.size_arg {
                                 if let Some((arg_op, arg_ty)) = args.get(sidx) {
                                     if !matches!(arg_op, Operand::ConstInt(_)) {
                                         let aw = int_width(arg_ty)?;
@@ -3241,6 +4113,9 @@ fn lower_body(
                                         running_pc.push(Formula::eq(sym_sz, dyn_sz64));
                                     }
                                 }
+                            }
+                            if spec.zero_init {
+                                zero_init_objs.insert(obj_id);
                             }
                             cur_mem.refcounts.insert(obj_id, Term::bv_lit(1, 32));
                             cur_mem.freed.insert(obj_id, Term::bv_lit(0, 1));
@@ -3445,7 +4320,8 @@ fn lower_body(
                                 } else {
                                     int_width(pty)?
                                 };
-                                let arg_term = operand_to_term(arg, w, &ssa)?;
+                                let arg_term =
+                                    call_arg_to_term(arg, pty, w, &ssa, &mem.global_objs)?;
                                 subst.push((format!("{callee}.{pname}"), arg_term));
                             }
 
@@ -3477,7 +4353,26 @@ fn lower_body(
                                 }
                             }
 
-                            // 2. Havoc globals in callee `modifies` (`M320`).
+                            // 2. Havoc globals in callee `modifies` (`M320`), or full memory if callee has an indirect call.
+                            if csum.has_indirect_call {
+                                for (arg_op, arg_ty) in args {
+                                    if *arg_ty == Type::Ptr {
+                                        if let Ok(pv) =
+                                            operand_to_ptrval(arg_op, &ssa, &mem.global_objs)
+                                        {
+                                            pv.collect_objs(&mut escaped_objs);
+                                        }
+                                    }
+                                }
+                                cur_mem.aliased_objs.extend(escaped_objs.iter().copied());
+                                let cid = shared_load_counter;
+                                shared_load_counter += 1;
+                                cur_mem.mem = Term::var(
+                                    format!("{}.indirect_sum_mem.{cid}", func.name),
+                                    Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+                                );
+                                cur_mem.ptr_slots.clear();
+                            }
                             if !mutant!("M320", true, false) {
                                 for gname in &csum.modifies {
                                     if let Some(&gid) = mem.global_objs.get(gname) {
@@ -3515,14 +4410,26 @@ fn lower_body(
 
                             // 3. Bind return value and substitute callee `ensures` / `return_rel` (`M319`).
                             if let Some(res_name) = result {
-                                if let Some(rw) = ret_ty.bit_width() {
+                                if *ret_ty == Type::Ptr && csum.has_indirect_call {
+                                    let call_uid = shared_load_counter;
+                                    shared_load_counter += 1;
+                                    ssa.insert(
+                                        res_name.clone(),
+                                        Val::Ptr(PtrVal::AliasedUnknown {
+                                            tag: format!("summary_ret_ptr_{callee}_{call_uid}"),
+                                        }),
+                                    );
+                                } else if let Some(rw) = ret_ty.bit_width() {
                                     let call_uid = shared_load_counter;
                                     shared_load_counter += 1;
                                     let fresh_ret = Term::var(
                                         format!("summary_ret_{callee}_{call_uid}_{rw}"),
                                         Sort::BitVec(rw),
                                     );
-                                    if !csum.is_recursive && !mutant!("M319", true, false) {
+                                    if !csum.is_recursive
+                                        && !csum.has_indirect_call
+                                        && !mutant!("M319", true, false)
+                                    {
                                         for ens in &csum.ensures {
                                             let mut inst_ens = ens.substitute("__ret", &fresh_ret);
                                             for (formal, actual) in &subst {
@@ -3569,7 +4476,17 @@ fn lower_body(
                     }
 
                     // Inline the callee.
-                    let (callee_obs, callee_ret) = lower_body(callee_fn, module, stack, mem, None)?;
+                    // Inline the callee in a fresh frame (callee locals don't collide with caller).
+                    let callee_assumps = if assumptions.max_size.is_some() {
+                        FunctionAssumptions {
+                            max_size: assumptions.max_size,
+                            ..callee_fn.assumptions.clone()
+                        }
+                    } else {
+                        callee_fn.assumptions.clone()
+                    };
+                    let (callee_obs, callee_ret) =
+                        lower_body(callee_fn, module, stack, mem, None, &callee_assumps)?;
 
                     // Bind callee parameters to the actual argument terms.
                     let mut subst: Vec<(String, Term)> = Vec::new();
@@ -3596,9 +4513,22 @@ fn lower_body(
                         } else {
                             int_width(pty)?
                         };
-                        let arg_term = operand_to_term(arg, w, &ssa)?;
+                        let arg_term = call_arg_to_term(arg, pty, w, &ssa, &mem.global_objs)?;
                         let qname = format!("{}.{}", callee, pname);
                         subst.push((qname, arg_term));
+                        if *pty == Type::Ptr && is_ptr_param_dereferenced(callee_fn, pname) {
+                            if let Ok(PtrVal::Base { obj, .. }) =
+                                operand_to_ptrval_or_sentinel(arg, &ssa, &mem.global_objs)
+                            {
+                                if let Some(meta) = mem.objects.get(&obj) {
+                                    let actual_sz = match &meta.size {
+                                        ObjSize::Fixed(s) => Term::bv_lit(*s as u128, 64),
+                                        ObjSize::Symbolic(t) => t.clone(),
+                                    };
+                                    subst.push((format!("{callee}.{pname}.size"), actual_sz));
+                                }
+                            }
+                        }
                     }
 
                     // Substitute callee obligations and conjoin call-site PC.
@@ -3671,19 +4601,123 @@ fn lower_body(
                             _ => {}
                         }
                     }
-                    let lowered = lower_inst(inst, &ssa, &func.name, bname, result)?;
+                    let lowered = lower_inst(
+                        inst,
+                        &ssa,
+                        &mem.global_objs,
+                        &size_ops,
+                        &func.name,
+                        bname,
+                        result,
+                    )?;
                     let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, result);
+                    let defer_this =
+                        matches!(inst, Inst::BinOp { .. }) && select_guarded.contains(result);
                     for (label, kind, goal) in lowered.obligations {
-                        obligations.push(Obligation {
-                            label,
-                            kind,
-                            hypotheses: running_pc.clone(),
-                            goal,
-                            dbg_id,
-                            source_line,
-                        });
+                        if defer_this && kind != "SizeOverflow" {
+                            deferred_poison.entry(result.clone()).or_default().push((
+                                kind,
+                                goal,
+                                dbg_id,
+                                source_line,
+                            ));
+                        } else {
+                            obligations.push(Obligation {
+                                label,
+                                kind,
+                                hypotheses: running_pc.clone(),
+                                goal,
+                                dbg_id,
+                                source_line,
+                            });
+                        }
+                    }
+                    if let Inst::Select { cond, t, f, .. } = inst {
+                        if let Ok(cf) = operand_to_bool(cond, &ssa) {
+                            let mut flush_lane = |op: &Operand, lane_cond: Formula, side: &str| {
+                                if let Operand::Local(ln) = op {
+                                    if let Some(items) = deferred_poison.get(ln) {
+                                        for (kind, goal, od, ol) in items {
+                                            obligations.push(Obligation {
+                                                label: obligation_label(
+                                                    &func.name,
+                                                    bname,
+                                                    &format!("{result}.{side}"),
+                                                    kind,
+                                                ),
+                                                kind: kind.clone(),
+                                                hypotheses: running_pc.clone(),
+                                                goal: Formula::implies(
+                                                    lane_cond.clone(),
+                                                    goal.clone(),
+                                                ),
+                                                dbg_id: *od,
+                                                source_line: *ol,
+                                            });
+                                        }
+                                    }
+                                }
+                            };
+                            flush_lane(t, cf.clone(), "t");
+                            flush_lane(f, Formula::negate(cf), "f");
+                        }
                     }
                     ssa.insert(result.clone(), lowered.val);
+                    match inst {
+                        Inst::BinOp { op, lhs, rhs, .. } => {
+                            let prov_side = match (lhs, rhs) {
+                                (Operand::Local(ln), r) if ptr_prov.contains_key(ln) => {
+                                    Some((ptr_prov[ln].clone(), r, false))
+                                }
+                                (l, Operand::Local(rn))
+                                    if matches!(op, BinOp::Add) && ptr_prov.contains_key(rn) =>
+                                {
+                                    Some((ptr_prov[rn].clone(), l, true))
+                                }
+                                _ => None,
+                            };
+                            if let Some((pv, other_op, _)) = prov_side {
+                                match op {
+                                    BinOp::Add => {
+                                        if let Ok(dt) = operand_to_term(other_op, 64, &ssa) {
+                                            ptr_prov.insert(result.clone(), pv.add_offset(&dt));
+                                        }
+                                    }
+                                    BinOp::Sub => {
+                                        if let Ok(dt) = operand_to_term(other_op, 64, &ssa) {
+                                            ptr_prov.insert(result.clone(), pv.sub_offset(&dt));
+                                        }
+                                    }
+                                    BinOp::And => {
+                                        if let Operand::ConstInt(m) = other_op {
+                                            if (*m as i64) < 0 && (*m as i64) >= -64 {
+                                                ptr_prov.insert(result.clone(), pv);
+                                            }
+                                        }
+                                    }
+                                    BinOp::Or => {
+                                        if let Operand::ConstInt(tag) = other_op {
+                                            if *tag >= 0 && *tag <= 63 {
+                                                ptr_prov.insert(result.clone(), pv);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Inst::Trunc { val, .. }
+                        | Inst::ZExt { val, .. }
+                        | Inst::SExt { val, .. }
+                        | Inst::Freeze { val, .. } => {
+                            if let Operand::Local(vn) = val {
+                                if let Some(pv) = ptr_prov.get(vn).cloned() {
+                                    ptr_prov.insert(result.clone(), pv);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     // Primitive 5: Propagate taint across SSA expressions.
                     let op_taint = |op: &Operand,
                                     st: &HashMap<String, (Term, probare_ir::TaintSource)>|
@@ -3756,16 +4790,53 @@ fn lower_body(
                 Inst::Fence { .. } => {}
                 Inst::PtrToInt { val, to, result } => {
                     let tw = int_width(to)?;
+                    let mut source_pv: Option<PtrVal> = None;
                     let addr64 = match val {
-                        Operand::ConstNull => Term::bv_lit(0, 64),
+                        Operand::ConstNull => {
+                            source_pv = Some(PtrVal::Base {
+                                obj: SENTINEL_NULL_OBJ,
+                                off: Term::bv_lit(0, 64),
+                            });
+                            Term::bv_lit(0, 64)
+                        }
+                        Operand::ConstPtrInt(v) => {
+                            source_pv = Some(PtrVal::Base {
+                                obj: SENTINEL_INT_OBJ,
+                                off: Term::bv_lit((*v as u64) as u128, 64),
+                            });
+                            Term::bv_lit((*v as u64) as u128, 64)
+                        }
                         Operand::Local(n) => match ssa.get(n) {
-                            Some(Val::Ptr(pv)) => ptrval_to_addr(pv),
+                            Some(Val::Ptr(pv)) => {
+                                source_pv = Some(pv.clone());
+                                ptrval_to_addr(pv)
+                            }
                             Some(Val::Bv(bt)) => bt.clone(),
                             _ => operand_to_term(val, 64, &ssa)?,
                         },
                         Operand::Global(g) => {
                             if let Some(&gid) = mem.global_objs.get(g) {
-                                make_addr(gid, &Term::bv_lit(0, 64))
+                                let pv = PtrVal::Base {
+                                    obj: gid,
+                                    off: Term::bv_lit(0, 64),
+                                };
+                                source_pv = Some(pv.clone());
+                                ptrval_to_addr(&pv)
+                            } else {
+                                return Err(LlvmError::Unsupported {
+                                    construct: format!("global reference @{g}"),
+                                    line: 0,
+                                });
+                            }
+                        }
+                        Operand::GlobalOffset(g, goff) => {
+                            if let Some(&gid) = mem.global_objs.get(g) {
+                                let pv = PtrVal::Base {
+                                    obj: gid,
+                                    off: Term::bv_lit((*goff as u64) as u128, 64),
+                                };
+                                source_pv = Some(pv.clone());
+                                ptrval_to_addr(&pv)
                             } else {
                                 return Err(LlvmError::Unsupported {
                                     construct: format!("global reference @{g}"),
@@ -3775,8 +4846,48 @@ fn lower_body(
                         }
                         _ => operand_to_term(val, 64, &ssa)?,
                     };
+                    if let Some(pv) = source_pv {
+                        ptr_prov.insert(result.clone(), pv);
+                    }
                     let out = coerce_bv_width(&addr64, 64, tw);
                     ssa.insert(result.clone(), Val::Bv(out));
+                }
+                Inst::IntToPtr { val, result, .. } => {
+                    let pv = match val {
+                        Operand::ConstNull | Operand::ConstInt(0) => PtrVal::Base {
+                            obj: SENTINEL_NULL_OBJ,
+                            off: Term::bv_lit(0, 64),
+                        },
+                        Operand::ConstInt(v) | Operand::ConstPtrInt(v) => PtrVal::Base {
+                            obj: SENTINEL_INT_OBJ,
+                            off: Term::bv_lit((*v as u64) as u128, 64),
+                        },
+                        Operand::Global(g) => operand_to_ptrval_or_sentinel(
+                            &Operand::Global(g.clone()),
+                            &ssa,
+                            &mem.global_objs,
+                        )?,
+                        Operand::GlobalOffset(g, o) => operand_to_ptrval_or_sentinel(
+                            &Operand::GlobalOffset(g.clone(), *o),
+                            &ssa,
+                            &mem.global_objs,
+                        )?,
+                        Operand::Local(n) => {
+                            if let Some(origin_pv) = ptr_prov.get(n) {
+                                origin_pv.clone()
+                            } else if let Some(Val::Ptr(pv)) = ssa.get(n) {
+                                pv.clone()
+                            } else {
+                                PtrVal::AliasedUnknown {
+                                    tag: format!("{}.{result}.inttoptr", func.name),
+                                }
+                            }
+                        }
+                        _ => PtrVal::AliasedUnknown {
+                            tag: format!("{}.{result}.inttoptr", func.name),
+                        },
+                    };
+                    ssa.insert(result.clone(), Val::Ptr(pv));
                 }
                 Inst::Freeze { ty, val, result } => {
                     let frozen = if *ty == Type::Ptr {
@@ -3889,12 +5000,37 @@ fn lower_body(
 
                     // Pointer load (`%p = load ptr, ptr %slot`) for `-O0` stack/struct pointer slots.
                     if *ty == Type::Ptr {
+                        if pval.is_aliased(&cur_mem.aliased_objs) {
+                            obligations.push(Obligation {
+                                label: obligation_label(
+                                    &func.name,
+                                    bname,
+                                    result,
+                                    "IndirectCallAliasUnknown",
+                                ),
+                                kind: "IndirectCallAliasUnknown".to_string(),
+                                hypotheses: running_pc.clone(),
+                                goal: Formula::False,
+                                dbg_id,
+                                source_line,
+                            });
+                            let lid = shared_load_counter;
+                            shared_load_counter += 1;
+                            ssa.insert(
+                                result.clone(),
+                                Val::Ptr(PtrVal::AliasedUnknown {
+                                    tag: format!("{}.{result}.aliased_ptr.{lid}", func.name),
+                                }),
+                            );
+                            continue;
+                        }
                         if let PtrVal::Base {
                             obj,
                             off: Term::BitVecLit(off_val, _),
                         } = &pval
                         {
-                            if let Some(meta) = mem.objects.get(obj) {
+                            let meta_opt = mem.objects.get(obj);
+                            if let Some(meta) = meta_opt {
                                 if mutant!("M118", false, true) {
                                     obligations.push(Obligation {
                                         label: obligation_label(&func.name, bname, result, "Oob"),
@@ -3914,6 +5050,17 @@ fn lower_body(
                                 cur_mem.ptr_slots.get(&(*obj, *off_val as u64)).cloned()
                             {
                                 ssa.insert(result.clone(), Val::Ptr(stored_pv));
+                                continue;
+                            }
+                            if meta_opt.is_some_and(|m| m.is_param || m.is_global) {
+                                let lid = shared_load_counter;
+                                shared_load_counter += 1;
+                                ssa.insert(
+                                    result.clone(),
+                                    Val::Ptr(PtrVal::AliasedUnknown {
+                                        tag: format!("{}.{result}.ext_ptr.{lid}", func.name),
+                                    }),
+                                );
                                 continue;
                             }
                         }
@@ -3980,10 +5127,13 @@ fn lower_body(
                         source_line: Option<u32>,
                         mem: &'a MemCtx,
                         tracked_objs: &'a HashSet<u64>,
+                        zero_init_objs: &'a HashSet<u64>,
                         cur_mem: &'a GlobalMemState,
                         shared_flags: &'a Term,
+                        cap_size: Option<u64>,
                     }
 
+                    #[allow(clippy::too_many_arguments)]
                     fn lower_load(
                         pval: &PtrVal,
                         ctx: &LoadLowerCtx<'_>,
@@ -3992,8 +5142,51 @@ fn lower_body(
                         shared_params: &mut Vec<ParamInfo>,
                         locked_reads: &mut HashMap<(u64, u64, u32), Term>,
                         obligations: &mut Vec<Obligation>,
+                        load_caps: &mut Vec<Formula>,
                     ) -> LlvmResult<Term> {
                         match pval {
+                            PtrVal::AliasedUnknown { .. } => {
+                                obligations.push(Obligation {
+                                    label: obligation_label(
+                                        ctx.func_name,
+                                        ctx.bname,
+                                        ctx.result,
+                                        "IndirectCallAliasUnknown",
+                                    ),
+                                    kind: "IndirectCallAliasUnknown".to_string(),
+                                    hypotheses: running_pc.to_vec(),
+                                    goal: Formula::False,
+                                    dbg_id: ctx.dbg_id,
+                                    source_line: ctx.source_line,
+                                });
+                                let sid = *shared_counter;
+                                *shared_counter += 1;
+                                Ok(Term::var(
+                                    format!("{}.{}.indirect_load.{sid}", ctx.func_name, ctx.result),
+                                    Sort::BitVec(ctx.w),
+                                ))
+                            }
+                            PtrVal::Base { obj, .. } if ctx.cur_mem.aliased_objs.contains(obj) => {
+                                obligations.push(Obligation {
+                                    label: obligation_label(
+                                        ctx.func_name,
+                                        ctx.bname,
+                                        ctx.result,
+                                        "IndirectCallAliasUnknown",
+                                    ),
+                                    kind: "IndirectCallAliasUnknown".to_string(),
+                                    hypotheses: running_pc.to_vec(),
+                                    goal: Formula::False,
+                                    dbg_id: ctx.dbg_id,
+                                    source_line: ctx.source_line,
+                                });
+                                let sid = *shared_counter;
+                                *shared_counter += 1;
+                                Ok(Term::var(
+                                    format!("{}.{}.indirect_load.{sid}", ctx.func_name, ctx.result),
+                                    Sort::BitVec(ctx.w),
+                                ))
+                            }
                             PtrVal::Base { obj, off } => {
                                 let meta = ctx.mem.objects.get(obj).ok_or_else(|| {
                                     LlvmError::Lowering {
@@ -4046,7 +5239,25 @@ fn lower_body(
                                     });
                                 let statically_shared = is_shared_term == Term::bv_lit(1, 1);
 
-                                if !meta.is_param && !meta.is_global && !statically_shared {
+                                let binit = ctx
+                                    .cur_mem
+                                    .bulk_init
+                                    .get(obj)
+                                    .cloned()
+                                    .unwrap_or(Formula::False);
+                                if !meta.is_param
+                                    && !meta.is_global
+                                    && !statically_shared
+                                    && !ctx.zero_init_objs.contains(obj)
+                                    && binit != Formula::True
+                                {
+                                    let raw_uninit =
+                                        uninit_goal(&ctx.cur_mem.written, *obj, off, ctx.bytes);
+                                    let goal = if binit == Formula::False {
+                                        raw_uninit
+                                    } else {
+                                        Formula::or(vec![binit, raw_uninit])
+                                    };
                                     let label = obligation_label(
                                         ctx.func_name,
                                         ctx.bname,
@@ -4058,12 +5269,7 @@ fn lower_body(
                                             label,
                                             kind: "Uninit".to_string(),
                                             hypotheses: running_pc.to_vec(),
-                                            goal: uninit_goal(
-                                                &ctx.cur_mem.written,
-                                                *obj,
-                                                off,
-                                                ctx.bytes,
-                                            ),
+                                            goal,
                                             dbg_id: ctx.dbg_id,
                                             source_line: ctx.source_line,
                                         });
@@ -4103,6 +5309,11 @@ fn lower_body(
                                             });
                                         }
                                         let fresh = Term::var(sym_name, Sort::BitVec(ctx.w));
+                                        if let Some(cf) =
+                                            cap_symbolic_size_formula(&fresh, ctx.w, ctx.cap_size)
+                                        {
+                                            load_caps.push(cf);
+                                        }
                                         locked_reads.insert(lkey, fresh.clone());
                                         return Ok(fresh);
                                     }
@@ -4123,6 +5334,11 @@ fn lower_body(
                                     });
                                 }
                                 let fresh_symbol = Term::var(sym_name, Sort::BitVec(ctx.w));
+                                if let Some(cf) =
+                                    cap_symbolic_size_formula(&fresh_symbol, ctx.w, ctx.cap_size)
+                                {
+                                    load_caps.push(cf);
+                                }
                                 if statically_shared {
                                     Ok(fresh_symbol)
                                 } else {
@@ -4148,6 +5364,7 @@ fn lower_body(
                                     shared_params,
                                     locked_reads,
                                     obligations,
+                                    load_caps,
                                 )?;
 
                                 let mut false_pc = running_pc.to_vec();
@@ -4160,6 +5377,7 @@ fn lower_body(
                                     shared_params,
                                     locked_reads,
                                     obligations,
+                                    load_caps,
                                 )?;
 
                                 Ok(Term::Ite(
@@ -4171,6 +5389,12 @@ fn lower_body(
                         }
                     }
 
+                    let cap_size = if size_ops.contains_key(result) || is_size_like_name(result) {
+                        assumptions.max_size
+                    } else {
+                        None
+                    };
+                    let mut load_caps = Vec::new();
                     let load_ctx = LoadLowerCtx {
                         func_name: &func.name,
                         bname,
@@ -4183,8 +5407,10 @@ fn lower_body(
                         source_line,
                         mem,
                         tracked_objs: &tracked_objs,
+                        zero_init_objs: &zero_init_objs,
                         cur_mem: &cur_mem,
                         shared_flags: &shared_map.shared_flags,
+                        cap_size,
                     };
                     let loaded_val = lower_load(
                         &pval,
@@ -4194,7 +5420,17 @@ fn lower_body(
                         &mut shared_load_params,
                         &mut locked_shared_reads,
                         &mut obligations,
+                        &mut load_caps,
                     )?;
+                    running_pc.extend(load_caps);
+                    if let Some(&(lo, hi)) = func.inst_ranges.get(&(bname.clone(), result.clone()))
+                    {
+                        if let Some(rf) =
+                            crate::assumptions::half_open_range_formula(&loaded_val, w, lo, hi)
+                        {
+                            running_pc.push(rf);
+                        }
+                    }
                     ssa.insert(result.clone(), Val::Bv(loaded_val));
                     if has_taint_sink {
                         if let PtrVal::Base { obj, off } = &pval {
@@ -4215,7 +5451,31 @@ fn lower_body(
 
                     // Pointer store (`store ptr %val, ptr %slot`) for `-O0` stack/struct pointer slots.
                     if *ty == Type::Ptr {
-                        let stored_pv = operand_to_ptrval(val, &ssa, &mem.global_objs)?;
+                        let stored_pv = operand_to_ptrval_or_sentinel(val, &ssa, &mem.global_objs)?;
+                        stored_pv.collect_objs(&mut escaped_objs);
+                        if pval.is_aliased(&cur_mem.aliased_objs) {
+                            obligations.push(Obligation {
+                                label: obligation_label(
+                                    &func.name,
+                                    bname,
+                                    "store",
+                                    "IndirectCallAliasUnknown",
+                                ),
+                                kind: "IndirectCallAliasUnknown".to_string(),
+                                hypotheses: running_pc.clone(),
+                                goal: Formula::False,
+                                dbg_id,
+                                source_line,
+                            });
+                            cur_mem.ptr_slots.clear();
+                            let sid = shared_load_counter;
+                            shared_load_counter += 1;
+                            cur_mem.mem = Term::var(
+                                format!("{}.aliased_store_mem.{sid}", func.name),
+                                Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+                            );
+                            continue;
+                        }
                         if let PtrVal::Base {
                             obj,
                             off: Term::BitVecLit(off_val, _),
@@ -4345,9 +5605,54 @@ fn lower_body(
                         path_cond: Formula,
                         running_pc: &[Formula],
                         cur_mem: &mut GlobalMemState,
+                        shared_counter: &mut u64,
                         obligations: &mut Vec<Obligation>,
                     ) -> LlvmResult<()> {
                         match pval {
+                            PtrVal::AliasedUnknown { .. } => {
+                                obligations.push(Obligation {
+                                    label: obligation_label(
+                                        ctx.func_name,
+                                        ctx.bname,
+                                        "store",
+                                        "IndirectCallAliasUnknown",
+                                    ),
+                                    kind: "IndirectCallAliasUnknown".to_string(),
+                                    hypotheses: running_pc.to_vec(),
+                                    goal: Formula::False,
+                                    dbg_id: ctx.dbg_id,
+                                    source_line: ctx.source_line,
+                                });
+                                let sid = *shared_counter;
+                                *shared_counter += 1;
+                                cur_mem.mem = Term::var(
+                                    format!("{}.aliased_store_mem.{sid}", ctx.func_name),
+                                    Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+                                );
+                                Ok(())
+                            }
+                            PtrVal::Base { obj, .. } if cur_mem.aliased_objs.contains(obj) => {
+                                obligations.push(Obligation {
+                                    label: obligation_label(
+                                        ctx.func_name,
+                                        ctx.bname,
+                                        "store",
+                                        "IndirectCallAliasUnknown",
+                                    ),
+                                    kind: "IndirectCallAliasUnknown".to_string(),
+                                    hypotheses: running_pc.to_vec(),
+                                    goal: Formula::False,
+                                    dbg_id: ctx.dbg_id,
+                                    source_line: ctx.source_line,
+                                });
+                                let sid = *shared_counter;
+                                *shared_counter += 1;
+                                cur_mem.mem = Term::var(
+                                    format!("{}.aliased_store_mem.{sid}", ctx.func_name),
+                                    Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+                                );
+                                Ok(())
+                            }
                             PtrVal::Base { obj, off } => {
                                 let meta = ctx.mem.objects.get(obj).ok_or_else(|| {
                                     LlvmError::Lowering {
@@ -4452,6 +5757,7 @@ fn lower_body(
                                     true_cond,
                                     &true_pc,
                                     cur_mem,
+                                    shared_counter,
                                     obligations,
                                 )?;
 
@@ -4469,6 +5775,7 @@ fn lower_body(
                                     false_cond,
                                     &false_pc,
                                     cur_mem,
+                                    shared_counter,
                                     obligations,
                                 )?;
                                 Ok(())
@@ -4493,6 +5800,7 @@ fn lower_body(
                         Formula::True,
                         &running_pc,
                         &mut cur_mem,
+                        &mut shared_load_counter,
                         &mut obligations,
                     )?;
                     if has_taint_sink {
@@ -4537,6 +5845,62 @@ fn lower_body(
                     let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, result);
 
                     match &pval {
+                        PtrVal::AliasedUnknown { .. } => {
+                            obligations.push(Obligation {
+                                label: obligation_label(
+                                    &func.name,
+                                    bname,
+                                    result,
+                                    "IndirectCallAliasUnknown",
+                                ),
+                                kind: "IndirectCallAliasUnknown".to_string(),
+                                hypotheses: running_pc.clone(),
+                                goal: Formula::False,
+                                dbg_id,
+                                source_line,
+                            });
+                            let sid = shared_load_counter;
+                            shared_load_counter += 1;
+                            cur_mem.mem = Term::var(
+                                format!("{}.aliased_rmw_mem.{sid}", func.name),
+                                Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+                            );
+                            ssa.insert(
+                                result.clone(),
+                                Val::Bv(Term::var(
+                                    format!("{}.{result}.aliased_rmw.{sid}", func.name),
+                                    Sort::BitVec(w),
+                                )),
+                            );
+                        }
+                        PtrVal::Base { obj, .. } if cur_mem.aliased_objs.contains(obj) => {
+                            obligations.push(Obligation {
+                                label: obligation_label(
+                                    &func.name,
+                                    bname,
+                                    result,
+                                    "IndirectCallAliasUnknown",
+                                ),
+                                kind: "IndirectCallAliasUnknown".to_string(),
+                                hypotheses: running_pc.clone(),
+                                goal: Formula::False,
+                                dbg_id,
+                                source_line,
+                            });
+                            let sid = shared_load_counter;
+                            shared_load_counter += 1;
+                            cur_mem.mem = Term::var(
+                                format!("{}.aliased_rmw_mem.{sid}", func.name),
+                                Sort::array(Sort::BitVec(64), Sort::BitVec(8)),
+                            );
+                            ssa.insert(
+                                result.clone(),
+                                Val::Bv(Term::var(
+                                    format!("{}.{result}.aliased_rmw.{sid}", func.name),
+                                    Sort::BitVec(w),
+                                )),
+                            );
+                        }
                         PtrVal::Base { obj, off } => {
                             let meta = mem.objects.get(obj).ok_or_else(|| LlvmError::Lowering {
                                 msg: format!("atomicrmw on unknown object {obj}"),
@@ -4660,16 +6024,32 @@ fn lower_body(
                     let (dbg_id, source_line) = lookup_inst_dbg(func, module, bname, result);
                     // M120 drops the in-bounds gep obligation.
                     if mutant!("M120", false, *inbounds) {
-                        for g in oobs {
-                            let label = obligation_label(&func.name, bname, result, "OobGep");
+                        if base_pval.is_aliased(&cur_mem.aliased_objs) {
                             obligations.push(Obligation {
-                                label,
-                                kind: "OobGep".to_string(),
+                                label: obligation_label(
+                                    &func.name,
+                                    bname,
+                                    result,
+                                    "IndirectCallAliasUnknown",
+                                ),
+                                kind: "IndirectCallAliasUnknown".to_string(),
                                 hypotheses: running_pc.clone(),
-                                goal: g,
+                                goal: Formula::False,
                                 dbg_id,
                                 source_line,
                             });
+                        } else {
+                            for g in oobs {
+                                let label = obligation_label(&func.name, bname, result, "OobGep");
+                                obligations.push(Obligation {
+                                    label,
+                                    kind: "OobGep".to_string(),
+                                    hypotheses: running_pc.clone(),
+                                    goal: g,
+                                    dbg_id,
+                                    source_line,
+                                });
+                            }
                         }
                     }
                     ssa.insert(result.clone(), Val::Ptr(new_pval));
@@ -4711,8 +6091,27 @@ pub(crate) fn extract_function_return_term(
         format!("{}.summary.written.0", func.name),
         Sort::array(bv64, Sort::BitVec(1)),
     );
-    let (_obs, ret_opt) = lower_body(func, module, &mut stack, &mut mem, Some(summaries)).ok()?;
+    let (_obs, ret_opt) = lower_body(
+        func,
+        module,
+        &mut stack,
+        &mut mem,
+        Some(summaries),
+        &func.assumptions,
+    )
+    .ok()?;
     ret_opt
+}
+
+/// Lowers a single function using precomputed inter-procedural [`crate::summary::FunctionSummary`]
+/// contracts and merged verification [`FunctionAssumptions`].
+pub fn lower_function_with_config(
+    func: &Function,
+    module: &Module,
+    summaries: &HashMap<String, crate::summary::FunctionSummary>,
+    assumptions: &FunctionAssumptions,
+) -> LlvmResult<LoweredFunction> {
+    lower_function_inner(func, module, Some(summaries), assumptions)
 }
 
 /// Lowers a single function using precomputed inter-procedural [`crate::summary::FunctionSummary`]
@@ -4722,23 +6121,31 @@ pub fn lower_function_with_summaries(
     module: &Module,
     summaries: &HashMap<String, crate::summary::FunctionSummary>,
 ) -> LlvmResult<LoweredFunction> {
-    lower_function_inner(func, module, Some(summaries))
+    lower_function_inner(func, module, Some(summaries), &func.assumptions)
 }
 
 /// Lowers a single function (inlining its same-file callees and emitting context-bounded
 /// concurrency `DataRace` obligations when threads are spawned or declared).
 pub fn lower_function(func: &Function, module: &Module) -> LlvmResult<LoweredFunction> {
-    lower_function_inner(func, module, None)
+    lower_function_inner(func, module, None, &func.assumptions)
 }
 
 fn lower_function_inner(
     func: &Function,
     module: &Module,
     summaries_opt: Option<&HashMap<String, crate::summary::FunctionSummary>>,
+    assumptions: &FunctionAssumptions,
 ) -> LlvmResult<LoweredFunction> {
     let mut stack = Vec::new();
     let mut mem = MemCtx::default();
-    let (mut obligations, _ret) = lower_body(func, module, &mut stack, &mut mem, summaries_opt)?;
+    let (mut obligations, _ret) = lower_body(
+        func,
+        module,
+        &mut stack,
+        &mut mem,
+        summaries_opt,
+        assumptions,
+    )?;
     let (_thread_infos, race_obs) = crate::concurrency::generate_concurrency_obligations(
         func,
         module,
@@ -4779,6 +6186,7 @@ fn lower_function_inner(
         name: func.name.clone(),
         params,
         obligations,
+        unmodeled_reasons: Vec::new(),
     })
 }
 

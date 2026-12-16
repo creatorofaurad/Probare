@@ -54,108 +54,123 @@ pub struct DebugInfoTable {
     pub locations: HashMap<u64, SourceLocation>,
     /// DWARF C struct definitions ordered by `(line, name)`.
     pub dwarf_structs: Vec<DwarfStructInfo>,
+    /// Maps `(function_name, 1_based_arg_index)` -> DWARF pointee byte size for pointer parameters.
+    pub param_ptr_sizes: HashMap<(String, u32), u64>,
 }
 
 impl DebugInfoTable {
-    /// Parses DILocation and DIFile nodes from raw LLVM IR text.
+    /// Parses DILocation, DIFile, and DWARF struct nodes in a single pass over raw LLVM IR text.
     /// SPEC: T11.R001, T11.R003, T11.R008
     pub fn parse(llvm_ir: &str) -> Self {
+        let mut meta: HashMap<u64, &str> = HashMap::new();
         let mut files: HashMap<u64, String> = HashMap::new();
-        let mut subprograms: HashMap<u64, String> = HashMap::new();
+        let mut struct_names_by_node: HashMap<u64, String> = HashMap::new();
+        let mut subprogram_names: HashMap<u64, String> = HashMap::new();
+        let mut scope_ids: Vec<u64> = Vec::new();
+        let mut location_ids: Vec<u64> = Vec::new();
+        let mut local_var_ids: Vec<u64> = Vec::new();
 
-        // Pass 1: Parse DIFile and DISubprogram nodes
+        // Single pass over the module text: ignore non-metadata IR lines in O(1).
         for line in llvm_ir.lines() {
-            let line = line.trim();
-            if !line.starts_with('!') {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix('!') else {
                 continue;
-            }
-            if let Some(rest) = line.strip_prefix('!') {
-                if let Some(eq_pos) = rest.find('=') {
-                    let id_str = rest[..eq_pos].trim();
-                    let val_str = rest[eq_pos + 1..].trim();
-                    if let Ok(id) = id_str.parse::<u64>() {
-                        if val_str.contains("!DIFile(") {
-                            if let Some(filename) = extract_field(val_str, "filename:") {
-                                files.insert(id, filename);
-                            }
-                        } else if val_str.contains("!DISubprogram(") {
-                            if let Some(file_id_str) = extract_field_ref(val_str, "file:") {
-                                if let Ok(fid) = file_id_str.parse::<u64>() {
-                                    if let Some(fname) = files.get(&fid) {
-                                        subprograms.insert(id, fname.clone());
-                                    }
-                                }
-                            }
-                        } else if val_str.contains("!DILexicalBlock(")
-                            || val_str.contains("!DILexicalBlockFile(")
-                        {
-                            if let Some(file_id_str) = extract_field_ref(val_str, "file:") {
-                                if let Ok(fid) = file_id_str.parse::<u64>() {
-                                    if let Some(fname) = files.get(&fid) {
-                                        subprograms.insert(id, fname.clone());
-                                    }
-                                }
-                            } else if let Some(scope_id_str) = extract_field_ref(val_str, "scope:")
-                            {
-                                if let Ok(sid) = scope_id_str.parse::<u64>() {
-                                    if let Some(fname) = subprograms.get(&sid) {
-                                        subprograms.insert(id, fname.clone());
-                                    }
-                                }
-                            }
+            };
+            let Some(eq_pos) = rest.find('=') else {
+                continue;
+            };
+            let id_str = rest[..eq_pos].trim();
+            let val_str = rest[eq_pos + 1..].trim();
+            let Ok(id) = id_str.parse::<u64>() else {
+                continue;
+            };
+            meta.insert(id, val_str);
+            if val_str.contains("!DIFile(") {
+                if let Some(filename) = extract_field(val_str, "filename:") {
+                    files.insert(id, filename);
+                }
+            } else if val_str.contains("!DILocation(") {
+                location_ids.push(id);
+            } else if val_str.contains("!DILocalVariable(") && val_str.contains("arg:") {
+                local_var_ids.push(id);
+            } else if val_str.contains("!DISubprogram(")
+                || val_str.contains("!DILexicalBlock(")
+                || val_str.contains("!DILexicalBlockFile(")
+            {
+                if val_str.contains("!DISubprogram(") {
+                    if let Some(fn_name) = extract_field(val_str, "linkageName:")
+                        .or_else(|| extract_field(val_str, "name:"))
+                    {
+                        if !fn_name.is_empty() {
+                            subprogram_names.insert(id, fn_name);
                         }
+                    }
+                }
+                scope_ids.push(id);
+            } else if val_str.contains("!DICompositeType(")
+                && val_str.contains("DW_TAG_structure_type")
+            {
+                if let Some(sname) = extract_field(val_str, "name:") {
+                    if !sname.is_empty() {
+                        struct_names_by_node.insert(id, sname);
                     }
                 }
             }
         }
 
-        // Pass 2: Parse DILocation nodes
-        let mut locations = HashMap::new();
-        for line in llvm_ir.lines() {
-            let line = line.trim();
-            if !line.starts_with('!') {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix('!') {
-                if let Some(eq_pos) = rest.find('=') {
-                    let id_str = rest[..eq_pos].trim();
-                    let val_str = rest[eq_pos + 1..].trim();
-                    if let Ok(id) = id_str.parse::<u64>() {
-                        if val_str.contains("!DILocation(") {
-                            let line_num = extract_int_field(val_str, "line:").unwrap_or(0);
-                            let col_num = extract_int_field(val_str, "column:").unwrap_or(0);
-                            let mut file_name = "unknown".to_string();
-
-                            // Scope can be a DISubprogram or another lexical block
-                            if let Some(scope_id_str) = extract_field_ref(val_str, "scope:") {
-                                if let Ok(sid) = scope_id_str.parse::<u64>() {
-                                    if let Some(fname) = subprograms.get(&sid) {
-                                        file_name = fname.clone();
-                                    } else if let Some(fname) = files.get(&sid) {
-                                        file_name = fname.clone();
-                                    }
-                                }
-                            }
-
-                            locations.insert(
-                                id,
-                                SourceLocation {
-                                    file: file_name,
-                                    line: line_num,
-                                    col: col_num,
-                                },
-                            );
-                        }
-                    }
-                }
+        let mut subprograms: HashMap<u64, String> = HashMap::with_capacity(scope_ids.len());
+        for &sid in &scope_ids {
+            if let Some(fname) = resolve_scope_file(sid, &meta, &files, &subprograms) {
+                subprograms.insert(sid, fname);
             }
         }
 
-        let dwarf_structs = parse_dwarf_structs(llvm_ir);
+        let mut locations = HashMap::with_capacity(location_ids.len());
+        for id in location_ids {
+            let Some(&val_str) = meta.get(&id) else {
+                continue;
+            };
+            let line_num = extract_int_field(val_str, "line:").unwrap_or(0);
+            let col_num = extract_int_field(val_str, "column:").unwrap_or(0);
+            let mut file_name = "unknown".to_string();
+
+            if let Some(scope_id_str) = extract_field_ref(val_str, "scope:") {
+                if let Ok(sid) = scope_id_str.parse::<u64>() {
+                    if let Some(fname) = subprograms
+                        .get(&sid)
+                        .or_else(|| files.get(&sid))
+                        .cloned()
+                        .or_else(|| resolve_scope_file(sid, &meta, &files, &subprograms))
+                    {
+                        file_name = fname;
+                    }
+                }
+            }
+
+            locations.insert(
+                id,
+                SourceLocation {
+                    file: file_name,
+                    line: line_num,
+                    col: col_num,
+                },
+            );
+        }
+
+        let param_ptr_sizes = extract_param_ptr_sizes(&meta, &subprogram_names, &local_var_ids);
+        let dwarf_structs = parse_dwarf_structs_from_meta(&meta, &struct_names_by_node);
         Self {
             locations,
             dwarf_structs,
+            param_ptr_sizes,
         }
+    }
+
+    /// Returns the DWARF pointee byte size for `(func_name, 1_based_arg_index)` if known.
+    pub fn get_param_ptr_size(&self, fn_name: &str, arg_1_based: u32) -> Option<u64> {
+        self.param_ptr_sizes
+            .get(&(fn_name.to_string(), arg_1_based))
+            .copied()
     }
 
     /// Looks up source location by metadata index.
@@ -291,32 +306,108 @@ fn extract_u64_field(s: &str, field: &str) -> Option<u64> {
     None
 }
 
-fn parse_dwarf_structs(llvm_ir: &str) -> Vec<DwarfStructInfo> {
-    let mut meta: HashMap<u64, &str> = HashMap::new();
-    let mut struct_names_by_node: HashMap<u64, String> = HashMap::new();
+fn resolve_dwarf_type_bytes(mut tid: u64, meta: &HashMap<u64, &str>) -> Option<u64> {
+    for _ in 0..8 {
+        let v = meta.get(&tid)?;
+        if let Some(bits) = extract_u64_field(v, "size:") {
+            let bytes = bits / 8;
+            if bytes > 0 {
+                return Some(bytes);
+            }
+        }
+        if v.contains("!DIDerivedType(") {
+            tid = extract_field_ref(v, "baseType:")?.parse::<u64>().ok()?;
+        } else {
+            return None;
+        }
+    }
+    None
+}
 
-    for raw in llvm_ir.lines() {
-        let trimmed = raw.trim();
-        let Some(rest) = trimmed.strip_prefix('!') else {
+fn extract_param_ptr_sizes(
+    meta: &HashMap<u64, &str>,
+    subprogram_names: &HashMap<u64, String>,
+    local_var_ids: &[u64],
+) -> HashMap<(String, u32), u64> {
+    let mut out = HashMap::new();
+    for &id in local_var_ids {
+        let Some(&val_str) = meta.get(&id) else {
             continue;
         };
-        let Some(eq_pos) = rest.find('=') else {
+        let Some(arg_idx) = extract_int_field(val_str, "arg:").filter(|&a| a >= 1) else {
             continue;
         };
-        let id_str = rest[..eq_pos].trim();
-        let val_str = rest[eq_pos + 1..].trim();
-        if let Ok(id) = id_str.parse::<u64>() {
-            meta.insert(id, val_str);
-            if val_str.contains("!DICompositeType(") && val_str.contains("DW_TAG_structure_type") {
-                if let Some(sname) = extract_field(val_str, "name:") {
-                    if !sname.is_empty() {
-                        struct_names_by_node.insert(id, sname);
-                    }
-                }
+        let Some(scope_id) =
+            extract_field_ref(val_str, "scope:").and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(fn_name) = subprogram_names.get(&scope_id) else {
+            continue;
+        };
+        let Some(ty_id) = extract_field_ref(val_str, "type:").and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(&ty_str) = meta.get(&ty_id) else {
+            continue;
+        };
+        // Follow pointer/typedef/const wrapper chains to pointee byte size.
+        let mut ptr_id = Some(ty_id);
+        let mut pointee_id = None;
+        for _ in 0..8 {
+            let Some(cid) = ptr_id else { break };
+            let Some(&cv) = meta.get(&cid) else { break };
+            if cv.contains("DW_TAG_pointer_type") {
+                pointee_id = extract_field_ref(cv, "baseType:").and_then(|s| s.parse::<u64>().ok());
+                break;
+            } else if cv.contains("DW_TAG_typedef")
+                || cv.contains("DW_TAG_const_type")
+                || cv.contains("DW_TAG_volatile_type")
+                || cv.contains("DW_TAG_restrict_type")
+            {
+                ptr_id = extract_field_ref(cv, "baseType:").and_then(|s| s.parse::<u64>().ok());
+            } else {
+                break;
+            }
+        }
+        let _ = ty_str;
+        if let Some(pid) = pointee_id {
+            if let Some(bytes) = resolve_dwarf_type_bytes(pid, meta) {
+                out.entry((fn_name.clone(), arg_idx))
+                    .and_modify(|cur: &mut u64| *cur = (*cur).max(bytes))
+                    .or_insert(bytes);
             }
         }
     }
+    out
+}
 
+fn resolve_scope_file(
+    mut sid: u64,
+    meta: &HashMap<u64, &str>,
+    files: &HashMap<u64, String>,
+    cached: &HashMap<u64, String>,
+) -> Option<String> {
+    for _ in 0..8 {
+        if let Some(fname) = cached.get(&sid).or_else(|| files.get(&sid)) {
+            return Some(fname.clone());
+        }
+        let val_str = meta.get(&sid)?;
+        if let Some(fid) = extract_field_ref(val_str, "file:").and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(fname) = files.get(&fid) {
+                return Some(fname.clone());
+            }
+        }
+        sid = extract_field_ref(val_str, "scope:")?.parse::<u64>().ok()?;
+    }
+    None
+}
+
+fn parse_dwarf_structs_from_meta(
+    meta: &HashMap<u64, &str>,
+    struct_names_by_node: &HashMap<u64, String>,
+) -> Vec<DwarfStructInfo> {
     let resolve_struct_base = |mut tid: u64| -> Option<String> {
         for _ in 0..8 {
             if let Some(sn) = struct_names_by_node.get(&tid) {
@@ -334,7 +425,7 @@ fn parse_dwarf_structs(llvm_ir: &str) -> Vec<DwarfStructInfo> {
     };
 
     let mut out: Vec<DwarfStructInfo> = Vec::new();
-    for (&_id, &val_str) in &meta {
+    for (&_id, &val_str) in meta {
         if !val_str.contains("!DICompositeType(") || !val_str.contains("DW_TAG_structure_type") {
             continue;
         }

@@ -113,8 +113,12 @@ pub enum Operand {
     ConstBool(bool),
     /// `null`.
     ConstNull,
+    /// `inttoptr (i64 <val> to ptr)` constant / sentinel pointer (e.g. `ERR_PTR`, tagged `1`).
+    ConstPtrInt(i128),
     /// `@name` global variable or function symbol reference.
     Global(String),
+    /// Constant GEP off `@name`: `getelementptr(..., ptr @name, i64 offset)`.
+    GlobalOffset(String, i64),
     /// Floating-point literal (kept verbatim; the type is unsupported).
     ConstFloat(String),
     /// `label %block` reference (phi incoming edge / br target).
@@ -376,6 +380,20 @@ pub enum Inst {
         /// SSA result name, if the call has one.
         result: Option<String>,
     },
+    /// `%r = call <ret> %<callee>(<args>)` (indirect function-pointer call).
+    /// Soundly over-approximated during lowering: may read/write any memory,
+    /// returns an unconstrained symbolic value of `ret_ty`, and marks potentially
+    /// aliased pointers so downstream pointer checks become `UNKNOWN`.
+    IndirectCall {
+        /// Return type.
+        ret_ty: Type,
+        /// Callee SSA operand (function-pointer register).
+        callee: Operand,
+        /// Arguments `(value, type)`.
+        args: Vec<(Operand, Type)>,
+        /// SSA result name, if the call has one.
+        result: Option<String>,
+    },
     /// `llvm.assume(<cond>)`.
     Assume {
         /// Assumed condition.
@@ -484,6 +502,17 @@ pub enum Inst {
         /// SSA result name.
         result: String,
     },
+    /// `%r = inttoptr <from> <val> to <to>`.
+    IntToPtr {
+        /// Integer operand.
+        val: Operand,
+        /// Source integer type.
+        from: Type,
+        /// Target pointer type.
+        to: Type,
+        /// SSA result name.
+        result: String,
+    },
     /// `%r = freeze <ty> <val>`.
     Freeze {
         /// Operand/result type.
@@ -530,9 +559,10 @@ impl Inst {
             | Inst::GetElementPtr { result, .. }
             | Inst::AtomicRmw { result, .. }
             | Inst::PtrToInt { result, .. }
+            | Inst::IntToPtr { result, .. }
             | Inst::Freeze { result, .. }
             | Inst::ExtractValue { result, .. } => Some(result),
-            Inst::Call { result, .. } => result.as_deref(),
+            Inst::Call { result, .. } | Inst::IndirectCall { result, .. } => result.as_deref(),
             Inst::Assume { .. }
             | Inst::Ret { .. }
             | Inst::BrCond { .. }
@@ -565,8 +595,10 @@ impl Inst {
                 index,
                 ..
             } => fields.get(*index),
-            Inst::Alloca { .. } | Inst::GetElementPtr { .. } => Some(&Type::Ptr),
-            Inst::Call { ret_ty, .. } => Some(ret_ty),
+            Inst::Alloca { .. } | Inst::GetElementPtr { .. } | Inst::IntToPtr { .. } => {
+                Some(&Type::Ptr)
+            }
+            Inst::Call { ret_ty, .. } | Inst::IndirectCall { ret_ty, .. } => Some(ret_ty),
             _ => None,
         }
     }
@@ -618,6 +650,10 @@ pub struct Function {
     pub concurrent_peers: Vec<String>,
     /// Mapping from `(block_name, inst_dbg_key)` to LLVM `!dbg !N` metadata ID.
     pub inst_dbg: std::collections::BTreeMap<(String, String), u64>,
+    /// Optional `!range` half-open intervals `(lo, hi)` attached to result-producing instructions.
+    pub inst_ranges: std::collections::BTreeMap<(String, String), (i128, i128)>,
+    /// Parameter assumptions attached via `!assume` / `!probare.assume` / ABI attrs.
+    pub assumptions: crate::assumptions::FunctionAssumptions,
 }
 
 /// A parsed LLVM IR module.
@@ -630,6 +666,8 @@ pub struct Module {
     pub structs: Vec<(String, StructLayout)>,
     /// Module-level global variables `(name_without_at, value_type)` for shared-state verification.
     pub globals: Vec<(String, Type)>,
+    /// Little-endian constant initializer byte snapshots for `constant` globals (<= 256 bytes).
+    pub const_globals: std::collections::BTreeMap<String, Vec<u8>>,
     /// Parsed `!dbg` / `!DILocation` metadata table for source-line reporting.
     pub debug_info: crate::debuginfo::DebugInfoTable,
 }

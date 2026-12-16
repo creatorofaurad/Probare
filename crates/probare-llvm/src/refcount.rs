@@ -60,20 +60,36 @@ pub enum RefcountCallKind {
     DecVoid,
 }
 
-/// Strips leading `_` or wrapper suffixes to match canonical kernel/libc symbol names.
+/// Strips leading `_` or wrapper suffixes (`_noprof`, `_node`) to match canonical kernel/libc symbol names.
 fn canonical_callee(callee: &str) -> &str {
-    callee.trim_start_matches('_')
+    let mut s = callee.trim_start_matches('_');
+    loop {
+        let mut changed = false;
+        for suf in ["_noprof", "_node"] {
+            if let Some(trimmed) = s.strip_suffix(suf) {
+                s = trimmed.trim_start_matches('_');
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
 }
 
 /// Classifies a call target as a heap/slab allocation primitive, if recognized.
 pub fn classify_alloc_call(callee: &str) -> Option<AllocSpec> {
     match canonical_callee(callee) {
-        "malloc" | "kmalloc" | "k_malloc" | "CxPlatAlloc" | "probare_alloc" => Some(AllocSpec {
+        "malloc" | "kmalloc" | "k_malloc" | "kvmalloc" | "vmalloc" | "CxPlatAlloc"
+        | "probare_alloc" => Some(AllocSpec {
             size_arg: Some(0),
             count_arg: None,
             zero_init: false,
         }),
         "kzalloc"
+        | "kvzalloc"
+        | "vzalloc"
         | "probare_zalloc"
         | "dma_alloc_coherent"
         | "dma_alloc_coherent_u32"
@@ -83,10 +99,21 @@ pub fn classify_alloc_call(callee: &str) -> Option<AllocSpec> {
             count_arg: None,
             zero_init: true,
         }),
-        "calloc" | "kcalloc" => Some(AllocSpec {
+        "kmalloc_array" | "kvmalloc_array" => Some(AllocSpec {
+            size_arg: Some(1),
+            count_arg: Some(0),
+            zero_init: false,
+        }),
+        "calloc" | "kcalloc" | "kvcalloc" => Some(AllocSpec {
             size_arg: Some(1),
             count_arg: Some(0),
             zero_init: true,
+        }),
+        "kmemdup" | "memdup_user" | "memdup_user_nul" | "vmemdup_user" | "sock_kmalloc"
+        | "krealloc" => Some(AllocSpec {
+            size_arg: Some(1),
+            count_arg: None,
+            zero_init: false,
         }),
         "kmem_cache_alloc" => Some(AllocSpec {
             size_arg: None,
@@ -110,8 +137,8 @@ pub fn classify_alloc_call(callee: &str) -> Option<AllocSpec> {
 /// Extracts the target pointer operand freed by a deallocation call, if recognized.
 pub fn classify_free_call<'a>(callee: &str, args: &'a [(Operand, Type)]) -> Option<&'a Operand> {
     match canonical_callee(callee) {
-        "free" | "kfree" | "k_free" | "vfree" | "kvfree" | "ch_free" | "CxPlatFree"
-        | "probare_free" => args.first().map(|(op, _)| op),
+        "free" | "kfree" | "k_free" | "vfree" | "kvfree" | "kfree_sensitive" | "ch_free"
+        | "CxPlatFree" | "probare_free" => args.first().map(|(op, _)| op),
         "kmem_cache_free" | "zfree" => {
             if args.len() >= 2 && args[1].1 == Type::Ptr {
                 Some(&args[1].0)

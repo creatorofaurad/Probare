@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use probare_core::mutant;
 use probare_ir::{Formula, Sort, Term};
 
+use crate::assumptions::{FunctionAssumptions, ParamAssumption};
 use crate::ir::{BinOp, Function, ICmpPred, Inst, Module, Operand, Type};
 
 /// Basic-block count threshold separating exact symbolic summaries (`< 50`)
@@ -40,6 +41,8 @@ pub struct FunctionSummary {
     pub is_exact: bool,
     /// `true` when this function participates in a recursive call-graph cycle (`external_call_havoc`).
     pub is_recursive: bool,
+    /// `true` when this function (or a transitive callee) executes an indirect function-pointer call.
+    pub has_indirect_call: bool,
 }
 
 fn direct_callees_in_module(func: &Function, defined: &HashSet<String>) -> Vec<String> {
@@ -93,11 +96,24 @@ fn collect_direct_modified_globals(
                     }
                     _ => {}
                 },
+                Inst::IndirectCall { .. } => {
+                    for g in module_globals {
+                        written.insert(g.clone());
+                    }
+                }
                 _ => {}
             }
         }
     }
     written
+}
+
+fn func_has_direct_indirect_call(func: &Function) -> bool {
+    func.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, Inst::IndirectCall { .. }))
+    })
 }
 
 /// Linear-time approximate summary extractor for large functions (`>= 50` blocks).
@@ -189,6 +205,7 @@ fn extract_large_approx_summary(
         return_rel,
         is_exact: is_exact_flag,
         is_recursive: false,
+        has_indirect_call: false,
     }
 }
 
@@ -410,6 +427,7 @@ pub fn compute_summaries(module: &Module) -> HashMap<String, FunctionSummary> {
                     return_rel: None,
                     is_exact: false,
                     is_recursive: true,
+                    has_indirect_call: func_has_direct_indirect_call(f),
                 },
             );
         }
@@ -421,9 +439,13 @@ pub fn compute_summaries(module: &Module) -> HashMap<String, FunctionSummary> {
             continue;
         };
         let mut mod_set = collect_direct_modified_globals(func, &module_globals);
+        let mut has_indirect = func_has_direct_indirect_call(func);
         if let Some(cs) = callees_of.get(fname) {
             for c in cs {
                 if let Some(csum) = summaries.get(c) {
+                    if csum.has_indirect_call {
+                        has_indirect = true;
+                    }
                     for g in &csum.modifies {
                         mod_set.insert(g.clone());
                     }
@@ -431,6 +453,24 @@ pub fn compute_summaries(module: &Module) -> HashMap<String, FunctionSummary> {
             }
         }
         let modifies: Vec<String> = mod_set.into_iter().collect();
+
+        if has_indirect {
+            summaries.insert(
+                fname.clone(),
+                FunctionSummary {
+                    func_name: fname.clone(),
+                    params: func.params.clone(),
+                    requires: extract_entry_requires_linear(func),
+                    modifies,
+                    ensures: Vec::new(),
+                    return_rel: None,
+                    is_exact: false,
+                    is_recursive: false,
+                    has_indirect_call: true,
+                },
+            );
+            continue;
+        }
 
         let is_small = func.blocks.len() < SUMMARY_BLOCK_THRESHOLD
             && crate::verify::count_cfg_merge_blocks(func) < 4;
@@ -440,6 +480,7 @@ pub fn compute_summaries(module: &Module) -> HashMap<String, FunctionSummary> {
             is_small
         };
 
+        // Second pass check
         if !is_small {
             let approx = extract_large_approx_summary(func, modifies, is_exact_flag);
             summaries.insert(fname.clone(), approx);
@@ -468,6 +509,7 @@ pub fn compute_summaries(module: &Module) -> HashMap<String, FunctionSummary> {
                 return_rel,
                 is_exact: is_exact_flag,
                 is_recursive: false,
+                has_indirect_call: false,
             },
         );
     }
@@ -487,4 +529,294 @@ pub fn compute_summaries(module: &Module) -> HashMap<String, FunctionSummary> {
     }
 
     summaries
+}
+
+/// Computes sound caller-aware upper/lower parameter bounds across all in-module call sites.
+///
+/// Only tightens parameter `(min, max)` when every in-module call site targeting `callee`
+/// guarantees a bound (via constants, bitmasks `& C`, `umin`, `llvm.assume`, or guarding
+/// branches along the caller path to the call).
+pub fn compute_caller_bounds(module: &Module) -> BTreeMap<String, FunctionAssumptions> {
+    let func_map: HashMap<&str, &Function> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    // Map callee -> Vec<SiteBoundRecord> per call site arg bounds.
+    type SiteBoundRecord = Vec<(Option<i128>, Option<i128>)>;
+    type BlockGuardMap = HashMap<String, Vec<(String, Option<i128>, Option<i128>)>>;
+    let mut site_records: HashMap<String, Vec<SiteBoundRecord>> = HashMap::new();
+
+    for caller in &module.functions {
+        let mut pred_counts: HashMap<&str, usize> = HashMap::new();
+        for blk in &caller.blocks {
+            if let Some(term) = blk.insts.last() {
+                match term {
+                    Inst::BrUncond { dest } => *pred_counts.entry(dest.as_str()).or_insert(0) += 1,
+                    Inst::BrCond {
+                        true_label,
+                        false_label,
+                        ..
+                    } => {
+                        *pred_counts.entry(true_label.as_str()).or_insert(0) += 1;
+                        if false_label != true_label {
+                            *pred_counts.entry(false_label.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Track intra-block constant/mask/dominator-guard bounds per local.
+        let mut base_bounds: HashMap<String, (Option<i128>, Option<i128>)> = HashMap::new();
+        let mut cmp_defs: HashMap<String, (ICmpPred, String, i128)> = HashMap::new();
+        let mut block_guard: BlockGuardMap = HashMap::new();
+
+        for blk in &caller.blocks {
+            let mut local_bounds = base_bounds.clone();
+            if pred_counts.get(blk.name.as_str()).copied().unwrap_or(0) == 1 {
+                if let Some(guards) = block_guard.get(&blk.name) {
+                    for (var, lo, hi) in guards {
+                        let e = local_bounds.entry(var.clone()).or_insert((None, None));
+                        if let Some(l) = lo {
+                            e.0 = Some(e.0.map_or(*l, |c| c.max(*l)));
+                        }
+                        if let Some(h) = hi {
+                            e.1 = Some(e.1.map_or(*h, |c| c.min(*h)));
+                        }
+                    }
+                }
+            }
+
+            let op_range = |op: &Operand,
+                            bmap: &HashMap<String, (Option<i128>, Option<i128>)>|
+             -> (Option<i128>, Option<i128>) {
+                match op {
+                    Operand::ConstInt(k) => (Some(*k), Some(*k)),
+                    Operand::ConstBool(b) => {
+                        let v = i128::from(*b);
+                        (Some(v), Some(v))
+                    }
+                    Operand::ConstNull => (Some(0), Some(0)),
+                    Operand::Local(n) => bmap.get(n).copied().unwrap_or((None, None)),
+                    _ => (None, None),
+                }
+            };
+
+            for inst in &blk.insts {
+                match inst {
+                    Inst::BinOp {
+                        op: BinOp::And,
+                        lhs,
+                        rhs,
+                        result,
+                        ..
+                    } => {
+                        let mask = match (lhs, rhs) {
+                            (_, Operand::ConstInt(m)) | (Operand::ConstInt(m), _) if *m >= 0 => {
+                                Some(*m)
+                            }
+                            _ => None,
+                        };
+                        if let Some(m) = mask {
+                            local_bounds.insert(result.clone(), (Some(0), Some(m)));
+                            base_bounds.insert(result.clone(), (Some(0), Some(m)));
+                        }
+                    }
+                    Inst::ZExt { val, result, .. } | Inst::Freeze { val, result, .. } => {
+                        let r = op_range(val, &local_bounds);
+                        if r != (None, None) {
+                            local_bounds.insert(result.clone(), r);
+                            base_bounds.insert(result.clone(), r);
+                        }
+                    }
+                    Inst::MinMax {
+                        pred,
+                        lhs,
+                        rhs,
+                        result,
+                        ..
+                    } => {
+                        if matches!(pred, ICmpPred::Ult | ICmpPred::Ule) {
+                            let (l_min, l_max) = op_range(lhs, &local_bounds);
+                            let (r_min, r_max) = op_range(rhs, &local_bounds);
+                            let lo = match (l_min, r_min) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                _ => Some(0),
+                            };
+                            let hi = match (l_max, r_max) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                _ => None,
+                            };
+                            local_bounds.insert(result.clone(), (lo, hi));
+                            base_bounds.insert(result.clone(), (lo, hi));
+                        }
+                    }
+                    Inst::ICmp {
+                        pred,
+                        lhs: Operand::Local(var),
+                        rhs: Operand::ConstInt(c),
+                        result,
+                        ..
+                    } => {
+                        cmp_defs.insert(result.clone(), (*pred, var.clone(), *c));
+                    }
+                    Inst::Assume {
+                        cond: Operand::Local(cvar),
+                    } => {
+                        if let Some((pred, var, c)) = cmp_defs.get(cvar) {
+                            let e = local_bounds.entry(var.clone()).or_insert((None, None));
+                            match pred {
+                                ICmpPred::Ule => {
+                                    e.0 = Some(e.0.map_or(0, |v| v.max(0)));
+                                    e.1 = Some(e.1.map_or(*c, |v| v.min(*c)));
+                                }
+                                ICmpPred::Ult if *c > 0 => {
+                                    e.0 = Some(e.0.map_or(0, |v| v.max(0)));
+                                    e.1 = Some(e.1.map_or(*c - 1, |v| v.min(*c - 1)));
+                                }
+                                ICmpPred::Sle => e.1 = Some(e.1.map_or(*c, |v| v.min(*c))),
+                                ICmpPred::Slt => e.1 = Some(e.1.map_or(*c - 1, |v| v.min(*c - 1))),
+                                ICmpPred::Uge | ICmpPred::Sge => {
+                                    e.0 = Some(e.0.map_or(*c, |v| v.max(*c)))
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Inst::BrCond {
+                        cond: Operand::Local(cvar),
+                        true_label,
+                        false_label,
+                    } => {
+                        if let Some((pred, var, c)) = cmp_defs.get(cvar) {
+                            match pred {
+                                ICmpPred::Ule => {
+                                    block_guard.entry(true_label.clone()).or_default().push((
+                                        var.clone(),
+                                        Some(0),
+                                        Some(*c),
+                                    ));
+                                    block_guard.entry(false_label.clone()).or_default().push((
+                                        var.clone(),
+                                        Some(c.saturating_add(1)),
+                                        None,
+                                    ));
+                                }
+                                ICmpPred::Ult => {
+                                    if *c > 0 {
+                                        block_guard.entry(true_label.clone()).or_default().push((
+                                            var.clone(),
+                                            Some(0),
+                                            Some(*c - 1),
+                                        ));
+                                    }
+                                    block_guard.entry(false_label.clone()).or_default().push((
+                                        var.clone(),
+                                        Some(*c),
+                                        None,
+                                    ));
+                                }
+                                ICmpPred::Ugt => {
+                                    block_guard.entry(false_label.clone()).or_default().push((
+                                        var.clone(),
+                                        Some(0),
+                                        Some(*c),
+                                    ));
+                                }
+                                ICmpPred::Uge if *c > 0 => {
+                                    block_guard.entry(false_label.clone()).or_default().push((
+                                        var.clone(),
+                                        Some(0),
+                                        Some(*c - 1),
+                                    ));
+                                }
+                                ICmpPred::Sle => {
+                                    block_guard.entry(true_label.clone()).or_default().push((
+                                        var.clone(),
+                                        None,
+                                        Some(*c),
+                                    ));
+                                }
+                                ICmpPred::Slt => {
+                                    block_guard.entry(true_label.clone()).or_default().push((
+                                        var.clone(),
+                                        None,
+                                        Some(*c - 1),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Inst::Call { callee, args, .. } => {
+                        if let Some(target_fn) = func_map.get(callee.as_str()) {
+                            let arg_bounds: Vec<(Option<i128>, Option<i128>)> = target_fn
+                                .params
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, _)| {
+                                    args.get(idx)
+                                        .map(|(op, _)| op_range(op, &local_bounds))
+                                        .unwrap_or((None, None))
+                                })
+                                .collect();
+                            site_records
+                                .entry(callee.clone())
+                                .or_default()
+                                .push(arg_bounds);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (callee, sites) in site_records {
+        let Some(target_fn) = func_map.get(callee.as_str()) else {
+            continue;
+        };
+        if sites.is_empty() {
+            continue;
+        }
+        let mut fa = FunctionAssumptions::default();
+        for (pidx, (pname, pty)) in target_fn.params.iter().enumerate() {
+            if !matches!(pty, Type::Int(_)) {
+                continue;
+            }
+            let all_have_min = sites
+                .iter()
+                .all(|s| s.get(pidx).and_then(|r| r.0).is_some());
+            let all_have_max = sites
+                .iter()
+                .all(|s| s.get(pidx).and_then(|r| r.1).is_some());
+            let min = if all_have_min {
+                sites.iter().filter_map(|s| s[pidx].0).min()
+            } else {
+                None
+            };
+            let max = if all_have_max {
+                sites.iter().filter_map(|s| s[pidx].1).max()
+            } else {
+                None
+            };
+            if min.is_some() || max.is_some() {
+                fa.params.insert(
+                    pname.clone(),
+                    ParamAssumption {
+                        min,
+                        max,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        if !fa.params.is_empty() {
+            out.insert(callee, fa);
+        }
+    }
+    out
 }

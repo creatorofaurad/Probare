@@ -267,7 +267,7 @@ pub fn validate_c_reproducer_multi_target(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = match cmd.spawn() {
+    let mut guard = match probare_driver::ChildGroupGuard::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_file(&bin_path);
@@ -278,14 +278,14 @@ pub fn validate_c_reproducer_multi_target(
         }
     };
 
-    let stdout_handle = child.stdout.take().map(|mut s| {
+    let stdout_handle = guard.child_mut().stdout.take().map(|mut s| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = s.read_to_end(&mut buf);
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
-    let stderr_handle = child.stderr.take().map(|mut s| {
+    let stderr_handle = guard.child_mut().stderr.take().map(|mut s| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = s.read_to_end(&mut buf);
@@ -296,20 +296,18 @@ pub fn validate_c_reproducer_multi_target(
     let start = Instant::now();
     let mut timed_out = false;
     let status = loop {
-        match child.try_wait() {
+        match guard.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if start.elapsed() >= exec_timeout {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    guard.kill_and_reap();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                guard.kill_and_reap();
                 break None;
             }
         }

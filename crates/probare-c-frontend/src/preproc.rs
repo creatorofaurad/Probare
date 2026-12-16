@@ -18,15 +18,23 @@ const MAX_INCLUDE_DEPTH: usize = 64;
 /// Maximum macro expansion depth to guard against degenerate exponential macro bombs.
 const MAX_MACRO_DEPTH: usize = 128;
 
-/// Preprocessor configuration (search paths, command-line `-D` defines, `-include` headers).
+/// Preprocessor configuration (search paths, command-line `-D`/`-U`, `-include`/`-imacros`).
 #[derive(Clone, Debug, Default)]
 pub struct PreprocConfig {
     /// Directories searched for `#include "..."` and `#include <...>` (in deterministic order).
     pub include_dirs: Vec<PathBuf>,
+    /// System include directories (`-isystem <dir>`) searched after `include_dirs`.
+    pub system_include_dirs: Vec<PathBuf>,
     /// Predefined macro definitions `(name -> raw replacement text)`.
     pub defines: BTreeMap<String, String>,
+    /// Macro names undefined via `-U <name>`.
+    pub undefines: Vec<String>,
     /// Forced `-include` header files prepended before the main source file.
     pub forced_includes: Vec<PathBuf>,
+    /// Macro-only `-imacros` header files parsed for `#define` definitions without emitting tokens.
+    pub imacros: Vec<PathBuf>,
+    /// Suppress built-in fallback headers when `-nostdinc` is specified.
+    pub no_stdinc: bool,
     /// Whether to inject Linux kernel helper macros (`container_of`, `sizeof_field`, `__must_be_array`, etc.).
     pub enable_kernel_macros: bool,
 }
@@ -50,8 +58,12 @@ impl PreprocConfig {
         defines.insert("__SIZEOF_INT__".to_string(), "4".to_string());
         Self {
             include_dirs: Vec::new(),
+            system_include_dirs: Vec::new(),
             defines,
+            undefines: Vec::new(),
             forced_includes: Vec::new(),
+            imacros: Vec::new(),
+            no_stdinc: false,
             enable_kernel_macros: false,
         }
     }
@@ -124,6 +136,7 @@ struct Preprocessor {
     counter: u64,
     current_file: String,
     include_depth: usize,
+    current_search_idx: Option<usize>,
 }
 
 /// Runs full ISO C11/C17 preprocessing on `source` (from logical `filename`).
@@ -139,6 +152,16 @@ pub fn preprocess_source(
         if let Some(kh) = lookup_builtin_header("linux/kernel.h") {
             pp.process_buffer(kh, "<linux/kernel.h>", None, &mut out_tokens)?;
         }
+    }
+
+    for inc in &config.imacros {
+        let content = fs::read_to_string(inc).map_err(|e| PreprocError {
+            message: format!("failed to read -imacros `{}`: {e}", inc.display()),
+            span: SourceSpan::default(),
+        })?;
+        let fname = inc.to_string_lossy().to_string();
+        let mut discarded = Vec::new();
+        pp.process_buffer(&content, &fname, inc.parent(), &mut discarded)?;
     }
 
     for inc in &config.forced_includes {
@@ -189,6 +212,9 @@ impl Preprocessor {
                 },
             );
         }
+        for name in &config.undefines {
+            macros.remove(name);
+        }
         Ok(Self {
             config,
             macros,
@@ -198,6 +224,7 @@ impl Preprocessor {
             counter: 0,
             current_file,
             include_depth: 0,
+            current_search_idx: None,
         })
     }
 
@@ -206,6 +233,17 @@ impl Preprocessor {
         source: &str,
         filename: &str,
         current_dir: Option<&Path>,
+        out: &mut Vec<Token>,
+    ) -> Result<(), PreprocError> {
+        self.process_buffer_with_idx(source, filename, current_dir, None, out)
+    }
+
+    fn process_buffer_with_idx(
+        &mut self,
+        source: &str,
+        filename: &str,
+        current_dir: Option<&Path>,
+        search_idx: Option<usize>,
         out: &mut Vec<Token>,
     ) -> Result<(), PreprocError> {
         if self.pragma_once_files.contains(filename) {
@@ -219,11 +257,13 @@ impl Preprocessor {
         }
 
         let prev_file = std::mem::replace(&mut self.current_file, filename.to_string());
+        let prev_idx = std::mem::replace(&mut self.current_search_idx, search_idx);
         self.include_depth += 1;
 
         let res = self.process_buffer_inner(source, filename, current_dir, out);
 
         self.include_depth -= 1;
+        self.current_search_idx = prev_idx;
         self.current_file = prev_file;
         res
     }
@@ -393,7 +433,8 @@ impl Preprocessor {
                 }
                 Ok(())
             }
-            "include" | "include_next" => self.handle_include(args, hash_span, current_dir, out),
+            "include" => self.handle_include(args, hash_span, current_dir, false, out),
+            "include_next" => self.handle_include(args, hash_span, current_dir, true, out),
             "pragma" => {
                 let text = join_pp_tokens(args);
                 let trimmed = text.trim().to_string();
@@ -500,12 +541,20 @@ impl Preprocessor {
         args: &[Token],
         span: SourceSpan,
         current_dir: Option<&Path>,
+        is_next: bool,
         out: &mut Vec<Token>,
     ) -> Result<(), PreprocError> {
         let (header_name, is_angled) = parse_include_target(args, span)?;
+        let search_dirs: Vec<PathBuf> = self
+            .config
+            .include_dirs
+            .iter()
+            .chain(self.config.system_include_dirs.iter())
+            .cloned()
+            .collect();
 
-        // 1. Quoted include checks current directory first.
-        if !is_angled {
+        // 1. Quoted `#include` (never `#include_next`) checks current file's directory first.
+        if !is_angled && !is_next {
             if let Some(dir) = current_dir {
                 let cand = dir.join(&header_name);
                 if cand.is_file() {
@@ -514,13 +563,31 @@ impl Preprocessor {
                         span,
                     })?;
                     let fname = cand.to_string_lossy().to_string();
-                    return self.process_buffer(&content, &fname, cand.parent(), out);
+                    let matched_idx = search_dirs.iter().position(|d| d == dir);
+                    return self.process_buffer_with_idx(
+                        &content,
+                        &fname,
+                        cand.parent(),
+                        matched_idx,
+                        out,
+                    );
                 }
             }
         }
 
-        // 2. Check configured `-I` / `-isystem` directories (allows fallback/override headers).
-        for dir in &self.config.include_dirs {
+        // 2. Determine search start index (for `#include_next`, advance strictly past current dir).
+        let start_idx = if is_next {
+            match self.current_search_idx {
+                Some(idx) => idx + 1,
+                None => current_dir
+                    .and_then(|d| search_dirs.iter().position(|sd| sd == d))
+                    .map_or(0, |idx| idx + 1),
+            }
+        } else {
+            0
+        };
+
+        for (offset, dir) in search_dirs.iter().enumerate().skip(start_idx) {
             let cand = dir.join(&header_name);
             if cand.is_file() {
                 let content = fs::read_to_string(&cand).map_err(|e| PreprocError {
@@ -528,14 +595,22 @@ impl Preprocessor {
                     span,
                 })?;
                 let fname = cand.to_string_lossy().to_string();
-                return self.process_buffer(&content, &fname, cand.parent(), out);
+                return self.process_buffer_with_idx(
+                    &content,
+                    &fname,
+                    cand.parent(),
+                    Some(offset),
+                    out,
+                );
             }
         }
 
-        // 3. Built-in deterministic C11/C17/POSIX/Linux headers.
-        if let Some(builtin) = lookup_builtin_header(&header_name) {
-            let vname = format!("<{header_name}>");
-            return self.process_buffer(builtin, &vname, current_dir, out);
+        // 3. Built-in deterministic C11/C17/POSIX/Linux headers (unless `-nostdinc`).
+        if !self.config.no_stdinc {
+            if let Some(builtin) = lookup_builtin_header(&header_name) {
+                let vname = format!("<{header_name}>");
+                return self.process_buffer(builtin, &vname, current_dir, out);
+            }
         }
 
         Err(PreprocError {
@@ -1167,5 +1242,52 @@ void f(void) { LOG("hi"); LOG("%d", 42); }
             .tokens
             .iter()
             .any(|t| matches!(&t.kind, TokenKind::Pragma(p) if p == "pack(push, 1)")));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn test_include_next_isystem_nostdinc_undef_and_imacros() {
+        let root = std::env::temp_dir().join(format!("probare_pp_incnext_{}", std::process::id()));
+        let d1 = root.join("inc1");
+        let d2 = root.join("inc2");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&d1).expect("mkdir d1");
+        fs::create_dir_all(&d2).expect("mkdir d2");
+        fs::write(
+            d1.join("limits.h"),
+            "#define FROM_D1 1\n#include_next <limits.h>\n",
+        )
+        .expect("write d1");
+        fs::write(d2.join("limits.h"), "#define FROM_D2 7\n").expect("write d2");
+        let imac = root.join("macros.h");
+        fs::write(&imac, "int ignored_decl;\n#define IMAC 9\n").expect("write imacros");
+
+        let mut cfg = PreprocConfig::linux_x86_64();
+        cfg.include_dirs.push(d1);
+        cfg.system_include_dirs.push(d2);
+        cfg.imacros.push(imac);
+        cfg.undefines.push("__linux__".to_string());
+        cfg.no_stdinc = true;
+
+        let src = "#include <limits.h>\n#ifdef __linux__\nint bad;\n#endif\nint ok = FROM_D1 + FROM_D2 + IMAC;\n";
+        let out = preprocess_source(src, "test.c", &cfg).expect("preprocess ok");
+        assert!(!out
+            .tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Ident(s) if s == "ignored_decl")));
+        assert!(!out
+            .tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Ident(s) if s == "bad")));
+        assert!(out
+            .tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::IntLit { value: 7, .. })));
+
+        // `-nostdinc` must reject builtin `<stdarg.h>` when not on search path.
+        let err = preprocess_source("#include <stdarg.h>\n", "test.c", &cfg);
+        assert!(err.is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

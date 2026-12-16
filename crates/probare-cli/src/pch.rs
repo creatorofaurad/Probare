@@ -13,6 +13,81 @@ use probare_evidence::pch_bundle::{verify_pch_v2_bundle, write_pch_v2_bundle, Pc
 /// Standard artifact filenames expected in an evidence directory.
 pub const ARTIFACT_FILES: &[&str] = &["target.ll", "smt_trace.smt2", "results.json"];
 
+/// Dynamic metadata and signing options for sealing a `.pch` v2 certificate bundle.
+#[derive(Debug, Clone)]
+pub struct PchSealOptions<'a> {
+    /// Target source or IR identifier (e.g. `target.c` or `target.ll`).
+    pub target_name: &'a str,
+    /// Primary verified function name.
+    pub function_name: &'a str,
+    /// Verification verdict (`Proved`, `Refuted`, or `Unknown`).
+    pub verdict: PchVerdict,
+    /// Canonical bug classification (`None` unless `Refuted`).
+    pub bug_type: PchBugType,
+    /// Source line number of primary finding (`0` if unknown).
+    pub line: u32,
+    /// Loop unwinding bound `K`.
+    pub k_bound: u32,
+    /// Primary SMT solver identifier (e.g. `"z3-5.1.0"`).
+    pub solver1: &'a str,
+    /// Secondary SMT solver identifier (e.g. `"cvc5-1.4.2"`).
+    pub solver2: &'a str,
+    /// Optional Ed25519 signing key file path or 64-char hex seed.
+    pub signing_key_hint: Option<&'a str>,
+}
+
+/// Generates an immutable `.pch` v2 artifact (`256B LPCH header` + `tar.gz`) from `dir`
+/// using explicit metadata and optional signing key hint.
+pub fn seal_pch_v2(dir: &Path, output_pch: &Path, opts: &PchSealOptions<'_>) -> Result<()> {
+    if !dir.is_dir() {
+        bail!(
+            "evidence target directory '{}' does not exist",
+            dir.display()
+        );
+    }
+
+    for &filename in ARTIFACT_FILES {
+        let p = dir.join(filename);
+        if !p.exists() {
+            bail!(
+                "missing required evidence artifact '{}' in {}",
+                filename,
+                dir.display()
+            );
+        }
+    }
+
+    let ll_bytes = fs::read(dir.join("target.ll")).context("failed reading target.ll")?;
+    let smt_bytes =
+        fs::read(dir.join("smt_trace.smt2")).context("failed reading smt_trace.smt2")?;
+    let res_bytes = fs::read(dir.join("results.json")).context("failed reading results.json")?;
+    let exploit_opt = if opts.verdict == PchVerdict::Refuted {
+        fs::read(dir.join("exploit.c")).ok()
+    } else {
+        None
+    };
+
+    let spec = PchBundleSpec {
+        target_name: opts.target_name,
+        function_name: opts.function_name,
+        verdict: opts.verdict,
+        bug_type: opts.bug_type,
+        line: opts.line,
+        k_bound: opts.k_bound,
+        solver1: opts.solver1,
+        solver2: opts.solver2,
+        ll_bytes: &ll_bytes,
+        smt_bytes: &smt_bytes,
+        results_json_bytes: &res_bytes,
+        exploit_c_bytes: exploit_opt.as_deref(),
+        timestamp_override: None,
+        signing_key_hint: opts.signing_key_hint,
+    };
+
+    write_pch_v2_bundle(&spec, output_pch).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(())
+}
+
 /// Generates an immutable `.pch` v2 artifact (`256B LPCH header` + `tar.gz`) from `dir`.
 pub fn generate_pch(dir: &Path, output_pch: &Path) -> Result<()> {
     if !dir.is_dir() {

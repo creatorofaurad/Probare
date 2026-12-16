@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 probare-compose = { path = "../probare-compose" }
 probare-core = { path = "../probare-core" }
+probare-driver = { path = "../probare-driver" }
 probare-ir = { path = "../probare-ir" }
 probare-smt = { path = "../probare-smt" }
 probare-solver = { path = "../probare-solver" }

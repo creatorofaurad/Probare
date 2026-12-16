@@ -143,22 +143,21 @@ fn try_z3_tightened_query(
         script.push_str(&gv);
     }
 
-    let mut child = Command::new("z3")
-        .args(["-in", "-smt2"])
+    let mut cmd = Command::new("z3");
+    cmd.args(["-in", "-smt2"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut guard = probare_driver::ChildGroupGuard::spawn(&mut cmd).ok()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = guard.child_mut().stdin.take() {
         let bytes = script.into_bytes();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&bytes);
         });
     }
 
-    let stdout_pipe = child.stdout.take()?;
+    let stdout_pipe = guard.child_mut().stdout.take()?;
     let reader_handle = std::thread::spawn(move || {
         use std::io::Read;
         let mut buf = Vec::new();
@@ -169,7 +168,7 @@ fn try_z3_tightened_query(
 
     let start = Instant::now();
     loop {
-        match child.try_wait() {
+        match guard.try_wait() {
             Ok(Some(status)) => {
                 let stdout = reader_handle.join().ok()?;
                 if !status.success() {
@@ -186,15 +185,13 @@ fn try_z3_tightened_query(
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    guard.kill_and_reap();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                guard.kill_and_reap();
                 return None;
             }
         }

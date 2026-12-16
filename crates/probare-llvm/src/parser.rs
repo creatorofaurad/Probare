@@ -4,6 +4,9 @@
 //! types and attributes produce `Unsupported` (never ignored); any parse or
 //! lowering failure is reported, never `Proved`.
 
+use std::collections::{BTreeMap, HashMap};
+
+use crate::assumptions::{parse_metadata_node_assumptions, FunctionAssumptions, ParamAssumption};
 use crate::error::{LlvmError, LlvmResult};
 use crate::ir::{
     size_and_align, AtomicRmwOp, BinOp, Block, Function, ICmpPred, Inst, Module, Operand,
@@ -49,9 +52,28 @@ fn tokenize(line: &str) -> Vec<String> {
             let mut s = String::new();
             s.push(c);
             i += 1;
-            while i < n && is_word(bytes[i]) {
-                s.push(bytes[i]);
+            if i < n && bytes[i] == '"' {
+                s.push('"');
                 i += 1;
+                while i < n && bytes[i] != '"' {
+                    if bytes[i] == '\\' && i + 1 < n {
+                        s.push(bytes[i]);
+                        s.push(bytes[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    s.push(bytes[i]);
+                    i += 1;
+                }
+                if i < n {
+                    s.push('"');
+                    i += 1;
+                }
+            } else {
+                while i < n && is_word(bytes[i]) {
+                    s.push(bytes[i]);
+                    i += 1;
+                }
             }
             out.push(s);
         } else if c == '#' {
@@ -267,9 +289,29 @@ fn is_declare(line: &str) -> bool {
     line.starts_with("declare ")
 }
 
+/// Strips a trailing `;` LLVM IR comment while ignoring `;` inside string literals.
+fn strip_ir_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_quotes => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_quotes = !in_quotes,
+            b';' if !in_quotes => return &s[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    s
+}
+
 /// A line that looks like `<label>:` and is not an instruction. Returns the label.
 fn block_label(line: &str) -> Option<String> {
-    let body = line.split(';').next().unwrap_or("").trim();
+    let body = strip_ir_comment(line).trim();
     if body.is_empty() {
         return None;
     }
@@ -367,7 +409,7 @@ fn parse_type_with_addrspace(c: &mut Cursor) -> LlvmResult<(Type, u32)> {
             c.eat("}");
             Type::Struct(fields)
         }
-        s if s.starts_with('i') && s.len() > 1 => {
+        s if s.starts_with('i') && s.len() > 1 && s[1..].bytes().all(|b| b.is_ascii_digit()) => {
             let w: u32 = s[1..]
                 .parse()
                 .map_err(|_| c.err(format!("invalid integer type '{s}'")))?;
@@ -414,6 +456,48 @@ fn parse_operand(c: &mut Cursor) -> LlvmResult<Operand> {
         let name = b.strip_prefix('%').unwrap_or(&b).to_string();
         return Ok(Operand::Block(name));
     }
+    // Constant expression operands: `getelementptr [inbounds] [nuw] [nusw] (...)`,
+    // `bitcast (...)`, `ptrtoint (...)`, `inttoptr (...)`, `addrspacecast (...)`, etc.
+    if matches!(
+        t.as_str(),
+        "getelementptr"
+            | "bitcast"
+            | "ptrtoint"
+            | "ptrtoaddr"
+            | "inttoptr"
+            | "addrspacecast"
+            | "trunc"
+            | "zext"
+            | "sext"
+            | "select"
+    ) {
+        while matches!(c.peek(), Some("inbounds" | "nuw" | "nusw" | "exact")) {
+            c.next();
+        }
+        let mut inner_toks = Vec::new();
+        if c.peek() == Some("(") {
+            c.next();
+            let mut depth = 1usize;
+            while let Some(tok) = c.next() {
+                if tok == "(" {
+                    depth += 1;
+                    inner_toks.push(tok);
+                } else if tok == ")" {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                    inner_toks.push(tok);
+                } else {
+                    inner_toks.push(tok);
+                }
+            }
+        }
+        if let Some(eval_op) = try_eval_constexpr(&t, inner_toks, c.line, c.lenient) {
+            return Ok(eval_op);
+        }
+        return Err(c.unsupported(format!("constexpr '{t}'")));
+    }
     // Integer literal (decimal or hex) or float literal.
     if let Ok(v) = parse_int_literal(&t) {
         return Ok(Operand::ConstInt(v));
@@ -421,10 +505,15 @@ fn parse_operand(c: &mut Cursor) -> LlvmResult<Operand> {
     if is_wide_int_literal(&t) {
         return Ok(Operand::ConstBigInt(t));
     }
-    if t.contains('.')
-        || t.contains('e')
-        || t.contains('E')
-        || t.starts_with("0x") && t.contains('p')
+    let starts_numeric = t
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_digit() || *b == b'-');
+    if starts_numeric
+        && (t.contains('.')
+            || t.contains('e')
+            || t.contains('E')
+            || (t.starts_with("0x") && t.contains('p')))
     {
         return Ok(Operand::ConstFloat(t));
     }
@@ -452,40 +541,154 @@ fn is_wide_int_literal(s: &str) -> bool {
     }
 }
 
-/// Parses a parameter list entry: `<type> [attrs...] %name`.
-fn parse_param(c: &mut Cursor) -> LlvmResult<(String, Type, u32)> {
+/// Parses a parameter list entry: `<type> [attrs...] %name`, extracting ABI contracts
+/// (`nonnull`, `dereferenceable(N)`, `dereferenceable_or_null(N)`, `byval(T)`, `sret(T)`, `range(lo, hi)`).
+fn parse_param_with_attrs(
+    c: &mut Cursor,
+    known_structs: &[(String, StructLayout)],
+    _lenient: bool,
+) -> LlvmResult<(String, Type, u32, Option<ParamAssumption>)> {
     let (ty, as_id) = parse_type_with_addrspace(c)?;
-    c.skip_attributes()?;
-    // Skip parameter attributes until we reach the %name.
+    let mut pa = ParamAssumption::default();
+    let mut has_attr = false;
     loop {
         match c.peek() {
             Some(t) if t.starts_with('%') => {
                 let name = t.strip_prefix('%').unwrap_or("").to_string();
                 c.next();
-                return Ok((name, ty, as_id));
+                return Ok((name, ty, as_id, has_attr.then_some(pa)));
             }
             Some(t) if t.starts_with('!') => {
-                // metadata attribute on a param; consume the metadata ref too.
                 c.next();
                 if c.peek().map(|p| p.starts_with('!')).unwrap_or(false) {
                     c.next();
                 }
             }
+            Some("nonnull") => {
+                c.next();
+                pa.non_null = true;
+                has_attr = true;
+            }
+            Some("dereferenceable") | Some("dereferenceable_or_null") => {
+                let is_or_null = c.next().as_deref() == Some("dereferenceable_or_null");
+                let n = if c.peek() == Some("(") {
+                    c.next();
+                    let val = c.next().and_then(|s| s.parse::<u64>().ok());
+                    while let Some(tok) = c.peek() {
+                        if tok == ")" {
+                            c.next();
+                            break;
+                        }
+                        c.next();
+                    }
+                    val
+                } else {
+                    c.next().and_then(|s| s.parse::<u64>().ok())
+                };
+                if let Some(bytes) = n.filter(|&b| b > 0) {
+                    if is_or_null {
+                        pa.deref_or_null_bytes =
+                            Some(pa.deref_or_null_bytes.map_or(bytes, |cur| cur.max(bytes)));
+                    } else {
+                        pa.min_bytes = Some(pa.min_bytes.map_or(bytes, |cur| cur.max(bytes)));
+                        pa.non_null = true;
+                    }
+                    has_attr = true;
+                }
+            }
+            Some("byval") | Some("sret") => {
+                c.next();
+                if c.peek() == Some("(") {
+                    c.next();
+                    let inner_ty = parse_type(c)?;
+                    c.eat(")");
+                    let sz = resolve_struct_field_size_align(&inner_ty, known_structs, true)
+                        .map(|(s, _)| s.max(1))
+                        .unwrap_or(8);
+                    pa.min_bytes = Some(pa.min_bytes.map_or(sz, |cur| cur.max(sz)));
+                }
+                pa.non_null = true;
+                has_attr = true;
+            }
+            Some("range") => {
+                c.next();
+                if c.peek() == Some("(") {
+                    c.next();
+                    if c.peek().is_some_and(is_type_token) {
+                        let _ = parse_type(c);
+                    }
+                    let lo = c.next().and_then(|s| parse_i128_literal(&s));
+                    c.eat(",");
+                    let hi = c.next().and_then(|s| parse_i128_literal(&s));
+                    while let Some(tok) = c.peek() {
+                        if tok == ")" {
+                            c.next();
+                            break;
+                        }
+                        c.next();
+                    }
+                    if let (Some(l), Some(h)) = (lo, hi) {
+                        pa.half_open_range = Some((l, h));
+                        has_attr = true;
+                    }
+                }
+            }
+            Some("align") => {
+                c.next();
+                if c.peek()
+                    .is_some_and(|nt| nt.chars().all(|ch| ch.is_ascii_digit()))
+                {
+                    c.next();
+                }
+            }
+            Some("captures") => {
+                c.next();
+                if c.peek() == Some("(") {
+                    c.next();
+                    let mut depth = 1;
+                    while depth > 0 {
+                        match c.next().as_deref() {
+                            Some("(") => depth += 1,
+                            Some(")") => depth -= 1,
+                            None => return Err(c.err("unexpected EOF in captures attribute")),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             Some(t) => {
-                // Unknown attribute token; unsupported if it implies memory
-                // semantics, otherwise skip.
-                let is_mem = matches!(
-                    t,
-                    "byval" | "sret" | "inalloca" | "preallocated" | "swiftself" | "swifterror"
-                );
+                let is_mem = matches!(t, "inalloca" | "preallocated" | "swiftself" | "swifterror");
                 let attr = t.to_string();
                 c.next();
+                if c.peek() == Some("(") {
+                    c.next();
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match c.next().as_deref() {
+                            Some("(") => depth += 1,
+                            Some(")") => depth -= 1,
+                            None => return Err(c.err("unexpected EOF in parameter attribute")),
+                            _ => {}
+                        }
+                    }
+                }
                 if is_mem {
                     return Err(c.unsupported(format!("parameter attribute '{attr}'")));
                 }
             }
             None => return Err(c.err("expected parameter name")),
         }
+    }
+}
+
+fn parse_i128_literal(tok: &str) -> Option<i128> {
+    let t = tok.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i128::from_str_radix(hex, 16).ok()
+    } else if let Some(neg_hex) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+        i128::from_str_radix(neg_hex, 16).ok().map(|v| -v)
+    } else {
+        t.parse::<i128>().ok()
     }
 }
 
@@ -510,10 +713,161 @@ fn is_type_token(t: &str) -> bool {
         || t.starts_with('%')
 }
 
+/// Attempts to fold supported LLVM constant expressions (`inttoptr`, `ptrtoint`,
+/// `bitcast`/`addrspacecast`, and constant `@global + off` `getelementptr`).
+fn try_eval_constexpr(
+    kind: &str,
+    toks: Vec<String>,
+    line: usize,
+    lenient: bool,
+) -> Option<Operand> {
+    let mut sub = Cursor::new_with_mode(toks, line, lenient);
+    match kind {
+        "inttoptr" => {
+            let _from = parse_type(&mut sub).ok()?;
+            let inner = parse_operand(&mut sub).ok()?;
+            if !sub.eat("to") {
+                return None;
+            }
+            let _to = parse_type(&mut sub).ok()?;
+            match inner {
+                Operand::ConstInt(v) => Some(if v == 0 {
+                    Operand::ConstNull
+                } else {
+                    Operand::ConstPtrInt(v)
+                }),
+                Operand::ConstNull
+                | Operand::ConstPtrInt(_)
+                | Operand::Global(_)
+                | Operand::GlobalOffset(_, _) => Some(inner),
+                _ => None,
+            }
+        }
+        "ptrtoint" | "ptrtoaddr" => {
+            let _from = parse_type(&mut sub).ok()?;
+            let inner = parse_operand(&mut sub).ok()?;
+            if !sub.eat("to") {
+                return None;
+            }
+            let _to = parse_type(&mut sub).ok()?;
+            match inner {
+                Operand::ConstNull => Some(Operand::ConstInt(0)),
+                Operand::ConstPtrInt(v) => Some(Operand::ConstInt(v)),
+                Operand::ConstInt(v) => Some(Operand::ConstInt(v)),
+                _ => None,
+            }
+        }
+        "bitcast" | "addrspacecast" => {
+            let _from = parse_type(&mut sub).ok()?;
+            let inner = parse_operand(&mut sub).ok()?;
+            if !sub.eat("to") {
+                return None;
+            }
+            let _to = parse_type(&mut sub).ok()?;
+            match inner {
+                Operand::Global(_)
+                | Operand::GlobalOffset(_, _)
+                | Operand::ConstNull
+                | Operand::ConstPtrInt(_)
+                | Operand::ConstInt(_) => Some(inner),
+                _ => None,
+            }
+        }
+        "getelementptr" => {
+            let elem_ty = parse_type(&mut sub).ok()?;
+            if !sub.eat(",") || !sub.eat("ptr") {
+                return None;
+            }
+            let _ = parse_optional_addrspace(&mut sub);
+            let base = parse_operand(&mut sub).ok()?;
+            let (gname, mut off) = match base {
+                Operand::Global(g) => (g, 0i64),
+                Operand::GlobalOffset(g, o) => (g, o),
+                _ => return None,
+            };
+            let mut idx_pos = 0usize;
+            while sub.eat(",") {
+                let _ity = parse_type(&mut sub).ok()?;
+                let iop = parse_operand(&mut sub).ok()?;
+                let Operand::ConstInt(k) = iop else {
+                    return None;
+                };
+                if k != 0 {
+                    if idx_pos == 0 {
+                        let (esz, _) = size_and_align(&elem_ty)?;
+                        let step = i64::try_from(esz).ok()?;
+                        let ki = i64::try_from(k).ok()?;
+                        off = off.checked_add(ki.checked_mul(step)?)?;
+                    } else {
+                        return None;
+                    }
+                }
+                idx_pos += 1;
+            }
+            Some(if off == 0 {
+                Operand::Global(gname)
+            } else {
+                Operand::GlobalOffset(gname, off)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_callbr_line(body: &str) -> bool {
+    body.starts_with("callbr ")
+        || body
+            .split_once('=')
+            .is_some_and(|(_, rhs)| rhs.trim_start().starts_with("callbr "))
+}
+
+enum PendingTerm {
+    Switch {
+        ty: Type,
+        val: Operand,
+        default_label: String,
+        cases: Vec<(Operand, String)>,
+    },
+    CallBr {
+        ret_ty: Type,
+        result: Option<String>,
+        default_label: String,
+        indirect_labels: Vec<String>,
+    },
+}
+
+enum ParsedItem {
+    Ready(Inst),
+    Term(PendingTerm),
+}
+
+fn collect_line_assumptions(
+    toks: &[String],
+    metadata_nodes: &HashMap<String, FunctionAssumptions>,
+    dst: &mut FunctionAssumptions,
+) {
+    for w in toks.windows(2) {
+        if matches!(w[0].as_str(), "!assume" | "!probare.assume") && w[1].starts_with('!') {
+            if let Some(fa) = metadata_nodes.get(&w[1]) {
+                dst.merge_from(fa);
+            }
+        }
+    }
+}
+
 /// Parses a full function definition starting at the `define` line.
-fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Function, usize)> {
+fn parse_function(
+    lines: &[&str],
+    start: usize,
+    lenient: bool,
+    metadata_nodes: &HashMap<String, FunctionAssumptions>,
+    range_nodes: &HashMap<String, (i128, i128)>,
+    known_structs: &[(String, StructLayout)],
+) -> LlvmResult<(Function, usize)> {
     let header_line = lines[start];
     let header_toks = tokenize(header_line);
+    let mut assumptions = FunctionAssumptions::default();
+    collect_line_assumptions(&header_toks, metadata_nodes, &mut assumptions);
     let mut c = Cursor::new_with_mode(header_toks, start + 1, lenient);
 
     c.eat("define");
@@ -578,7 +932,14 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
         if c.eat("...") {
             return Err(c.unsupported("varargs"));
         }
-        let (pname, pty, pas) = parse_param(&mut c)?;
+        let (pname, pty, pas, pattr) = parse_param_with_attrs(&mut c, known_structs, lenient)?;
+        if let Some(pa) = pattr {
+            assumptions
+                .params
+                .entry(pname.clone())
+                .and_modify(|e| e.merge_tighter(&pa))
+                .or_insert(pa);
+        }
         params.push((pname, pty));
         param_addrspaces.push(pas);
         c.eat(",");
@@ -601,21 +962,27 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
     let mut blocks = Vec::new();
     let mut inst_dbg: std::collections::BTreeMap<(String, String), u64> =
         std::collections::BTreeMap::new();
+    let mut inst_ranges: std::collections::BTreeMap<(String, String), (i128, i128)> =
+        std::collections::BTreeMap::new();
     // clang numbers the (unnamed) entry block as the first number after the
     // parameters (params are %0..%N-1, entry block is %N). Match that so phi
     // incoming edges that reference the entry block resolve correctly.
     let mut cur_name = params.len().to_string();
     let mut cur_insts: Vec<Inst> = Vec::new();
+    let mut pending_terms: Vec<(usize, PendingTerm)> = Vec::new();
     let mut i = start + 1;
     let mut closed = false;
 
     while i < lines.len() {
         let raw = lines[i];
         let trimmed = raw.trim();
-        let body = raw.split(';').next().unwrap_or("").trim();
+        let body = strip_ir_comment(raw).trim();
 
         if body == "}" {
-            if !cur_insts.is_empty() || !blocks.is_empty() {
+            if !cur_insts.is_empty()
+                || !blocks.is_empty()
+                || pending_terms.iter().any(|(bi, _)| *bi == blocks.len())
+            {
                 blocks.push(Block {
                     name: cur_name,
                     insts: std::mem::take(&mut cur_insts),
@@ -643,8 +1010,11 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
         // A block label line.
         if let Some(label) = block_label(body) {
             // Flush the previous block, unless this is the entry block being
-            // given a name (no instructions accumulated yet and no blocks yet).
-            if !cur_insts.is_empty() || !blocks.is_empty() {
+            // given a name (no instructions/terms accumulated yet and no blocks yet).
+            if !cur_insts.is_empty()
+                || !blocks.is_empty()
+                || pending_terms.iter().any(|(bi, _)| *bi == blocks.len())
+            {
                 blocks.push(Block {
                     name: cur_name,
                     insts: std::mem::take(&mut cur_insts),
@@ -655,22 +1025,57 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
             continue;
         }
         // Otherwise it must be an instruction.
-        // Special case: `switch` instructions in LLVM IR can span multiple lines enclosed in `[ ... ]`.
+        // Join multiline `switch [...]` and multiline `callbr ... to label ... [...]`.
         let mut full_body = body.to_string();
         if body.starts_with("switch ") && body.contains('[') && !body.contains(']') {
             while i + 1 < lines.len() && !full_body.contains(']') {
                 i += 1;
-                let next_body = lines[i].split(';').next().unwrap_or("").trim();
+                let next_body = strip_ir_comment(lines[i]).trim();
                 full_body.push(' ');
                 full_body.push_str(next_body);
             }
+        } else if is_callbr_line(body) {
+            while i + 1 < lines.len() {
+                let nxt = strip_ir_comment(lines[i + 1]).trim();
+                let need_more = !full_body.contains("to label ")
+                    || (full_body.contains('[') && !full_body.contains(']'))
+                    || nxt.starts_with('[')
+                    || nxt.starts_with("to label ");
+                if !need_more || nxt == "}" || block_label(nxt).is_some() {
+                    break;
+                }
+                i += 1;
+                full_body.push(' ');
+                full_body.push_str(nxt);
+            }
         }
         let dbg_id = extract_inst_dbg_id(&full_body);
-        let inst = parse_instruction_mode(&full_body, i + 1, lenient)?;
-        if let Some(did) = dbg_id {
-            inst_dbg.insert((cur_name.clone(), inst.dbg_key()), did);
+        let range_meta = extract_inst_range_meta(&full_body, range_nodes);
+        collect_line_assumptions(&tokenize(&full_body), metadata_nodes, &mut assumptions);
+        let parsed = match parse_instruction_or_term(&full_body, i + 1, lenient) {
+            Ok(item) => item,
+            Err(LlvmError::Unsupported { construct, .. }) => {
+                ParsedItem::Ready(Inst::Unsupported { opcode: construct })
+            }
+            Err(e) => return Err(e),
+        };
+        match parsed {
+            ParsedItem::Ready(inst) => {
+                if let Some(did) = dbg_id {
+                    inst_dbg.insert((cur_name.clone(), inst.dbg_key()), did);
+                }
+                if let Some(rng) = range_meta {
+                    inst_ranges.insert((cur_name.clone(), inst.dbg_key()), rng);
+                }
+                cur_insts.push(inst);
+            }
+            ParsedItem::Term(pt) => {
+                if let Some(did) = dbg_id {
+                    inst_dbg.insert((cur_name.clone(), "br".to_string()), did);
+                }
+                pending_terms.push((blocks.len(), pt));
+            }
         }
-        cur_insts.push(inst);
         i += 1;
     }
 
@@ -680,6 +1085,8 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
             msg: format!("unterminated function '{name}'"),
         });
     }
+
+    desugar_pending_terminators(&mut blocks, &pending_terms, &mut inst_dbg);
 
     // Check preceding lines or current line for `__probare_requires` and `__probare_concurrent` contracts
     let mut preconditions = Vec::new();
@@ -715,9 +1122,24 @@ fn parse_function(lines: &[&str], start: usize, lenient: bool) -> LlvmResult<(Fu
             preconditions,
             concurrent_peers,
             inst_dbg,
+            inst_ranges,
+            assumptions,
         },
         i,
     ))
+}
+
+fn extract_inst_range_meta(
+    body: &str,
+    range_nodes: &HashMap<String, (i128, i128)>,
+) -> Option<(i128, i128)> {
+    let idx = body.find("!range !")?;
+    let rest = &body[idx + "!range ".len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(|c| *c == '!' || c.is_ascii_digit())
+        .collect();
+    range_nodes.get(&digits).copied()
 }
 
 fn extract_inst_dbg_id(body: &str) -> Option<u64> {
@@ -734,7 +1156,20 @@ fn parse_instruction(body: &str, line: usize) -> LlvmResult<Inst> {
 }
 
 /// Parses a single instruction line into an `Inst` with configurable leniency.
+#[allow(dead_code)]
 fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<Inst> {
+    match parse_instruction_or_term(body, line, lenient)? {
+        ParsedItem::Ready(inst) => Ok(inst),
+        ParsedItem::Term(PendingTerm::Switch { .. }) => Ok(Inst::Unsupported {
+            opcode: "switch".to_string(),
+        }),
+        ParsedItem::Term(PendingTerm::CallBr { .. }) => Ok(Inst::Unsupported {
+            opcode: "opcode 'callbr'".to_string(),
+        }),
+    }
+}
+
+fn parse_instruction_or_term(body: &str, line: usize, lenient: bool) -> LlvmResult<ParsedItem> {
     let toks = tokenize(body);
     let mut c = Cursor::new_with_mode(toks, line, lenient);
 
@@ -761,7 +1196,14 @@ fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<
         }
     }
 
-    match op.as_str() {
+    if op == "switch" {
+        return parse_switch(&mut c, result).map(ParsedItem::Term);
+    }
+    if op == "callbr" {
+        return parse_callbr(&mut c, result).map(ParsedItem::Term);
+    }
+
+    let inst = match op.as_str() {
         "ret" => parse_ret(&mut c, result),
         "br" => parse_br(&mut c, result),
         "unreachable" => Ok(Inst::Unreachable),
@@ -804,6 +1246,19 @@ fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<
                 result: res,
             })
         }
+        "inttoptr" => {
+            let res = result.ok_or_else(|| c.err("'inttoptr' requires a result"))?;
+            let from = parse_type(&mut c)?;
+            let val = parse_operand(&mut c)?;
+            c.eat("to");
+            let to = parse_type(&mut c)?;
+            Ok(Inst::IntToPtr {
+                val,
+                from,
+                to,
+                result: res,
+            })
+        }
         "freeze" => {
             let res = result.ok_or_else(|| c.err("'freeze' requires a result"))?;
             let ty = parse_type(&mut c)?;
@@ -832,13 +1287,11 @@ fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<
                 result: res,
             })
         }
-        "switch" | "indirectbr" | "invoke" | "landingpad" | "resume" | "catchswitch"
-        | "insertvalue" | "extractelement" | "insertelement" | "shufflevector"
-        | "cmpxchg" | "va_arg" | "catchpad" | "cleanuppad" | "catchret" | "cleanupret" => {
-            Ok(Inst::Unsupported {
-                opcode: op.to_string(),
-            })
-        }
+        "indirectbr" | "invoke" | "landingpad" | "resume" | "catchswitch" | "insertvalue"
+        | "extractelement" | "insertelement" | "shufflevector" | "cmpxchg" | "va_arg"
+        | "catchpad" | "cleanuppad" | "catchret" | "cleanupret" => Ok(Inst::Unsupported {
+            opcode: op.to_string(),
+        }),
         "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fcmp" | "fneg" | "fptoui" | "fptosi"
         | "uitofp" | "sitofp" | "fptrunc" | "fpext" => Ok(Inst::Unsupported {
             opcode: format!("floating-point op '{op}'"),
@@ -846,6 +1299,295 @@ fn parse_instruction_mode(body: &str, line: usize, lenient: bool) -> LlvmResult<
         other => Ok(Inst::Unsupported {
             opcode: format!("opcode '{other}'"),
         }),
+    };
+    inst.map(ParsedItem::Ready)
+}
+
+fn parse_switch(c: &mut Cursor, result: Option<String>) -> LlvmResult<PendingTerm> {
+    if result.is_some() {
+        return Err(c.err("'switch' cannot have a result"));
+    }
+    let ty = parse_type(c)?;
+    let val = parse_operand(c)?;
+    c.eat(",");
+    if !c.eat("label") {
+        return Err(c.err("expected 'label' for switch default target"));
+    }
+    let def_tok = c
+        .next()
+        .ok_or_else(|| c.err("expected switch default label name"))?;
+    let default_label = def_tok.strip_prefix('%').unwrap_or(&def_tok).to_string();
+
+    let mut cases = Vec::new();
+    if c.eat("[") {
+        while c.peek() != Some("]") && c.peek().is_some() {
+            let _cty = parse_type(c)?;
+            let cval = parse_operand(c)?;
+            c.eat(",");
+            if !c.eat("label") {
+                return Err(c.err("expected 'label' in switch case"));
+            }
+            let lbl_tok = c
+                .next()
+                .ok_or_else(|| c.err("expected case label in switch"))?;
+            let case_lbl = lbl_tok.strip_prefix('%').unwrap_or(&lbl_tok).to_string();
+            cases.push((cval, case_lbl));
+        }
+        c.eat("]");
+    }
+    Ok(PendingTerm::Switch {
+        ty,
+        val,
+        default_label,
+        cases,
+    })
+}
+
+fn parse_callbr(c: &mut Cursor, result: Option<String>) -> LlvmResult<PendingTerm> {
+    c.skip_attributes()?;
+    while matches!(
+        c.peek(),
+        Some("fastcc" | "coldcc" | "ccc" | "x86_stdcallcc" | "x86_fastcallcc")
+    ) {
+        c.next();
+    }
+    c.skip_attributes()?;
+    let ret_ty = parse_type(c)?;
+    c.skip_attributes()?;
+    if c.peek() == Some("(") {
+        let mut depth = 0usize;
+        while let Some(tok) = c.next() {
+            if tok == "(" {
+                depth += 1;
+            } else if tok == ")" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    // Advance across asm template/constraints/args (or callee args) to `to label %default`.
+    let mut default_label = None;
+    while let Some(tok) = c.next() {
+        if tok == "to" && c.peek() == Some("label") {
+            c.next();
+            if let Some(lbl) = c.next() {
+                default_label = Some(lbl.strip_prefix('%').unwrap_or(&lbl).to_string());
+                break;
+            }
+        }
+    }
+    let default_label = default_label.ok_or_else(|| c.err("expected 'to label' in callbr"))?;
+    let mut indirect_labels = Vec::new();
+    if c.eat("[") {
+        while c.peek() != Some("]") && c.peek().is_some() {
+            if c.eat("label") {
+                if let Some(lbl) = c.next() {
+                    indirect_labels.push(lbl.strip_prefix('%').unwrap_or(&lbl).to_string());
+                }
+            } else {
+                c.next();
+            }
+        }
+        c.eat("]");
+    }
+    Ok(PendingTerm::CallBr {
+        ret_ty,
+        result,
+        default_label,
+        indirect_labels,
+    })
+}
+
+/// Lowers `switch` and `callbr` terminators to `icmp eq` + `br` cascades and
+/// repairs incoming predecessor names in all target `phi` nodes.
+fn desugar_pending_terminators(
+    blocks: &mut Vec<Block>,
+    pending: &[(usize, PendingTerm)],
+    inst_dbg: &mut BTreeMap<(String, String), u64>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    // Map (orig_pred_block, succ_block) -> Vec<actual_pred_block>
+    let mut edge_rewrites: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut extra_blocks: Vec<Block> = Vec::new();
+
+    for (bidx, term) in pending {
+        let Some(blk) = blocks.get_mut(*bidx) else {
+            continue;
+        };
+        let orig_name = blk.name.clone();
+        let dbg_id = inst_dbg
+            .get(&(orig_name.clone(), "br".to_string()))
+            .copied();
+
+        match term {
+            PendingTerm::Switch {
+                ty,
+                val,
+                default_label,
+                cases,
+            } => {
+                if cases.is_empty() {
+                    blk.insts.push(Inst::BrUncond {
+                        dest: default_label.clone(),
+                    });
+                    continue;
+                }
+                for (k, (cval, ctarget)) in cases.iter().enumerate() {
+                    let cur_blk_name = if k == 0 {
+                        orig_name.clone()
+                    } else {
+                        format!("__sw_{orig_name}_{k}")
+                    };
+                    let false_dest = if k + 1 == cases.len() {
+                        default_label.clone()
+                    } else {
+                        format!("__sw_{orig_name}_{}", k + 1)
+                    };
+                    let cmp_name = format!("__sw_cmp_{orig_name}_{k}");
+                    let cmp_inst = Inst::ICmp {
+                        pred: ICmpPred::Eq,
+                        ty: ty.clone(),
+                        lhs: val.clone(),
+                        rhs: cval.clone(),
+                        result: cmp_name.clone(),
+                    };
+                    let br_inst = Inst::BrCond {
+                        cond: Operand::Local(cmp_name.clone()),
+                        true_label: ctarget.clone(),
+                        false_label: false_dest.clone(),
+                    };
+                    edge_rewrites
+                        .entry((orig_name.clone(), ctarget.clone()))
+                        .or_default()
+                        .push(cur_blk_name.clone());
+                    if k + 1 == cases.len() {
+                        edge_rewrites
+                            .entry((orig_name.clone(), default_label.clone()))
+                            .or_default()
+                            .push(cur_blk_name.clone());
+                    }
+                    if let Some(did) = dbg_id {
+                        inst_dbg.insert((cur_blk_name.clone(), cmp_name), did);
+                        inst_dbg.insert((cur_blk_name.clone(), "br".to_string()), did);
+                    }
+                    if k == 0 {
+                        blk.insts.push(cmp_inst);
+                        blk.insts.push(br_inst);
+                    } else {
+                        extra_blocks.push(Block {
+                            name: cur_blk_name,
+                            insts: vec![cmp_inst, br_inst],
+                        });
+                    }
+                }
+            }
+            PendingTerm::CallBr {
+                ret_ty,
+                result,
+                default_label,
+                indirect_labels,
+            } => {
+                if let Some(res_name) = result {
+                    if *ret_ty != Type::Void {
+                        blk.insts.push(Inst::Call {
+                            ret_ty: ret_ty.clone(),
+                            callee: "__probare_callbr_asm".to_string(),
+                            args: Vec::new(),
+                            result: Some(res_name.clone()),
+                        });
+                    }
+                }
+                let mut targets = vec![default_label.clone()];
+                for il in indirect_labels {
+                    if !targets.contains(il) {
+                        targets.push(il.clone());
+                    }
+                }
+                if targets.len() == 1 {
+                    blk.insts.push(Inst::BrUncond {
+                        dest: default_label.clone(),
+                    });
+                    continue;
+                }
+                for k in 0..targets.len() - 1 {
+                    let cur_blk_name = if k == 0 {
+                        orig_name.clone()
+                    } else {
+                        format!("__cbr_{orig_name}_{k}")
+                    };
+                    let t_label = targets[k].clone();
+                    let f_label = if k + 2 == targets.len() {
+                        targets[k + 1].clone()
+                    } else {
+                        format!("__cbr_{orig_name}_{}", k + 1)
+                    };
+                    let cond_name = format!("__cbr_cond_{orig_name}_{k}");
+                    let cond_inst = Inst::Call {
+                        ret_ty: Type::Int(1),
+                        callee: "__probare_nondet_bool".to_string(),
+                        args: Vec::new(),
+                        result: Some(cond_name.clone()),
+                    };
+                    let br_inst = Inst::BrCond {
+                        cond: Operand::Local(cond_name.clone()),
+                        true_label: t_label.clone(),
+                        false_label: f_label.clone(),
+                    };
+                    edge_rewrites
+                        .entry((orig_name.clone(), t_label.clone()))
+                        .or_default()
+                        .push(cur_blk_name.clone());
+                    if k + 2 == targets.len() {
+                        edge_rewrites
+                            .entry((orig_name.clone(), f_label.clone()))
+                            .or_default()
+                            .push(cur_blk_name.clone());
+                    }
+                    if let Some(did) = dbg_id {
+                        inst_dbg.insert((cur_blk_name.clone(), "br".to_string()), did);
+                    }
+                    if k == 0 {
+                        blk.insts.push(cond_inst);
+                        blk.insts.push(br_inst);
+                    } else {
+                        extra_blocks.push(Block {
+                            name: cur_blk_name,
+                            insts: vec![cond_inst, br_inst],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    blocks.extend(extra_blocks);
+
+    // Rewrite PHI incoming predecessor labels for any split blocks.
+    for blk in blocks.iter_mut() {
+        let succ_name = blk.name.clone();
+        for inst in &mut blk.insts {
+            if let Inst::Phi { incoming, .. } = inst {
+                let mut rebuilt = Vec::with_capacity(incoming.len());
+                for (val, pred) in incoming.iter() {
+                    if let Some(actual_preds) =
+                        edge_rewrites.get(&(pred.clone(), succ_name.clone()))
+                    {
+                        for ap in actual_preds {
+                            if !rebuilt.iter().any(|(_, p)| p == ap) {
+                                rebuilt.push((val.clone(), ap.clone()));
+                            }
+                        }
+                    } else if !rebuilt.iter().any(|(_, p)| p == pred) {
+                        rebuilt.push((val.clone(), pred.clone()));
+                    }
+                }
+                *incoming = rebuilt;
+            }
+        }
     }
 }
 
@@ -1057,6 +1799,21 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         }
     }
     c.skip_attributes()?;
+    // Skip optional explicit function-type signature `(param_tys...)` emitted before variadic/indirect callees.
+    if c.peek() == Some("(") {
+        let mut depth = 0usize;
+        while let Some(tok) = c.next() {
+            if tok == "(" {
+                depth += 1;
+            } else if tok == ")" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        c.skip_attributes()?;
+    }
     // `call void asm sideeffect "", "~{memory},..."()` inline assembly barrier handling.
     let name_tok = c.next().ok_or_else(|| c.err("expected callee"))?;
     if name_tok == "asm" {
@@ -1078,10 +1835,11 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
             opcode: "inline_asm".to_string(),
         });
     }
+    let indirect_reg = name_tok.strip_prefix('%').map(|s| s.to_string());
     let callee = if let Some(stripped) = name_tok.strip_prefix('@') {
         stripped.to_string()
-    } else if c.lenient && name_tok.starts_with('%') {
-        format!("__indirect_{}", &name_tok[1..])
+    } else if indirect_reg.is_some() {
+        String::new()
     } else {
         return Err(c.err(format!("expected callee '@name', got '{name_tok}'")));
     };
@@ -1105,6 +1863,15 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
     }
     c.eat(")");
 
+    if let Some(reg_name) = indirect_reg {
+        return Ok(Inst::IndirectCall {
+            ret_ty,
+            callee: Operand::Local(reg_name),
+            args,
+            result,
+        });
+    }
+
     if callee == "llvm.assume" {
         if args.len() != 1 {
             return Err(c.err("llvm.assume expects one argument"));
@@ -1122,7 +1889,7 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
                 result,
             });
         }
-        return Err(c.unsupported("llvm.trap"));
+        return Ok(Inst::Unsupported { opcode: callee });
     }
     if callee.starts_with("llvm.umin.")
         || callee.starts_with("llvm.umax.")
@@ -1172,12 +1939,32 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
             result: res_name,
         });
     }
+    if callee.starts_with("llvm.lifetime.")
+        || callee.starts_with("llvm.invariant.start.")
+        || callee.starts_with("llvm.invariant.end.")
+        || callee.starts_with("llvm.experimental.noalias")
+    {
+        return Ok(Inst::Assume {
+            cond: Operand::ConstBool(true),
+        });
+    }
     if callee.starts_with("llvm.masked.load")
         || callee.starts_with("llvm.masked.store")
+        || callee.starts_with("llvm.memcpy.")
+        || callee.starts_with("llvm.memmove.")
+        || callee.starts_with("llvm.memset.")
         || callee.starts_with("llvm.fma.")
         || callee.starts_with("llvm.fmuladd.")
         || callee.starts_with("llvm.fshl.i")
         || callee.starts_with("llvm.fshr.i")
+        || callee.starts_with("llvm.bswap.i")
+        || callee.starts_with("llvm.abs.i")
+        || callee.starts_with("llvm.ctpop.i")
+        || callee.starts_with("llvm.ctlz.i")
+        || callee.starts_with("llvm.cttz.i")
+        || callee.starts_with("llvm.bitreverse.i")
+        || callee.starts_with("llvm.expect.i")
+        || callee.starts_with("llvm.objectsize.i")
         || callee.starts_with("llvm.uadd.with.overflow.i")
         || callee.starts_with("llvm.usub.with.overflow.i")
         || callee.starts_with("llvm.umul.with.overflow.i")
@@ -1193,10 +1980,7 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         });
     }
     if c.lenient && callee.starts_with("llvm.") {
-        if callee.starts_with("llvm.dbg.")
-            || callee.starts_with("llvm.lifetime.")
-            || callee.starts_with("llvm.experimental.noalias")
-        {
+        if callee.starts_with("llvm.dbg.") {
             return Ok(Inst::Assume {
                 cond: Operand::ConstBool(true),
             });
@@ -1209,11 +1993,9 @@ fn parse_call(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
         });
     }
     if callee.starts_with("llvm.") {
-        return Err(c.unsupported(format!("intrinsic '@{callee}'")));
-    }
-    if callee.starts_with("llvm.dbg") {
-        // Debug intrinsic: ignored for logic (I3).
-        return Err(c.unsupported(format!("intrinsic '@{callee}'")));
+        return Ok(Inst::Unsupported {
+            opcode: format!("intrinsic '@{callee}'"),
+        });
     }
 
     Ok(Inst::Call {
@@ -1393,7 +2175,13 @@ fn parse_gep(c: &mut Cursor, result: Option<String>) -> LlvmResult<Inst> {
 
 /// Parses a whole module from `.ll` source text.
 pub fn parse_module(source: &str) -> LlvmResult<Module> {
-    parse_module_internal(source, false)
+    parse_module_internal(source, false, None)
+}
+
+/// Parses only the target functions (plus their transitive callees and direct
+/// callers for inter-procedural summaries/bounds) when `target_funcs` is `Some`.
+pub fn parse_module_for_funcs(source: &str, target_funcs: Option<&[String]>) -> LlvmResult<Module> {
+    parse_module_internal(source, false, target_funcs)
 }
 
 /// Parses a whole module in lenient discovery mode for directed hybrid fuzzing.
@@ -1402,10 +2190,94 @@ pub fn parse_module(source: &str) -> LlvmResult<Module> {
 /// nested struct layouts, and strips debug/lifetime metadata calls rather than
 /// rejecting the whole module up front.
 pub fn parse_module_lenient(source: &str) -> LlvmResult<Module> {
-    parse_module_internal(source, true)
+    parse_module_internal(source, true, None)
 }
 
-fn parse_global_decl(body: &str, line: usize, lenient: bool) -> Option<(String, Type)> {
+fn parse_range_metadata_node(rhs: &str) -> Option<(i128, i128)> {
+    let inner = rhs.strip_prefix("!{")?.strip_suffix('}')?.trim();
+    let (lhs, r) = inner.split_once(',')?;
+    let parse_typed = |part: &str| -> Option<i128> {
+        let mut it = part.split_whitespace();
+        let ty = it.next()?;
+        if !ty.starts_with('i') {
+            return None;
+        }
+        parse_i128_literal(it.next()?)
+    };
+    Some((parse_typed(lhs)?, parse_typed(r)?))
+}
+
+fn parse_const_init_bytes(c: &mut Cursor, ty: &Type) -> Option<Vec<u8>> {
+    match (ty, c.peek()) {
+        (_, Some("zeroinitializer")) => {
+            c.next();
+            let (sz, _) = size_and_align(ty)?;
+            (sz <= 256).then(|| vec![0u8; sz as usize])
+        }
+        (Type::Int(w), Some(tok)) => {
+            let v = parse_i128_literal(tok)?;
+            c.next();
+            let bytes = (*w).div_ceil(8).clamp(1, 8) as usize;
+            let val_u64 = v as i64 as u64;
+            Some(val_u64.to_le_bytes()[..bytes].to_vec())
+        }
+        (Type::Array(n, elem), Some("c")) if matches!(**elem, Type::Int(8)) => {
+            c.next();
+            let s = c.next()?;
+            let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+            let raw = inner.as_bytes();
+            let mut out = Vec::with_capacity(*n as usize);
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i] == b'\\' && i + 2 < raw.len() {
+                    if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
+                        if let Ok(b) = u8::from_str_radix(hex, 16) {
+                            out.push(b);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+                out.push(raw[i]);
+                i += 1;
+            }
+            if out.len() <= 256 {
+                out.resize(*n as usize, 0);
+                Some(out)
+            } else {
+                None
+            }
+        }
+        (Type::Array(n, elem), Some("[")) => {
+            if let Type::Int(w) = **elem {
+                c.next();
+                let elem_bytes = w.div_ceil(8).clamp(1, 8) as usize;
+                let total = (*n as usize).saturating_mul(elem_bytes);
+                if total > 256 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(total);
+                while c.peek() != Some("]") && c.peek().is_some() {
+                    let _ = parse_type(c).ok()?;
+                    let tok = c.next()?;
+                    let v = parse_i128_literal(&tok)? as i64 as u64;
+                    out.extend_from_slice(&v.to_le_bytes()[..elem_bytes]);
+                    c.eat(",");
+                }
+                Some(out)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_global_decl(
+    body: &str,
+    line: usize,
+    lenient: bool,
+) -> Option<(String, Type, Option<Vec<u8>>)> {
     let toks = tokenize(body);
     let mut c = Cursor::new_with_mode(toks, line, lenient);
     let raw_name = c.next()?;
@@ -1414,13 +2286,20 @@ fn parse_global_decl(body: &str, line: usize, lenient: bool) -> Option<(String, 
         return None;
     }
     let mut saw_global_kw = false;
+    let mut is_const = false;
     while let Some(tok) = c.peek() {
         if tok == "global" {
             saw_global_kw = true;
             c.next();
             break;
         }
-        if tok == "constant" || tok == "alias" {
+        if tok == "constant" {
+            saw_global_kw = true;
+            is_const = true;
+            c.next();
+            break;
+        }
+        if tok == "alias" {
             return None;
         }
         c.next();
@@ -1429,24 +2308,230 @@ fn parse_global_decl(body: &str, line: usize, lenient: bool) -> Option<(String, 
         return None;
     }
     let ty = parse_type(&mut c).ok()?;
+    let init_bytes = if is_const {
+        parse_const_init_bytes(&mut c, &ty)
+    } else {
+        None
+    };
     if ty.is_supported() && ty != Type::Void {
-        Some((gname, ty))
+        Some((gname, ty, init_bytes))
     } else {
         None
     }
 }
 
-fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
+fn extract_defined_fn_name(header: &str) -> Option<String> {
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b';' {
+            break;
+        }
+        if bytes[i] == b'@' {
+            let start = i + 1;
+            if start < bytes.len() && bytes[start] == b'"' {
+                let mut end = start + 1;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += 1;
+                }
+                if end < bytes.len() {
+                    let after = header[end + 1..].trim_start();
+                    if after.starts_with('(') {
+                        return Some(header[start + 1..end].to_string());
+                    }
+                }
+            } else {
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'_' | b'.' | b'$' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > start {
+                    let after = header[end..].trim_start();
+                    if after.starts_with('(') {
+                        return Some(header[start..end].to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn for_each_at_symbol(line: &str, mut cb: impl FnMut(&str)) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b';' {
+            break;
+        }
+        if bytes[i] == b'@' {
+            let start = i + 1;
+            if start < bytes.len() && bytes[start] == b'"' {
+                let mut end = start + 1;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += 1;
+                }
+                if end < bytes.len() {
+                    cb(&line[start + 1..end]);
+                    i = end + 1;
+                    continue;
+                }
+            } else {
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'_' | b'.' | b'$' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > start {
+                    cb(&line[start..end]);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn find_define_end_line(lines: &[&str], start: usize) -> usize {
+    let header_body = strip_ir_comment(lines[start]).trim();
+    if header_body.contains('{') && header_body.ends_with('}') {
+        return start + 1;
+    }
+    let mut j = start + 1;
+    while j < lines.len() {
+        if strip_ir_comment(lines[j]).trim() == "}" {
+            return j + 1;
+        }
+        j += 1;
+    }
+    lines.len()
+}
+
+fn compute_needed_func_ranges(lines: &[&str], targets: &[String]) -> HashMap<usize, (bool, usize)> {
+    let mut defs: Vec<(String, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let body = strip_ir_comment(lines[i]).trim();
+        if is_define(body) {
+            let end = find_define_end_line(lines, i);
+            let fname = extract_defined_fn_name(body).unwrap_or_default();
+            defs.push((fname, i, end));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut name_to_indices: HashMap<&str, Vec<usize>> = HashMap::with_capacity(defs.len());
+    for (idx, (fname, _, _)) in defs.iter().enumerate() {
+        name_to_indices.entry(fname.as_str()).or_default().push(idx);
+    }
+
+    let target_set: std::collections::HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let mut parse_mask = vec![false; defs.len()];
+    let mut queue: Vec<usize> = Vec::new();
+
+    for t in targets {
+        if let Some(idxs) = name_to_indices.get(t.as_str()) {
+            for &idx in idxs {
+                if !parse_mask[idx] {
+                    parse_mask[idx] = true;
+                    queue.push(idx);
+                }
+            }
+        }
+    }
+
+    // Include direct callers mentioning `@target` for caller-aware bounds.
+    if !target_set.is_empty() {
+        for (idx, (_, start, end)) in defs.iter().enumerate() {
+            if parse_mask[idx] {
+                continue;
+            }
+            let mentions_target = lines[*start..*end].iter().any(|l| {
+                let mut found = false;
+                for_each_at_symbol(l, |sym| {
+                    if target_set.contains(sym) {
+                        found = true;
+                    }
+                });
+                found
+            });
+            if mentions_target {
+                parse_mask[idx] = true;
+            }
+        }
+    }
+
+    // Transitively include defined callees needed for summaries of target functions.
+    let mut q_pos = 0;
+    while q_pos < queue.len() {
+        let idx = queue[q_pos];
+        q_pos += 1;
+        let (_, start, end) = defs[idx];
+        for l in &lines[start..end] {
+            for_each_at_symbol(l, |sym| {
+                if let Some(callee_idxs) = name_to_indices.get(sym) {
+                    for &cidx in callee_idxs {
+                        if !parse_mask[cidx] {
+                            parse_mask[cidx] = true;
+                            queue.push(cidx);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    let mut range_by_start = HashMap::with_capacity(defs.len());
+    for (idx, (_, start, end)) in defs.into_iter().enumerate() {
+        range_by_start.insert(start, (parse_mask[idx], end));
+    }
+    range_by_start
+}
+
+fn parse_module_internal(
+    source: &str,
+    lenient: bool,
+    target_funcs: Option<&[String]>,
+) -> LlvmResult<Module> {
     let lines: Vec<&str> = source.lines().collect();
     let mut functions = Vec::new();
     let mut structs: Vec<(String, StructLayout)> = Vec::new();
     let mut globals: Vec<(String, Type)> = Vec::new();
+    let mut const_globals: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut i = 0;
 
-    // Pre-pass: resolve `%name = type { ... }` struct layouts across forward/nested declarations.
+    // Fused pre-pass: resolve `%name = type { ... }` struct layouts, `!assume` metadata, and `!range` intervals.
     let mut raw_struct_lines: Vec<(usize, &str)> = Vec::new();
+    let mut metadata_nodes: HashMap<String, FunctionAssumptions> = HashMap::new();
+    let mut range_nodes: HashMap<String, (i128, i128)> = HashMap::new();
     for (line_idx, raw) in lines.iter().enumerate() {
-        let body = raw.split(';').next().unwrap_or("").trim();
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') {
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                let id = lhs.trim();
+                let rhs = rhs.trim().trim_start_matches("distinct").trim();
+                if id.starts_with('!') && rhs.starts_with("!{") {
+                    if let Some(rng) = parse_range_metadata_node(rhs) {
+                        range_nodes.insert(id.to_string(), rng);
+                    }
+                    let fa = parse_metadata_node_assumptions(rhs);
+                    if !fa.params.is_empty() || fa.max_size.is_some() {
+                        metadata_nodes.insert(id.to_string(), fa);
+                    }
+                }
+            }
+            continue;
+        }
+        let body = strip_ir_comment(raw).trim();
         if body.starts_with('%') && body.contains("= type") {
             raw_struct_lines.push((line_idx + 1, body));
         }
@@ -1458,7 +2543,7 @@ fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
             progress = false;
             let mut still_pending = Vec::new();
             for (lno, sbody) in pending {
-                if lenient && sbody.ends_with("type opaque") {
+                if sbody.ends_with("type opaque") {
                     let name = sbody
                         .split('=')
                         .next()
@@ -1486,27 +2571,48 @@ fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
             pending = still_pending;
         }
         for (lno, sbody) in pending {
-            let (name, layout) = parse_struct_type(sbody, lno, lenient, &structs)?;
-            structs.push((name, layout));
+            match parse_struct_type(sbody, lno, lenient, &structs) {
+                Ok(pair) => structs.push(pair),
+                Err(LlvmError::Unsupported { .. }) => {
+                    // Self-referential or exotic C++ struct layout: record opaque fallback
+                    // so unrelated functions in the module still parse cleanly.
+                    let name = sbody
+                        .split('=')
+                        .next()
+                        .unwrap_or("%opaque")
+                        .trim()
+                        .to_string();
+                    structs.push((
+                        name,
+                        StructLayout {
+                            size: 8,
+                            fields: Vec::new(),
+                        },
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
+    let needed_ranges = target_funcs.map(|t| compute_needed_func_ranges(&lines, t));
+
     while i < lines.len() {
         let raw = lines[i];
-        let body = raw.split(';').next().unwrap_or("").trim();
+        let body = strip_ir_comment(raw).trim();
 
         if body.is_empty() {
             i += 1;
             continue;
         }
-        // Module-level metadata, attributes, flags, identifiers.
+        // Module-level metadata, attributes, flags, COMDAT groups, identifiers.
         if body.starts_with('!')
             || body.starts_with("attributes ")
             || body.starts_with("source_filename")
             || body.starts_with("target ")
             || body.starts_with("module asm")
             || body.starts_with("uselistorder")
-            || (lenient && body.starts_with('$'))
+            || body.starts_with('$')
         {
             i += 1;
             continue;
@@ -1525,17 +2631,69 @@ fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
         // Mutable `global <ty>` declarations are recorded for concurrency & shared-memory modeling;
         // string constants and benchmarking counters without `global` are skipped.
         if body.starts_with('@') && body.contains('=') {
-            if let Some((gname, gty)) = parse_global_decl(body, i + 1, lenient) {
-                globals.push((gname, gty));
+            if let Some((gname, gty, init_bytes)) = parse_global_decl(body, i + 1, lenient) {
+                globals.push((gname.clone(), gty));
+                if let Some(bytes) = init_bytes {
+                    const_globals.insert(gname, bytes);
+                }
             }
             i += 1;
             continue;
         }
         // Function definition.
         if is_define(body) {
-            let (func, next) = parse_function(&lines, i, lenient)?;
-            functions.push(func);
-            i = next;
+            if let Some(ref map) = needed_ranges {
+                if let Some(&(should_parse, end_line)) = map.get(&i) {
+                    if !should_parse {
+                        i = end_line;
+                        continue;
+                    }
+                }
+            }
+            match parse_function(&lines, i, lenient, &metadata_nodes, &range_nodes, &structs) {
+                Ok((func, next)) => {
+                    functions.push(func);
+                    i = next;
+                }
+                Err(LlvmError::Unsupported { construct, .. }) => {
+                    // Preserve module parsing when one function header uses an unsupported
+                    // attribute (e.g. `varargs`): skip its body and emit a
+                    // stub function with `Inst::Unsupported` so it reports Unsupported while
+                    // all remaining functions still verify.
+                    let fname = body
+                        .split('@')
+                        .nth(1)
+                        .and_then(|s| s.split('(').next())
+                        .unwrap_or("unknown")
+                        .trim()
+                        .to_string();
+                    let mut j = i + 1;
+                    while j < lines.len() {
+                        if lines[j].trim() == "}" {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    functions.push(Function {
+                        name: fname,
+                        ret_ty: Type::Void,
+                        params: Vec::new(),
+                        param_addrspaces: Vec::new(),
+                        blocks: vec![Block {
+                            name: "entry".to_string(),
+                            insts: vec![Inst::Unsupported { opcode: construct }],
+                        }],
+                        preconditions: Vec::new(),
+                        concurrent_peers: Vec::new(),
+                        inst_dbg: std::collections::BTreeMap::new(),
+                        inst_ranges: std::collections::BTreeMap::new(),
+                        assumptions: FunctionAssumptions::default(),
+                    });
+                    i = j;
+                }
+                Err(e) => return Err(e),
+            }
             continue;
         }
         // Anything else at the top level.
@@ -1554,6 +2712,7 @@ fn parse_module_internal(source: &str, lenient: bool) -> LlvmResult<Module> {
         functions,
         structs,
         globals,
+        const_globals,
         debug_info,
     })
 }
@@ -1590,20 +2749,8 @@ fn parse_struct_type(
             break;
         }
         let ty = parse_type(&mut c)?;
-        let (size, a) = match &ty {
-            // A named struct field referencing a previously resolved `%struct.*` layout.
-            Type::Other(s) if s.starts_with('%') => {
-                if let Some((_, sub)) = known_structs.iter().find(|(n, _)| n == s) {
-                    (sub.size.max(1), 8.min(sub.size.max(1)))
-                } else if lenient {
-                    (8, 8)
-                } else {
-                    return Err(c.unsupported(format!("nested struct field '{s}'")));
-                }
-            }
-            t => size_and_align(t)
-                .ok_or_else(|| c.unsupported(format!("struct field type '{t}'")))?,
-        };
+        let (size, a) = resolve_struct_field_size_align(&ty, known_structs, lenient)
+            .ok_or_else(|| c.unsupported(format!("struct field type '{ty}'")))?;
         let a = if packed { 1 } else { a };
         align = align.max(a);
         // Align the field offset up to the field's alignment.
@@ -1616,6 +2763,39 @@ fn parse_struct_type(
     // Round total size up to the struct's alignment.
     let size = offset.div_ceil(align) * align;
     Ok((name, StructLayout { size, fields }))
+}
+
+fn resolve_struct_field_size_align(
+    ty: &Type,
+    known_structs: &[(String, StructLayout)],
+    lenient: bool,
+) -> Option<(u64, u64)> {
+    match ty {
+        Type::Other(s) if s.starts_with('%') => {
+            if let Some((_, sub)) = known_structs.iter().find(|(n, _)| n == s) {
+                Some((sub.size.max(1), 8.min(sub.size.max(1))))
+            } else if lenient {
+                Some((8, 8))
+            } else {
+                None
+            }
+        }
+        Type::Array(n, elem) => {
+            let (es, ea) = resolve_struct_field_size_align(elem, known_structs, lenient)?;
+            Some((es.saturating_mul(*n), ea))
+        }
+        Type::Struct(fields) => {
+            let mut off = 0u64;
+            let mut al = 1u64;
+            for f in fields {
+                let (fs, fa) = resolve_struct_field_size_align(f, known_structs, lenient)?;
+                al = al.max(fa);
+                off = off.div_ceil(fa) * fa + fs;
+            }
+            Some((off.div_ceil(al) * al, al))
+        }
+        t => size_and_align(t),
+    }
 }
 
 #[cfg(test)]
@@ -1693,5 +2873,88 @@ entry:
         assert!(insts.iter().any(|i| matches!(i, Inst::Fence { ordering } if ordering == "asm_barrier")));
         assert!(insts.iter().any(|i| matches!(i, Inst::ExtractValue { index: 0, .. })));
         assert!(insts.iter().any(|i| matches!(i, Inst::ExtractValue { index: 1, .. })));
+    }
+
+    #[test]
+    fn parses_switch_callbr_inttoptr_and_assume_metadata() {
+        let src = r#"
+@__tracepoint_test = global [2 x i64] zeroinitializer
+define i32 @kernel_patterns(i32 %sel, ptr %p) !assume !1 {
+entry:
+  %raw = ptrtoint ptr %p to i64
+  %adj = sub i64 %raw, 16
+  %container = inttoptr i64 %adj to ptr
+  store ptr inttoptr (i64 1 to ptr), ptr %container
+  callbr void asm sideeffect "1: nop", "i,!i"(ptr nonnull getelementptr inbounds nuw (i8, ptr @__tracepoint_test, i64 8))
+    to label %fall [label %alt]
+alt:
+  br label %fall
+fall:
+  %v = phi i32 [ 10, %entry ], [ 20, %alt ]
+  switch i32 %sel, label %def [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+c0:
+  %m0 = phi i32 [ %v, %fall ]
+  ret i32 %m0
+c1:
+  ret i32 2
+def:
+  ret i32 3
+}
+!1 = !{!"0 <= sel <= 4", !"min_bytes:p:64"}
+"#;
+        let m = parse_module(src).expect("should parse switch/callbr/inttoptr/metadata");
+        let f = &m.functions[0];
+        assert_eq!(f.assumptions.params["sel"].max, Some(4));
+        assert_eq!(f.assumptions.params["p"].min_bytes, Some(64));
+        assert!(f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, Inst::IntToPtr { .. })));
+        let c0 = f.blocks.iter().find(|b| b.name == "c0").expect("c0 block");
+        assert!(matches!(&c0.insts[0], Inst::Phi { incoming, .. } if incoming.len() == 1));
+    }
+
+    #[test]
+    fn selective_parse_skips_unrelated_and_preserves_callgraph() {
+        let ir = r#"
+define i32 @helper_leaf(i32 %k) {
+entry:
+  ret i32 %k
+}
+define i32 @target_entry(i32 %x) {
+entry:
+  %h = call i32 @helper_leaf(i32 %x)
+  ret i32 %h
+}
+define i32 @caller_wrapper(i32 %z) {
+entry:
+  %ok = icmp ule i32 %z, 8
+  br i1 %ok, label %do_c, label %bail
+do_c:
+  %r = call i32 @target_entry(i32 %z)
+  ret i32 %r
+bail:
+  ret i32 0
+}
+define i32 @unrelated_broken(i32 %a) {
+entry:
+  %bogus = not_an_opcode i32 %a, %a
+  ret i32 %bogus
+}
+"#;
+        let targets = vec!["target_entry".to_string()];
+        let m = parse_module_for_funcs(ir, Some(&targets)).expect("selective parse succeeds");
+        let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"target_entry"));
+        assert!(names.contains(&"helper_leaf"));
+        assert!(names.contains(&"caller_wrapper"));
+        assert!(
+            !names.contains(&"unrelated_broken"),
+            "unrelated function body must be pruned: {names:?}"
+        );
     }
 }
