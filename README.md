@@ -1,148 +1,349 @@
-# Probare -> Vector B
+# probare
 
-**Probare Vector B** is a zero-dependency-TCB verified compilation, hardware/software formal verification, and modular whole-kernel composition platform engineered in pure Rust 2021.
+Bounded C and LLVM IR verifier that requires both Z3 and cvc5 to return `unsat` before proving, compiles failed checks into standalone Clang ASan/UBSan crash reproducers, and verifies Ed25519-signed `.pch` v2 proof bundles offline.
 
----
-
-## 1. Overview
-
-Vector B expands Probare's 6-crate trusted core into a complete end-to-end formal engineering stack spanning:
-
-- **Multi-Language Native Frontends**:
-  - ISO C11/C17 + GNU/Clang + Linux kernel frontend (`probare-c-frontend`, replacing `clang -emit-llvm` on the verification path).
-  - Rust 2021 frontend (`probare-rust-frontend`: UAX #31 lexer, recursive-descent/Pratt parser, declarative macro expander, Hindley-Milner + borrow/move + unsafe checker, SMT lowerer).
-  - SystemVerilog-2017 frontend (`probare-sv-frontend`: IEEE 1800-2017 Annex B keywords, 4-state `0/1/X/Z` logic, SVA assertions, automatic FSM extraction).
-- **Declarative Autoformalization & SER**: `probare-autoform` compiles declarative `policy.toml` specifications into 26 normative verification condition templates, State-Element Reduction (SER) memory abstractions, speculative side-channel patterns, and iterative Tarjan call graphs.
-- **Unbounded Proof Engines**: `probare-houdini` (hierarchical Houdini invariant synthesis), `probare-pdr` (IC3/PDR, polynomial invariants, lexicographic termination, CHC emission), and `probare-llvm::cegar_interp` (interpolation-guided CEGAR).
-- **Table-Driven Formal ISA Semantics**: `probare-isa` specifies RV64GC (220+ rows), x86-64 + SSE4.2/AVX/AVX-512 (330+ rows + exact Intel SDM RFLAGS engine), and ARMv9-A (190 rows + PSTATE NZCV) behind the `probare_core::IsaSemantics` trait.
-- **Verified Codegen & Refinement Chain**: `probare-codegen` (SSA MIR, 10 refinement-carrying optimization passes, instruction selection, Chaitin-Briggs register allocation with linear-scan intervals and spill/fill, list scheduling, ELF64 emission) paired with `probare-refine` (hash-chained translation validation and DRAT/Alethe/LSP certificates).
-- **Modular Whole-Kernel Verification**: `probare-kernel` extracts C module dependency DAGs (`EXPORT_SYMBOL*`, structs, globals, `#include`), synthesizes assume/guarantee contracts, verifies modules in parallel, composes global kernel invariants (page tables, slab allocator, RCU), and caches verdicts across 64-core scale runs.
-- **Air-Gapped Standalone Verifier & `.pch` v3**: `probare-verify` (`< 2 MB`, zero solver dependencies) independently validates Ed25519 `.pch` v2/v3 headers, refinement chains, ISA encodings/CFGs, and policy obligation accounting.
+[Features](#features) · [How to use](#how-to-use) · [Integrations](#integration-with-other-tools) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Disclosures](#disclosures) · [Goals and non-goals](#project-goals-and-non-goals)
 
 ---
 
-## 2. Quickstart
+## Features
 
-### Build Workspace (Release)
+### Dual-solver proofs
+
+Probare emits standard SMT-LIB 2 (`QF_BV` / `QF_ABV`) verification conditions and dispatches each negated obligation to both Z3 and cvc5. A `PROVED` verdict (exit `0`) is produced only when both solvers return `unsat` under approved solver versions. Single-solver runs (`--solver z3`, `--solver cvc5`, `--solver bitwuzla`, `--solver pantheon`, or `--unbounded`) return `proved_single_solver` (exit `11`) and never mint a `ProvedToken`.
+
+### Live sanitizer crash reproducers
+
+`probare audit` does not report a bare solver `sat` answer as a confirmed bug. When a solver finds a counterexample model, Probare evaluates it in the logic-IR concrete evaluator and compiles a standalone C harness with Clang AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -fno-sanitize-recover=all`). Models that fail to reproduce are downgraded to `possible_violation`.
+
+### Offline signed proof bundles
+
+A `.pch` v2 file pairs a canonical 256-byte `LPCH` header (verdict, bug class, source line, loop bound `K`, solver slots, SHA-256 digests, timestamp, and Ed25519 signature over bytes `0..192`) with a `tar.gz` trailer containing `target.ll`, `smt_trace.smt2`, `results.json`, and `exploit.c` (when refuted). The standalone `probare-verify` binary has zero solver dependencies and validates signatures and attached SHA-256 digests offline.
+
+### Fail-closed verdicts
+
+Timeouts, crashes, missing or unapproved solver binaries, queries over 4 MiB, unsupported LLVM IR constructs, and loops that exceed `--unwind-bound` never produce `PROVED`. They return `UNKNOWN` (exit `11`) or `ERROR` (exit `20`). A looped function is proved at bound `K` only if the loop-unwinding assertion at iteration `K + 1` is also dual-solver `unsat`.
+
+### Small trusted core
+
+The workspace contains 35 crates on branch `full-200k`, with a narrow trusted computing base marked `trust = "trusted"` in crate manifests: `probare-core`, `probare-verdict`, `probare-verify`, `probare-syntax`, `probare-sema`, `probare-interp`, and `probare-vcgen`. Only `probare-verdict` can construct `ProvedToken` (private `_private: ()` field, no `Default`, no `Deserialize`). Workspace lints set `unsafe_code = "deny"`; 20 crate libraries (including `probare-core`, `probare-verdict`, and `probare-verify` lib) enforce `#![forbid(unsafe_code)]`. `probare-ir` and `probare-smt` are marked `trust = "untrusted"`. The only `unsafe` block in the workspace is in `probare-solver/src/pantheon.rs` behind the opt-in `pantheon-ffi` feature (disabled by default).
+
+---
+
+## How to use
+
+### Build and run in Docker
+
+Build the image from the repository root and mount your working directory at `/work`:
 
 ```bash
-cargo build --release
+docker build -t probare:local .
+docker run --rm -v "$PWD:/work" -w /work probare:local verify-ll target.ll
+```
+
+> [!IMPORTANT]
+> The checked-in `Dockerfile`, `action/Dockerfile`, and `.github/workflows/ci.yml` install Debian/Ubuntu `z3` and static `cvc5 1.2.0` (without verifying `CVC5_SHA256`), whereas `crates/probare-driver/src/manifest.rs` requires `Z3 version 5.1.0 - 64 bit` and `cvc5 1.4.2 [git 282d5e0 on branch HEAD]`. Dual-solver consensus returns exit `20` (`unapproved_version`) unless the container binaries match the manifest.
+
+### Audit a single C file
+
+Compiles the C file with system `clang -O0 -Xclang -disable-O0-optnone -S -emit-llvm -fno-discard-value-names -g`, verifies the IR with Z3 and cvc5, synthesizes ASan/UBSan reproducers for SAT obligations, and writes an evidence directory (does not emit `.pch` directly):
+
+```bash
+probare audit driver.c --output evidence_dir/
+```
+
+### Pass include paths, macros, and loop unwind bounds
+
+```bash
+probare audit driver.c \
+  -I include/ \
+  -D CONFIG_FOO=1 \
+  --unwind-bound 16 \
+  --output evidence_dir/
+```
+
+Valid `--unwind-bound` values are `1..=64` (default `8`).
+
+### Seal and verify a `.pch` v2 bundle offline
+
+Seal an evidence directory that contains `target.ll`, `smt_trace.smt2`, and `results.json` (plus optional `exploit.c`):
+
+```bash
+PROBARE_SIGNING_KEY=./signing_key.pem \
+  probare evidence export-pch evidence_dir/ --output evidence_dir/artifact.pch
+```
+
+Verify the `.pch` v2 bundle offline with `probare-verify`:
+
+```bash
+probare-verify evidence_dir/artifact.pch --key ./signing_key.pub
+```
+
+You can also verify via the main CLI using `probare evidence verify-pch evidence_dir/artifact.pch`.
+
+### Verify LLVM IR directly and emit JSON or SARIF
+
+```bash
+probare verify-ll target.ll --unwind-bound 8 --format json
+probare verify-ll target.ll --unwind-bound 8 --format sarif > results.sarif
+```
+
+Single-solver advisory check (never exits `0` on `unsat`):
+
+```bash
+probare verify-ll target.ll --solver z3
+```
+
+### Verify the bundled VirtIO proof files offline
+
+```bash
+./target/release/probare-verify targets/virtio/pch/*.pch --key test_key.pub
+```
+
+### Exit codes
+
+From `crates/probare-cli/src/lib.rs`:
+
+| Code | Constant | Meaning |
+|---:|---|---|
+| `0` | `PROVED` | Dual-solver `unsat` consensus on all obligations (or valid `PROVED` `.pch`). |
+| `10` | `REFUTED` | Violation confirmed by concrete replay (or valid `REFUTED` `.pch`). |
+| `11` | `UNKNOWN` | Inconclusive: timeout, `unknown`, `possible_violation`, `bound_insufficient`, or `proved_single_solver`. |
+| `20` | `ERROR` | Missing or unapproved solver, solver disagreement, parse/internal error, unsupported construct, or failed `.pch` verification. |
+| `64` | `USAGE` | Invalid CLI flags or missing arguments. |
+
+In non-TTY mode, `probare audit` exits `2` and prints remediation JSON when a looped function hits `bound_insufficient`.
+
+---
+
+## Integration with other tools
+
+### Docker
+
+Run `probare`, `probare-fuzz`, or `probare-verify` without installing Rust or solvers locally:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work probare:local \
+  audit path/to/file.c -I path/to/include --unwind-bound 16 --output out/
+```
+
+The container image installs `probare`, `probare-fuzz`, `probare-verify`, and `libprobare_mutator.so` under `/usr/local/bin` and `/usr/local/lib/probare`.
+
+### GitHub Actions and SARIF
+
+The composite action in `action/action.yml` builds `action/Dockerfile`, runs `probare-fuzz audit` over the target list, self-verifies `.pch` bundles with `probare-verify`, and optionally uploads `probare.sarif` to GitHub Code Scanning via `github/codeql-action/upload-sarif@v3`.
+
+```yaml
+- uses: ./action
+  with:
+    targets: "targets/zephyr-v4.4.2/drivers/virtio/virtio_common.c:virtio_isr"
+    k: "16"
+    solvers: "z3,cvc5"
+    fuzz-time: "60"
+    fail-on: "refuted"
+    emit-pch: "true"
+    emit-sarif: "true"
+    verify-key: "test_key.pub"
+```
+
+Outputs: `verdict`, `sarif-file`, `pch-dir`, `exit-code`. See `.github/workflows/probare-gate-example.yml` for a complete workflow file.
+
+### CI exit-code gating
+
+```bash
+set +e
+probare verify-ll build/target.ll --unwind-bound 16 --format sarif > probare.sarif
+rc=$?
+set -e
+
+case "$rc" in
+  0)  echo "proved" ;;
+  10) echo "confirmed bug"; exit 1 ;;
+  11) echo "unknown or bound insufficient" ;;
+  *)  echo "verifier error ($rc)"; exit "$rc" ;;
+esac
+```
+
+### Clang and custom build flags
+
+Compile any translation unit with your project's normal flags, then pass the emitted `.ll` file to `probare verify-ll`:
+
+```bash
+clang -O0 -Xclang -disable-O0-optnone -S -emit-llvm -fno-discard-value-names -g \
+  -I include/ -D MY_FLAG=1 src/module.c -o build/module.ll
+probare verify-ll build/module.ll --unwind-bound 16
+```
+
+### Air-gapped offline verification
+
+Ship only the `probare-verify` binary, the `.pch` file, and your pinned Ed25519 public key (SPKI PEM or 64-character hex file with `.pub` extension). No Z3, cvc5, Clang, or network access is required:
+
+```bash
+probare-verify release.pch --key release_signing.pub
+```
+
+---
+
+## Installation
+
+### Docker
+
+```bash
+docker build -t probare:local .
+```
+
+### From source
+
+Prerequisites:
+
+- Rust `1.85.0` with `rustfmt` and `clippy` (pinned in `rust-toolchain.toml`).
+- `clang`, `llvm`, and `gcc` with ASan/UBSan runtime libraries.
+- Approved SMT solvers on `PATH` (from `crates/probare-driver/src/manifest.rs`):
+  - `z3`: `Z3 version 5.1.0 - 64 bit`
+  - `cvc5`: `cvc5 1.4.2 [git 282d5e0 on branch HEAD]`
+- Optional (for 5-solver Pantheon manifest in `probare-driver`): `bitwuzla 0.9.1`, `opensmt` (SHA-256 pinned), `yices-smt2 2.7.0`, or `mathsat 5.6.8`.
+
+Build and test:
+
+```bash
+cargo build --workspace --release
+cargo test --workspace
+```
+
+Binaries are written to `target/release/probare`, `target/release/probare-fuzz`, and `target/release/probare-verify`. To build the optional AFL++ custom mutator shared object:
+
+```bash
+gcc -shared -O2 -fPIC -Wall -Wextra -Werror \
+  -o crates/probare-fuzz/mutator/libprobare_mutator.so \
+  crates/probare-fuzz/mutator/probare_mutator.c -lpthread
+```
+
+---
+
+## Configuration
+
+### `probare.toml`
+
+`probare-fuzz` reads defaults from `probare.toml` (CLI flags override file settings):
+
+```toml
+[fuzz]
+k = 16
+time = 60
+map_parallel = 2
+fuzz_cores = 1
+ram_budget = 4
+smt_memory_limit = 1
+solvers = ["z3", "cvc5"]
+asan = true
+avx512 = false
+afl_path = "afl-fuzz"
+mutator_path = "crates/probare-fuzz/mutator/libprobare_mutator.so"
+signing_key = "test_key.pem"
+```
+
+### Signing and verifying keys
+
+- **Signing** (`probare-evidence/src/pch_bundle.rs`): checks explicit hint, `PROBARE_SIGNING_KEY`, `PROBARE_SIGNING_KEY_HEX`, `./test_key.pem`, and falls back to `DEFAULT_DEV_SIGNING_SEED` (defined in `crates/probare-core/src/pch.rs`).
+- **Verifying** (`probare-verify/src/main.rs`): pass `-k` / `--key <file|hex>` accepting SPKI PEM public keys, PKCS#8 private keys (derives the public key), or 64-character hex `.pub` files.
+
+> [!NOTE]
+> If `--key` is omitted on `probare-verify` (or when calling `probare evidence verify-pch`), verification silently falls back to the public development seed committed in `crates/probare-core/src/pch.rs`. Always pass `--key <pinned_pub_key>` for non-test certificates.
+
+### Solver pinning
+
+Approved solver version banners and SHA-256 digests are compiled into `crates/probare-driver/src/manifest.rs` (`APPROVED_SOLVER_VERSIONS` and `PINNED_PANTHEON_LOCAL`). On startup, `probare` also checks `./trusted_hashes.json` if present in the working directory for binaries found in `/usr/local/bin`, `/usr/bin`, `/bin`, or `$HOME/.local/bin`.
+
+### Loop unwinding
+
+Set `--unwind-bound <K>` (range `1..=64`, default `8`). Raising `K` increases path size and solver runtime linearly to exponentially on branching loops. Lowering `K` finishes faster, but any loop that can iterate more than `K` times returns `UNKNOWN` (`bound_insufficient`).
+
+---
+
+## Troubleshooting
+
+- **Exit `11` (`UNKNOWN`) from `bound_insufficient` or solver timeout**: Raise `--unwind-bound <K>` (up to `64`) when `recommended_k` is reported. For timeouts, reduce branch complexity or audit a smaller helper translation unit.
+- **Exit `20` (`ERROR`) from missing or unapproved solver**: Run `z3 --version` and `cvc5 --version` and compare against `APPROVED_SOLVER_VERSIONS` in `crates/probare-driver/src/manifest.rs`. Check `which z3` and `which cvc5`, and verify `./trusted_hashes.json` if running from the repository root.
+- **ASan/UBSan reproducer fails to compile or run**: Install Clang's sanitizer runtime packages (`libclang-rt` / `compiler-rt` for your distribution). `probare audit` downgrades unverified SAT models to `possible_violation` rather than claiming `confirmed_bug`.
+- **Verifier fails on a `.pch` file**: Confirm you passed the matching `--key <file.pub>` and that attached `target.ll`, `smt_trace.smt2`, `results.json`, and `exploit.c` files match the signed header SHA-256 digests. Test certificates under `targets/virtio/pch/` are signed for `test_key.pub`.
+- **Unsupported C or LLVM IR construct (exit `20`)**: Probare fails closed on unmodeled instructions such as scalar floating-point ops or non-empty inline assembly. See [SOUNDNESS.md](SOUNDNESS.md) for the explicit verification boundary.
+- **CI or Docker builds return exit `20` on solver mismatch**: See the version note under [How to use](#build-and-run-in-docker).
+
+---
+
+## Disclosures
+
+Entries below reflect only metadata committed in [FINDINGS.md](FINDINGS.md) and `disclosures/` on this branch. Advisory files under `disclosures/` are included as repository documentation without PoC reproducers.
+
+| ID / Package | Target | Status in repo | Offline verification |
+|---|---|---|---|
+| **CVE-2026-13212** | Zephyr RTOS VirtIO (`v4.4.1` / `v4.4.2`) | Public in `FINDINGS.md`; `.pch` v2 sealed | `probare-verify targets/virtio/pch/pch_cve_2026_13212_v441.pch --key test_key.pub` |
+| **Zephyr #122029** | Zephyr RTOS VirtIO (`v4.4.1` & `v4.4.2`) | Public in `FINDINGS.md`; `.pch` v2 sealed | `probare-verify targets/virtio/pch/pch_zephyr_122029_dup_free.pch --key test_key.pub` |
+| **Zephyr #122559 (A)** | Zephyr RTOS VirtIO (`v4.4.1` & `v4.4.2`, big-endian) | Public in `FINDINGS.md`; `.pch` v2 sealed | `probare-verify targets/virtio/pch/pch_zephyr_122559_bswap_oob.pch --key test_key.pub` |
+| **Zephyr #122559 (B)** | Zephyr RTOS VirtIO (`v4.4.2`) | Public in `FINDINGS.md`; `.pch` v2 sealed | `probare-verify targets/virtio/pch/pch_zephyr_virtio_chain_oob.pch --key test_key.pub` |
+| `disclosures/01_msrc_hv_confidential_vm/` | Linux `drivers/hv/` & MsQuic | Advisory + patch text in repo (no CVSS/embargo metadata in file) | — |
+| `disclosures/02_apple_xnu_srp/` | XNU `xnu-12377.1.9` | Advisory + patch text in repo (no CVSS/embargo metadata in file) | — |
+| `disclosures/03_linux_kernel_security/` | Linux `7.4.0-rc3` (`io_uring`, `vhost`/`vringh`) | Advisory + patch text in repo (no CVSS/embargo metadata in file) | — |
+| `disclosures/04_dpdk_zephyr_freertos_cves/` | DPDK `v26.11-rc4`, Zephyr `v4.5.99`, FreeRTOS `83a45bf` | Ready-to-submit advisory package in repo (no CVSS/embargo date in file) | — |
+
+---
+
+## Development & Documentation
+
+Run formatting, lints, workspace tests, conformance suites, and mutation gates:
+
+```bash
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --release
+cargo test --workspace
+bash scripts/run_conformance.sh
+cargo test -p probare-core --features mutation
+LANE=H bash scripts/mutation_gate.sh
+LANE=G bash scripts/mutation_gate.sh
 ```
 
-### Core CLI Commands
+`scripts/run_conformance.sh` runs `conformance/cases/` (79 `.prb` cases) and `conformance-c/cases/` (29 C/LLVM cases). The extra `conformance-c/` suites (`double_fetch`, `interprocedural`, `loop_accel`, `taint_diff`, `type_confusion`) run as part of `cargo test --workspace` under `probare-llvm`.
 
-```bash
-# Verify a Probare core source file
-probare check file.prb
+Documentation in this repository:
 
-# Audit a C file end-to-end (LLVM IR + dual-solver consensus + evidence + reproducer)
-probare audit file.c --output evidence_dir/ --unwind-bound 8
-
-# Verified compilation (Rust or C) -> ELF64 + 512-byte .pch v3 certificate
-probare synthesize file.rs --policy policy.toml --isa x86_64 -o out/
-
-# Modular whole-kernel verification across a C source tree
-probare kernel ./linux --policy policy.toml
-
-# Decode and validate an ELF binary against formal ISA semantics
-probare isa-check out/out.elf --isa x86_64
-
-# Standalone offline cryptographic & proof verification (< 2 MB binary)
-probare-verify out/out.pch
-```
-
----
-
-## 3. Trust Model & Architecture Tiers
-
-Probare enforces a strict three-tier trust boundary (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
-
-| Tier | Crates | Constraints |
-|---|---|---|
-| **Trusted Core (TCB)** | `probare-core`, `probare-ir`, `probare-smt`, `probare-verdict`, `probare-verify` (core checkers), `probare-assume` | `#![forbid(unsafe_code)]`, zero external solver dependencies, deterministic `BTreeMap` iteration, canonical SHA-256 framing |
-| **Untrusted Pipeline** | `probare-c-frontend`, `probare-rust-frontend`, `probare-sv-frontend`, `probare-autoform`, `probare-houdini`, `probare-pdr`, `probare-isa`, `probare-codegen`, `probare-refine`, `probare-kernel`, `probare-llvm`, `probare-solver`, `probare-driver`, `probare-evex`, `probare-evidence`, `probare-report`, `probare-cli`, `probare-fuzz` | Every untrusted result must be backed by a re-checkable SMT query, counterexample replay, or hash-chained `.pch` v3 certificate |
-| **Standalone Verifier** | `probare-verify` binary (`628 KB` stripped) | Air-gapped, `< 2 MB`, `< 10 ms` offline verification (Ed25519 `.pch` v2/v3, RUP/RAT DRAT, Alethe resolution) |
+- [ARCHITECTURE.md](ARCHITECTURE.md) — system pipeline, crate tiers, and `.pch` v2 256-byte header layout.
+- [SOUNDNESS.md](SOUNDNESS.md) — soundness invariant, `ProvedToken`, dual-solver consensus, and replay rules.
+- [TRUST.md](TRUST.md) — legacy v0 TCB baseline.
+- [FINDINGS.md](FINDINGS.md) — VirtIO findings and `.pch` v2 certificate index.
+- [CHANGELOG.md](CHANGELOG.md) — v1.0.0 and v1.1.0 release notes.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — prerequisites, target layout, and pre-PR checks.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Vector B architecture notes.
+- [docs/ARCHITECTURE_DELTA.md](docs/ARCHITECTURE_DELTA.md) — Phase Z3 CLI and crate delta.
+- [docs/BASELINE.md](docs/BASELINE.md) — baseline measurements.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — benchmark test target list.
+- [docs/CODEGEN.md](docs/CODEGEN.md) — MIR, passes, register allocation, and ELF64 emitter notes.
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — deployment and solver setup notes.
+- [docs/ISA_SEMANTICS.md](docs/ISA_SEMANTICS.md) — RV64GC, x86-64, and ARMv9-A semantics tables.
+- [docs/KERNEL_MODEL.md](docs/KERNEL_MODEL.md) — modular kernel DAG verification notes.
+- [docs/POLICY.md](docs/POLICY.md) — declarative `policy.toml` schema.
+- [docs/REFINEMENT.md](docs/REFINEMENT.md) — translation-validation chain format.
+- [docs/SOLVERS.md](docs/SOLVERS.md) — solver integration notes.
 
 ---
 
-## 4. Acceptance Gates & Live External-Oracle Diligence Gates
+## Project goals and non-goals
 
-| Gate | Target / Threshold | Empirically Verified Status (`v2.0.0-diligence`) |
-|---|---|---|
-| **C11 Frontend (CASTLE-C250 + Live `clang`)** | 250/250 parse, IR delta `<= 0.48%` + live native execution parity | **250/250 parse, `0.18%` inst delta vs clang, 25/25 bit-exact native execution parity vs `clang`** (`diligence_frontend_diff`) |
-| **Rust 2021 Frontend (Live `rustc` + Self-Host)** | 100-program gate + live `rustc` diff + Probare codebase self-host | **20/20 live `rustc` accept/reject parity + 298/298 Probare `.rs` files (`107k+ LoC`) lex & parse with 0 errors / 0 panics** (`dogfood_probare_on_probare`) |
-| **SystemVerilog-2017 Frontend** | 50/50 designs parse + PicoRV32 `cpu_state` FSM extraction | **50/50 designs + FSM extraction** (external Verilator/Yosys parity scheduled for v2.1) |
-| **Autoformalization & SER** | 26/26 VC templates, `>= 2x` SER reduction | **26/26 templates, 125× SER reduction** |
-| **Unbounded Proof Engines** | IC3 proves safe counter, refutes reachable bug, 50 loop instances | **PASS** (trait/oracle boundary; live Spacer/CHC backend in `probare-llvm`) |
-| **Formal ISA Semantics (Physical CPU Silicon)** | Intel SDM flags + physical x86-64 `pushfq` + 3,000 cross-ISA seqs | **720/720 (100.0%) physical host x86-64 CPU `pushfq` parity** (`diligence_isa_silicon`); RV64/ARMv9 QEMU/Spike parity scheduled for v2.1 |
-| **Codegen & Refinement (Live Z3 + Bitwuzla)** | Bit-exact `QF_ABV` TV + negative bug check + native x86-64 vs `gcc -O2` | **10/10 passes `UNSAT` on BOTH Z3 & Bitwuzla; 1-op bug caught `SAT` by BOTH; 1,000/1,000 native parity vs `gcc -O2`** (`3.60x` stack-slot emitter; `<= 1.5x` regalloc emitter is v2.1 target) |
-| **Kernel Verification (Live Z3 + cvc5)** | Real Linux/DPDK/FreeRTOS C suites + `virtio_net.c` + `ext4/inode.c` | **971 live dual-solver proofs + 4 live confirmed kernel bug refutations** at `44.2 MB` peak RSS (`diligence_kernel_live`); full 40M-LoC Linux Kbuild ingestion is v2.1 target |
-| **Air-Gapped Proof Checker & `.pch` v3** | Sound RUP/RAT DRAT + Alethe resolution + Ed25519 512B `.pch` v3 | **PASS** inside `628 KB` (`< 2 MB`) zero-solver binary (`probare-verify`) |
-| **CASTLE-C250 Regression Gate** | 250/250 parse, IR delta `<= 0.48%`, score `>= 720` | **250/250 parse, `0.18%` inst delta, score `= 720`** |
+Goals:
 
----
+- Require independent Z3 and cvc5 `unsat` agreement before returning `PROVED`.
+- Confirm solver `sat` models with concrete evaluation and ASan/UBSan C reproducers before reporting `confirmed_bug`.
+- Seal verification outputs in compact Ed25519-signed `.pch` v2 bundles checkable offline without solvers.
+- Fail closed (`UNKNOWN` or `ERROR`) on timeouts, missing solvers, insufficient loop bounds, and unmodeled IR.
 
-## 5. Workspace Crate Map
+Non-goals:
 
-### Existing Foundation Crates (20)
-- `probare-core`: Spans, SHA-256, `IsaSemantics` trait, `.pch` v2/v3 headers, mutation guards.
-- `probare-ir`: Typed sorts, bitvector terms, formulas, `BigBv`, `MemoryState`, `AllocatorState`, `ObligationKind`, kernel IR models (`page_table`, `slab`, `vmalloc`, `ordering`, `rcu`, `percpu`, `locks`, `irq`).
-- `probare-syntax`, `probare-sema`, `probare-interp`, `probare-vcgen`: Core Probare language frontend & interpreter.
-- `probare-smt`, `probare-driver`, `probare-solver`, `probare-verdict`: SMT-LIB2 emission, 5-solver Pantheon consensus, verdict lattice.
-- `probare-llvm`: LLVM IR parser, path unroller, symbolic verifier, interpolation CEGAR (`cegar_interp`).
-- `probare-evex`: Verified AVX-512 EVEX lowering and translation validator.
-- `probare-evidence`, `probare-report`, `probare-assume`, `probare-verify`: Evidence bundles, `.pch` v2/v3, SARIF/JSON reports, standalone verifier.
-- `probare-cli`, `probare-fuzz`, `probare-c-frontend`: CLI, directed hybrid fuzzer, native C11/C17 frontend.
-
-### Vector B Extension Crates (10)
-- `probare-rust-frontend`: Rust 2021 lexer, parser, macro expander, type/borrow checker, SMT lowerer.
-- `probare-sv-frontend`: SystemVerilog-2017 4-state lexer, parser, SVA/FSM lowerer.
-- `probare-autoform`: Policy TOML parser, 26 VC templates, SER abstraction, side-channel patterns, Tarjan call graph.
-- `probare-houdini`: Hierarchical Houdini decomposition & inductive invariant composition.
-- `probare-pdr`: IC3/PDR engine, polynomial invariants, termination ranking functions, CHC emitter.
-- `probare-isa`: Table-driven formal ISA semantics for RV64GC, x86-64 (SSE/AVX/AVX-512), and ARMv9-A.
-- `probare-codegen`: SSA MIR, 10 verified optimization passes, isel, Chaitin-Briggs regalloc, list scheduler, ELF64 emitter.
-- `probare-refine`: Per-pass refinement proof obligations, SHA-256 hash chains, DRAT/Alethe/LSP certificates.
-- `probare-kernel`: Kernel module DAG extraction, assume/guarantee contracts, parallel per-module verifier, whole-kernel composition, 64-core scale manager.
-- `probare-vector-b-tests`: Consolidated Phase 12 acceptance gates and regression/scaling benchmarks.
+- Unbounded whole-program verification of arbitrary C kernels or multi-million-line repositories.
+- Replacing general-purpose coverage-guided fuzzers (Probare pairs SMT mapping with `probare-fuzz` / AFL++).
+- Modeling arbitrary non-empty inline assembly, hardware faults, or full IEEE-754 floating-point UB semantics.
+- Proving properties of unmodeled constructs or trusting unverified user `--assume` bounds.
 
 ---
 
-## 6. Configuration & Policy Reference
+## License
 
-Declarative policies live in `policy.toml` across 7 security/verification domains (`memory_safety`, `concurrency`, `side_channels`, `isolation`, `type_safety`, `information_flow`, `kernel_specific`). See [docs/POLICY.md](docs/POLICY.md) for the complete schema, toggle list, `[[assumption]]` blocks, and glob target filters.
-
----
-
-## 7. Evidence Format (`.pch` v3)
-
-Vector B extends the 256-byte `.pch` v2 header to a 512-byte `.pch` v3 header committing cryptographically to:
-- `refinement_chain_hash` (32 B): end-to-end SHA-256 chain of all compilation/optimization proofs.
-- `isa_semantics_version` (4 B LE): version pin of the formal ISA row table.
-- `policy_toml_hash` (32 B): SHA-256 of the exact declarative policy used during verification.
-- `kernel_module_dag_hash` (32 B): SHA-256 of the verified kernel module dependency DAG.
-- `incremental_metadata_hash` (32 B): SHA-256 of incremental cache/artifact metadata.
-
----
-
-## 8. Documentation Index
-
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Trust tiers, data flow, crate graph, global invariants.
-- [docs/POLICY.md](docs/POLICY.md) — Declarative `policy.toml` syntax, 26 templates, assumptions, validation.
-- [docs/ISA_SEMANTICS.md](docs/ISA_SEMANTICS.md) — Table-driven RV64GC, x86-64 flags engine, ARMv9-A semantics.
-- [docs/KERNEL_MODEL.md](docs/KERNEL_MODEL.md) — Module DAG extraction, assume/guarantee composition, 64-core scaling.
-- [docs/CODEGEN.md](docs/CODEGEN.md) — SSA MIR, 10 passes, Chaitin-Briggs allocation, list scheduling, ELF64 layout.
-- [docs/REFINEMENT.md](docs/REFINEMENT.md) — Per-pass translation validation, hash chains, DRAT/Alethe/LSP certificates.
-- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — Air-gapped verifier, pinned Pantheon solvers, CI gates.
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — CASTLE-C250, kernel scaling, PDR, ISA, and codegen metrics.
-- [CHANGELOG.md](CHANGELOG.md) — Release history from v1.0.0 to v1.1.0 (Vector B).
-
----
-
-## 9. Contributing & License
-
-All contributions to Trusted Core crates MUST uphold `#![forbid(unsafe_code)]`, zero external dependencies, zero `clippy -D warnings` diagnostics, and pass the full CASTLE-C250 regression gate (`score >= 720`).
-
-Licensed under the MIT License.
+The workspace license in `Cargo.toml` and [LICENSE](LICENSE) is **MIT**. Five Vector B crates (`probare-autoform`, `probare-houdini`, `probare-pdr`, `probare-rust-frontend`, `probare-sv-frontend`) declare `license = "Apache-2.0"` in their individual `Cargo.toml` files; no separate `LICENSE-APACHE` file exists at the repository root.
