@@ -10,7 +10,7 @@ Bounded C and LLVM IR verifier that requires both Z3 and cvc5 to return `unsat` 
 
 ### Dual-solver proofs
 
-Probare emits standard SMT-LIB 2 (`QF_BV` / `QF_ABV`) verification conditions and dispatches each negated obligation to both Z3 and cvc5. A `PROVED` verdict (exit `0`) is produced only when both solvers return `unsat` under approved solver versions. Single-solver runs (`--solver z3`, `--solver cvc5`, `--solver bitwuzla`, `--solver pantheon`, or `--unbounded`) return `proved_single_solver` (exit `11`) and never mint a `ProvedToken`.
+Probare emits standard SMT-LIB 2 (`QF_BV` / `QF_ABV`) verification conditions and dispatches each negated obligation to both Z3 and cvc5. A `PROVED` verdict (exit `0`) is produced only when both solvers return `unsat` under approved solver versions. Passing non-dual `--solver` or `--unbounded` flags fails closed with `Unsupported` (exit `20`).
 
 ### Live sanitizer crash reproducers
 
@@ -42,38 +42,40 @@ docker run --rm -v "$PWD:/work" -w /work probare:local verify-ll target.ll
 ```
 
 > [!IMPORTANT]
-> The checked-in `Dockerfile`, `action/Dockerfile`, and `.github/workflows/ci.yml` install Debian/Ubuntu `z3` and static `cvc5 1.2.0` (without verifying `CVC5_SHA256`), whereas `crates/probare-driver/src/manifest.rs` requires `Z3 version 5.1.0 - 64 bit` and `cvc5 1.4.2 [git 282d5e0 on branch HEAD]`. Dual-solver consensus returns exit `20` (`unapproved_version`) unless the container binaries match the manifest.
+> `Dockerfile` and `action/Dockerfile` use `ubuntu:24.04`, `libclang-rt-18-dev`, and SHA-256-verified Z3 `4.13.4` and cvc5 `1.4.2`, matching `APPROVED_SOLVER_VERSIONS` in `crates/probare-driver/src/manifest.rs`. `.github/workflows/ci.yml` still installs unpinned distro `z3` and unverified `cvc5 1.2.0`.
 
 ### Audit a single C file
 
-Compiles the C file with system `clang -O0 -Xclang -disable-O0-optnone -S -emit-llvm -fno-discard-value-names -g`, verifies the IR with Z3 and cvc5, synthesizes ASan/UBSan reproducers for SAT obligations, and writes an evidence directory (does not emit `.pch` directly):
+Compiles the C file with `clang` (or `--frontend probare`), verifies the IR with Z3 and cvc5, synthesizes ASan/UBSan reproducers for SAT obligations, writes an evidence directory, and optionally seals a `.pch` v2 certificate:
 
 ```bash
-probare audit driver.c --output evidence_dir/
+probare audit driver.c --output evidence_dir/ --pch evidence_dir/artifact.pch --signing-key ./signing_key.pem
 ```
 
-### Pass include paths, macros, and loop unwind bounds
+### Pass include paths, macros, compile databases, and loop unwind bounds
 
 ```bash
 probare audit driver.c \
   -I include/ \
   -D CONFIG_FOO=1 \
+  --cdb compile_commands.json \
+  --func target_fn \
   --unwind-bound 16 \
   --output evidence_dir/
 ```
 
-Valid `--unwind-bound` values are `1..=64` (default `8`).
+Valid `--unwind-bound` values are `1..=64` (default `8`). Additional flags include `-isystem`, `-include`, `-imacros`, `-U`, `-nostdinc`, `--max-size <bytes>`, `--assume <file.json>`, and `--assume-dwarf-sizes`.
 
 ### Seal and verify a `.pch` v2 bundle offline
 
-Seal an evidence directory that contains `target.ll`, `smt_trace.smt2`, and `results.json` (plus optional `exploit.c`):
+Seal an existing evidence directory that contains `target.ll`, `smt_trace.smt2`, and `results.json` (plus optional `exploit.c`):
 
 ```bash
 PROBARE_SIGNING_KEY=./signing_key.pem \
   probare evidence export-pch evidence_dir/ --output evidence_dir/artifact.pch
 ```
 
-Verify the `.pch` v2 bundle offline with `probare-verify`:
+Verify the `.pch` v2 bundle offline with `probare-verify` (`--key` is required; pass `--allow-dev-key` only for test fixtures signed with the public dev seed):
 
 ```bash
 probare-verify evidence_dir/artifact.pch --key ./signing_key.pub
@@ -86,12 +88,7 @@ You can also verify via the main CLI using `probare evidence verify-pch evidence
 ```bash
 probare verify-ll target.ll --unwind-bound 8 --format json
 probare verify-ll target.ll --unwind-bound 8 --format sarif > results.sarif
-```
-
-Single-solver advisory check (never exits `0` on `unsat`):
-
-```bash
-probare verify-ll target.ll --solver z3
+probare verify-ll target.ll --func target_fn --assume contracts.json --assume-dwarf-sizes
 ```
 
 ### Verify the bundled VirtIO proof files offline
@@ -199,8 +196,8 @@ Prerequisites:
 - Rust `1.85.0` with `rustfmt` and `clippy` (pinned in `rust-toolchain.toml`).
 - `clang`, `llvm`, and `gcc` with ASan/UBSan runtime libraries.
 - Approved SMT solvers on `PATH` (from `crates/probare-driver/src/manifest.rs`):
-  - `z3`: `Z3 version 5.1.0 - 64 bit`
-  - `cvc5`: `cvc5 1.4.2 [git 282d5e0 on branch HEAD]`
+  - `z3`: `4.13.3`, `4.13.4`, `4.14.x`, or `5.1.0 - 64 bit`
+  - `cvc5`: `1.2.0`, `1.2.1`, or `1.4.2 [git 282d5e0 on branch HEAD]`
 - Optional (for 5-solver Pantheon manifest in `probare-driver`): `bitwuzla 0.9.1`, `opensmt` (SHA-256 pinned), `yices-smt2 2.7.0`, or `mathsat 5.6.8`.
 
 Build and test:
@@ -245,10 +242,10 @@ signing_key = "test_key.pem"
 ### Signing and verifying keys
 
 - **Signing** (`probare-evidence/src/pch_bundle.rs`): checks explicit hint, `PROBARE_SIGNING_KEY`, `PROBARE_SIGNING_KEY_HEX`, `./test_key.pem`, and falls back to `DEFAULT_DEV_SIGNING_SEED` (defined in `crates/probare-core/src/pch.rs`).
-- **Verifying** (`probare-verify/src/main.rs`): pass `-k` / `--key <file|hex>` accepting SPKI PEM public keys, PKCS#8 private keys (derives the public key), or 64-character hex `.pub` files.
+- **Verifying** (`probare-verify/src/main.rs`): pass `-k` / `--key <file|hex>` accepting SPKI PEM public keys, PKCS#8 private keys (derives the public key), or 64-character hex `.pub` files. Omitting `--key` fails closed with exit `20` unless `--allow-dev-key` is explicitly supplied.
 
 > [!NOTE]
-> If `--key` is omitted on `probare-verify` (or when calling `probare evidence verify-pch`), verification silently falls back to the public development seed committed in `crates/probare-core/src/pch.rs`. Always pass `--key <pinned_pub_key>` for non-test certificates.
+> `--allow-dev-key` selects the public development key derived from `DEFAULT_DEV_SIGNING_SEED` in `crates/probare-core/src/pch.rs`. Use it only for repository test fixtures, never for release or CI verification.
 
 ### Solver pinning
 
@@ -265,7 +262,7 @@ Set `--unwind-bound <K>` (range `1..=64`, default `8`). Raising `K` increases pa
 - **Exit `11` (`UNKNOWN`) from `bound_insufficient` or solver timeout**: Raise `--unwind-bound <K>` (up to `64`) when `recommended_k` is reported. For timeouts, reduce branch complexity or audit a smaller helper translation unit.
 - **Exit `20` (`ERROR`) from missing or unapproved solver**: Run `z3 --version` and `cvc5 --version` and compare against `APPROVED_SOLVER_VERSIONS` in `crates/probare-driver/src/manifest.rs`. Check `which z3` and `which cvc5`, and verify `./trusted_hashes.json` if running from the repository root.
 - **ASan/UBSan reproducer fails to compile or run**: Install Clang's sanitizer runtime packages (`libclang-rt` / `compiler-rt` for your distribution). `probare audit` downgrades unverified SAT models to `possible_violation` rather than claiming `confirmed_bug`.
-- **Verifier fails on a `.pch` file**: Confirm you passed the matching `--key <file.pub>` and that attached `target.ll`, `smt_trace.smt2`, `results.json`, and `exploit.c` files match the signed header SHA-256 digests. Test certificates under `targets/virtio/pch/` are signed for `test_key.pub`.
+- **Verifier fails on a `.pch` file**: Confirm you passed `--key <file.pub>` (or `--allow-dev-key` for dev fixtures only) and that attached `target.ll`, `smt_trace.smt2`, `results.json`, and `exploit.c` files are all present and match the signed header SHA-256 digests. Test certificates under `targets/virtio/pch/` are signed for `test_key.pub`.
 - **Unsupported C or LLVM IR construct (exit `20`)**: Probare fails closed on unmodeled instructions such as scalar floating-point ops or non-empty inline assembly. See [SOUNDNESS.md](SOUNDNESS.md) for the explicit verification boundary.
 - **CI or Docker builds return exit `20` on solver mismatch**: See the version note under [How to use](#build-and-run-in-docker).
 
